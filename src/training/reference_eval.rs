@@ -19,6 +19,7 @@ pub(in crate::training) fn run(
     documents: &Path,
     output: Option<&Path>,
     replay_record: Option<&Path>,
+    omit_engram: bool,
 ) -> AppResult {
     // Parse and identify every input before creating a CUDA context.
     if !checkpoint.is_file() {
@@ -30,7 +31,11 @@ pub(in crate::training) fn run(
         checkpoint
             .parent()
             .unwrap_or(Path::new("."))
-            .join("reference_validation.json")
+            .join(if omit_engram {
+                "reference_validation_without_engram.json"
+            } else {
+                "reference_validation.json"
+            })
     });
     let checkpoint_audit = crate::checkpoint::audit_model(checkpoint)?;
     let audit_path = output.with_extension("quantization.json");
@@ -47,6 +52,10 @@ pub(in crate::training) fn run(
     }
     let started = Instant::now();
     let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
+    let saved_engram_modules = trainer.engram.as_ref().map_or(0, |engram| engram.modules.len());
+    if omit_engram && saved_engram_modules == 0 {
+        return Err("Engram ablation requires a checkpoint with Engram modules".into());
+    }
     println!("reference_checkpoint={}", checkpoint.display());
 
     // The saved checkpoint contains the already-materialized evaluation weights.
@@ -54,7 +63,7 @@ pub(in crate::training) fn run(
     let validation = TokenDataLoader::fineweb_validation_tokens()?;
     let native_ce = trainer.eval_loss_windows(&validation, super::data::VALIDATION_WINDOWS)?;
     let native_batch = trainer.batch_from_windows(&validation, super::data::VALIDATION_WINDOWS)?;
-    let token_losses = trainer.eval_token_losses(&native_batch)?;
+    let mut token_losses = trainer.eval_token_losses(&native_batch)?;
     if token_losses.iter().any(|loss| !loss.is_finite()) {
         return Err("nonfinite native checkpoint replay".into());
     }
@@ -73,6 +82,20 @@ pub(in crate::training) fn run(
         .into());
     }
     println!("reference_native_replay_ce={native_ce:.9} tokenwise_ce={tokenwise_ce:.9}");
+    let mut native_ce_without_engram = None;
+    if omit_engram {
+        // The original graph was verified above. Scoring now bypasses its
+        // Engram hooks and leaves the loaded mHC and backbone weights in use.
+        drop(trainer.engram.take());
+        token_losses = trainer.eval_token_losses(&native_batch)?;
+        if token_losses.iter().any(|loss| !loss.is_finite()) {
+            return Err("nonfinite checkpoint replay with Engram omitted".into());
+        }
+        native_ce_without_engram = Some(
+            token_losses.iter().map(|&loss| f64::from(loss)).sum::<f64>()
+                / token_losses.len() as f64,
+        );
+    }
     let repeatability = repeatability::verify(&mut trainer, &validation, &token_losses)?;
     let repeatability_path = output.with_extension("repeatability.json");
     fs::write(
@@ -157,6 +180,9 @@ pub(in crate::training) fn run(
         "batches": batches,
         "native_checkpoint_replay_ce": native_ce,
         "tokenwise_native_replay_ce": tokenwise_ce,
+        "native_ce_without_engram": native_ce_without_engram,
+        "engram_modules_in_checkpoint": saved_engram_modules,
+        "engram_modules_scored": if omit_engram { 0 } else { saved_engram_modules },
         "recorded_final_native_ce": expected_native_ce(checkpoint)?,
         "native_replay_expected_ce":expected_ce,
         "verified_replay_provenance":verified_replay_record,

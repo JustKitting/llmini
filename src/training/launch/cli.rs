@@ -96,6 +96,10 @@ pub(super) struct TrainArgs {
     #[arg(long, requires = "evaluate_model")]
     pub(super) validation_documents: Option<PathBuf>,
 
+    /// Omit the saved Engram modules when scoring reserved reference documents.
+    #[arg(long, requires_all = ["evaluate_model", "validation_documents"], conflicts_with = "validation_answers")]
+    pub(super) omit_engram: bool,
+
     /// Held-out JSONL records with task, prompt, and answer fields. Score the answer bytes.
     #[arg(long, requires = "evaluate_model")]
     pub(super) validation_answers: Option<PathBuf>,
@@ -274,6 +278,25 @@ mod engram_placement_cli_tests {
         assert_eq!(args.config().engram_options().configs().unwrap()[1].layer, 8);
         assert!(TrainArgs::try_parse_from([
             "rust-kernels", "--engram-second-layer", "8",
+        ]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod engram_ablation_cli_tests {
+    use super::*;
+
+    #[test]
+    fn engram_ablation_requires_checkpoint_document_evaluation() {
+        let args = TrainArgs::try_parse_from([
+            "rust-kernels", "--evaluate-model", "model.ckpt",
+            "--validation-documents", "documents.bin", "--omit-engram",
+        ]).unwrap();
+        assert!(args.omit_engram);
+        assert!(TrainArgs::try_parse_from(["rust-kernels", "--omit-engram"]).is_err());
+        assert!(TrainArgs::try_parse_from([
+            "rust-kernels", "--evaluate-model", "model.ckpt",
+            "--validation-answers", "answers.jsonl", "--omit-engram",
         ]).is_err());
     }
 }
