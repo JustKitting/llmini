@@ -5,6 +5,7 @@ use super::super::kernels;
 use crate::launch::grid_x_config;
 
 const MS_EDEN_CHUNK_LEN: u32 = 32;
+const MAX_GRID_Y: u32 = 65_535;
 
 #[derive(Clone, Copy)]
 pub(in crate::nvfp4_quant) struct MsEdenPackGrid {
@@ -35,6 +36,17 @@ pub(in crate::nvfp4_quant) fn grid_config(grid_x: u32) -> LaunchConfig {
 
 pub(in crate::nvfp4_quant) fn four_six_grid_config(group_count: u32) -> LaunchConfig {
     grid_config(group_count.div_ceil(GROUPS_PER_BLOCK))
+}
+
+pub(in crate::nvfp4_quant) fn four_six_rowwise_grid_config(
+    row_len: u32,
+    row_count: u32,
+) -> LaunchConfig {
+    let planes = row_count.div_ceil(MAX_GRID_Y).max(1);
+    crate::launch::launch_config(
+        ((row_len / 16).div_ceil(64), row_count.div_ceil(planes), planes),
+        256,
+    )
 }
 
 pub(in crate::nvfp4_quant) fn four_six_transpose_tiled_config(
