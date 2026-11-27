@@ -36,11 +36,10 @@ impl Mhc {
                     n,
                     d,
                 )?;
-            } else if index == BOUNDARIES {
-                copy(s, &self.current, input, n as usize * WIDTH)?;
             } else {
-                // A new window saves this buffer directly. The displaced
-                // checkpoint or replay buffer becomes the next post destination.
+                // Transfer ownership into the checkpoint or replay slot.
+                // At HyperHead the reverse kernel initializes the displaced
+                // buffer without reading its old contents.
                 std::mem::swap(&mut self.current, input);
             }
             self.prepare_tape(index, r, w, false)?;

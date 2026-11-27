@@ -123,18 +123,3 @@ fn grid(n: u32) -> LaunchConfig {
 fn zero(s: &CudaStream, b: &DeviceBuffer<f32>) -> Result<(), DriverError> {
     unsafe { memory::memset_d8_async(b.cu_deviceptr(), 0, b.num_bytes(), s.cu_stream()) }
 }
-fn copy(
-    s: &CudaStream,
-    from: &DeviceBuffer<f32>,
-    to: &DeviceBuffer<f32>,
-    len: usize,
-) -> Result<(), DriverError> {
-    unsafe {
-        memory::memcpy_dtod_async(
-            to.cu_deviceptr(),
-            from.cu_deviceptr(),
-            len * 4,
-            s.cu_stream(),
-        )
-    }
-}
