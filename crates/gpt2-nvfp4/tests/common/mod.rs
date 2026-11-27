@@ -19,10 +19,12 @@ pub fn cuda_test_context() -> Result<CudaTestContext, DriverError> {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    let ptx_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../rust_kernels_cuda.ptx")
-        .to_string_lossy()
-        .into_owned();
+    let ptx_path = std::env::var("CUDA_OXIDE_PTX_PATH").unwrap_or_else(|_| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../rust_kernels_cuda.ptx")
+            .to_string_lossy()
+            .into_owned()
+    });
     let ctx = CudaContext::new(device_index)?;
     let stream = ctx.new_stream()?;
     let ptx = ctx.load_module_from_file(ptx_path.as_str())?;

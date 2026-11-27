@@ -1,6 +1,7 @@
 use gpt2_nvfp4::{GPT2_CONTEXT_LEN, HiddenStateDevice, MlpForwardArgs, MlpScratch, MlpWeights};
 use rust_kernels_cuda::mlp::MlpModule;
 use rust_kernels_cuda::nvfp4_quant::Nvfp4QuantModule;
+use rust_kernels_cuda::nvfp4_tma_matmul::launcher::Nvfp4GemmModule;
 
 use crate::assertions::{assert_down_projection_residual_add, assert_relu2_samples};
 use crate::buffers::ScratchBuffers;
@@ -12,6 +13,7 @@ use crate::weights::WeightBuffers;
 pub fn run() -> TestResult {
     let (_, stream, module) = cuda_test_context()?;
     let mlp_module = MlpModule::from_module(module.clone())?;
+    let tma_module = Nvfp4GemmModule::from_module(module.clone())?;
     let quant_module = Nvfp4QuantModule::from_module(module)?;
 
     let normalized = normalized_input();
@@ -21,15 +23,22 @@ pub fn run() -> TestResult {
     let weights = WeightBuffers::new(&stream)?;
 
     MlpWeights::forward(MlpForwardArgs {
+        projection_observer: None,
+        block_index: 0,
         module: &mlp_module,
+        tma_module: &tma_module,
         quant_module: &quant_module,
         scratch: MlpScratch {
+            paired: &mut scratch.paired,
             input_nvfp4: scratch.input_nvfp4.scratch(),
             activation_nvfp4: scratch.activation_nvfp4.scratch(),
-            pre_activation: &mut scratch.pre_activation,
             activation: &mut scratch.activation,
+            route_scores: &mut scratch.route_scores,
+            route_masks: &mut scratch.route_masks,
+            tma_descriptors: &mut scratch.tma_descriptors,
         },
         projections: weights.projections(),
+        input_prequantized: false,
         hidden: HiddenStateDevice {
             stream: &stream,
             batch_size: 1,
@@ -47,6 +56,13 @@ pub fn run() -> TestResult {
     let activation = scratch.activation.to_host_vec(&stream)?;
     let residual_after = scratch.residual.to_host_vec(&stream)?;
     assert_relu2_samples(&activation);
-    assert_down_projection_residual_add(&residual_before, &residual_after);
+    let packed = scratch.activation_nvfp4.rowwise();
+    assert_down_projection_residual_add(
+        &residual_before,
+        &residual_after,
+        &packed.bytes.to_host_vec(&stream)?,
+        &packed.scales.to_host_vec(&stream)?,
+        &packed.global_scales.to_host_vec(&stream)?,
+    );
     Ok(())
 }

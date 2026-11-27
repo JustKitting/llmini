@@ -1,6 +1,7 @@
 use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 use gpt2_nvfp4::{
-    BlockForwardSaved, GPT2_MLP_ROUTE_MASKS, GPT2_TOKEN_ROWS, HiddenState, QkvActivation,
+    BlockForwardSaved, GPT2_MLP_ROUTE_MASKS, GPT2_N_EMBD, GPT2_TOKEN_ROWS, HiddenState,
+    QkvActivation,
 };
 use rust_kernels_cuda::nvfp4::Nvfp4RowwiseDeviceTensor;
 
@@ -24,7 +25,14 @@ impl SavedBuffers {
     pub fn new(stream: &CudaStream) -> Result<Self, DriverError> {
         Ok(Self {
             hidden_bytes: filled_u8(stream, HiddenState::LEN / 2, E2M1_MIN_PAIR)?,
-            hidden_scales: filled_u8(stream, HiddenState::LEN / 16, E4M3_ONE)?,
+            hidden_scales: DeviceBuffer::from_host(
+                stream,
+                &rust_kernels_cuda::nvfp4::csf::encode_rowwise_host(
+                    &vec![E4M3_ONE; HiddenState::LEN / 16],
+                    GPT2_TOKEN_ROWS,
+                    GPT2_N_EMBD,
+                ),
+            )?,
             hidden_globals: DeviceBuffer::from_host(stream, &row_ones())?,
             hidden_f16: DeviceBuffer::from_host(stream, &vec![0x2e66_u16; HiddenState::LEN])?,
             qkv: DeviceBuffer::from_host(stream, &vec![0x3c00_u16; QkvActivation::LEN])?,
