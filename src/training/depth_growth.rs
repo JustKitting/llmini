@@ -29,8 +29,8 @@ impl Trainer {
         if depth == previous {
             return Ok(());
         }
-        if !self.inherit_growth_block_policy {
-            return Err("trainer was initialized at fixed depth".into());
+        if !self.live_depth_growth {
+            return Err("trainer has no live depth-growth optimizer".into());
         }
         if depth > GPT2_N_LAYER {
             return Err("growth depth exceeds the allocated model".into());

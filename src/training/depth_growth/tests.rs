@@ -8,9 +8,10 @@ use super::Trainer;
 use crate::training::launch::TrainConfig;
 use crate::{AppResult, training::TokenDataLoader};
 
-fn configured_growth_trainer() -> AppResult<Trainer> {
+fn configured_growth_trainer(positional_policy: bool) -> AppResult<Trainer> {
     TrainConfig {
         depth_growth: true,
+        depth_growth_positional_policy: positional_policy,
         seed: 0x47505432,
         latent_feedback: false,
         mhc: true,
@@ -111,9 +112,23 @@ fn optimizer_clock(trainer: &Trainer) -> (u32, u32, String) {
 #[test]
 #[ignore = "uses the native B8/S2048 FineWeb/Engram/mHC CUDA trainer"]
 fn native_depth_growth_copies_state_and_reduces_only_active_parameters() -> AppResult {
+    verify_growth(false)
+}
+
+#[test]
+#[ignore = "uses the native B8/S2048 FineWeb/Engram/mHC CUDA trainer"]
+fn native_positional_growth_keeps_baseline_block_policies() -> AppResult {
+    verify_growth(true)
+}
+
+fn verify_growth(positional_policy: bool) -> AppResult {
     assert_eq!((GPT2_BATCH_SIZE, GPT2_SEQ_LEN, GPT2_N_LAYER), (8, 2048, 16));
-    let mut trainer = configured_growth_trainer()?;
-    assert_eq!(trainer.layer_layout(), super::LayerLayout::grown(4));
+    let mut trainer = configured_growth_trainer(positional_policy)?;
+    let expected_layout = |depth| super::LayerLayout {
+        depth,
+        inherit_block_policy: !positional_policy,
+    };
+    assert_eq!(trainer.layer_layout(), expected_layout(4));
     assert_eq!(trainer.mhc.as_ref().unwrap().active_boundaries, 8);
     assert_eq!(trainer.engram.as_ref().unwrap().active_depth, 4);
     let expected = 0.02 / 8.0_f32.sqrt();
@@ -142,7 +157,10 @@ fn native_depth_growth_copies_state_and_reduces_only_active_parameters() -> AppR
             .map(|(source, destination)| Ok((destination, block_state(&trainer, source)?)))
             .collect::<AppResult<Vec<_>>>()?;
         trainer.select_training_depth(depth)?;
-        assert_eq!(trainer.layer_layout(), super::LayerLayout::grown(depth));
+        assert_eq!(trainer.layer_layout(), expected_layout(depth));
+        if positional_policy {
+            assert_eq!(trainer.layer_layout().source_slot(depth - 1), depth - 1);
+        }
         assert_eq!(optimizer_clock(&trainer), clock);
         for (slot, expected) in copies {
             assert_eq!(
@@ -207,7 +225,7 @@ fn native_depth_growth_copies_state_and_reduces_only_active_parameters() -> AppR
 #[test]
 #[ignore = "uses the native NVFP4 CUDA evaluator and a partial Engram/mHC checkpoint"]
 fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
-    let mut trainer = configured_growth_trainer()?;
+    let mut trainer = configured_growth_trainer(false)?;
     let windows = TokenDataLoader::fineweb_validation_tokens()?;
     let batch = trainer.batch_from_windows(&windows, crate::training::data::VALIDATION_WINDOWS)?;
     trainer.select_training_depth(8)?;

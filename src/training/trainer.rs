@@ -17,6 +17,7 @@ pub struct Trainer {
         Option<super::bounded_swiglu_tests::RecomputeAudit>,
     pub(in crate::training) mhc: Option<super::mhc::Mhc>,
     pub(in crate::training) architecture_ready: bool,
+    pub(super) live_depth_growth: bool,
     pub(super) inherit_growth_block_policy: bool,
     pub(in crate::training) engram: Option<super::engram::Engram>,
     pub(in crate::training) latent_feedback: Option<super::latent_feedback::Feedback>,
@@ -40,7 +41,7 @@ impl Trainer {
         let (uploaded, layout) = crate::checkpoint::load_uploaded_model(&runtime.stream, path)?;
         let mut model = Gpt2::new();
         model.init(seed);
-        Self::with_uploaded_model(seed, runtime, model, uploaded, layout)
+        Self::with_uploaded_model(seed, runtime, model, uploaded, layout, false)
     }
 
     pub fn new_feedback(seed: u64) -> AppResult<Self> {
@@ -96,6 +97,7 @@ impl Trainer {
             true,
             Some(requested),
             GPT2_N_LAYER.into(),
+            false,
         )
     }
     fn new_architecture(
@@ -111,6 +113,7 @@ impl Trainer {
             multi_memory,
             None,
             GPT2_N_LAYER.into(),
+            false,
         )
     }
 
@@ -121,6 +124,7 @@ impl Trainer {
         multi_memory: bool,
         table_budget: Option<usize>,
         layout: LayerLayout,
+        live_depth_growth: bool,
     ) -> AppResult<Self> {
         if multi_memory && table_budget.is_some() {
             super::engram::Config::multistream_with_table_budget(table_budget)?;
@@ -158,7 +162,7 @@ impl Trainer {
         }
         let runtime = Runtime::new()?;
         let mut model = Gpt2::new();
-        if layout.inherit_block_policy {
+        if live_depth_growth {
             model.init_for_depth_growth(seed);
         } else {
             model.init(seed);
@@ -189,7 +193,7 @@ impl Trainer {
                 super::engram::Weights::new_multistream(&runtime)?
             });
         }
-        Self::with_uploaded_model(seed, runtime, model, uploaded, layout)
+        Self::with_uploaded_model(seed, runtime, model, uploaded, layout, live_depth_growth)
     }
 
     fn with_uploaded_model(
@@ -198,6 +202,7 @@ impl Trainer {
         model: Gpt2,
         uploaded: UploadedModel,
         layout: LayerLayout,
+        live_depth_growth: bool,
     ) -> AppResult<Self> {
         let depth = layout.depth;
         let stream = runtime.stream.as_ref();
@@ -257,6 +262,7 @@ impl Trainer {
             bounded_projection_audit: None,
             mhc,
             architecture_ready: true,
+            live_depth_growth,
             inherit_growth_block_policy: layout.inherit_block_policy,
             latent_feedback,
             base_seed: seed,

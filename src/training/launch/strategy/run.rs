@@ -23,7 +23,10 @@ impl TrainConfig {
     pub(in crate::training) fn create_trainer(&self) -> AppResult<Trainer> {
         let layout = self.growth_plan()?.map_or_else(
             || LayerLayout::from(GPT2_N_LAYER),
-            |plan| LayerLayout::grown(plan.depth(0)),
+            |plan| LayerLayout {
+                depth: plan.depth(0),
+                inherit_block_policy: !self.depth_growth_positional_policy,
+            },
         );
         if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && !self.engram_mhc {
             return Err(
@@ -62,6 +65,7 @@ impl TrainConfig {
                 None
             },
             layout,
+            self.depth_growth,
         )
     }
 }
