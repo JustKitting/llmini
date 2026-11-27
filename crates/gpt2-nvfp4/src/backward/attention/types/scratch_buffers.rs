@@ -58,12 +58,12 @@ impl AttentionCoreScratchBuffers {
             matrix_storage,
             batch_head_rows,
             2 * GPT2_N_LAYER * GPT2_N_HEAD,
+            matrix_storage,
         )
     }
 
-    /// The 64×64 KDA chunk matrices and states are each as large as one
-    /// compact head tensor. Forward W and AQK fit together in its F32 arena
-    /// as two disjoint half tensors.
+    /// KDA-only storage. Forward W and AQK share the F32 arena used for
+    /// backward dAQK. Forward inverse and V-new reuse backward inverse storage.
     pub fn for_kda(
         stream: &CudaStream,
         batch: u32,
@@ -83,6 +83,7 @@ impl AttentionCoreScratchBuffers {
             compact,
             head_rows as usize,
             2 * heads as usize,
+            0,
         )
     }
 
@@ -92,6 +93,7 @@ impl AttentionCoreScratchBuffers {
         matrix_storage: usize,
         batch_head_rows: usize,
         qk_norm_count: usize,
+        separate_forward_storage: usize,
     ) -> Result<Self, DriverError> {
         Ok(Self {
             softmax_d: DeviceBuffer::zeroed(stream, batch_head_rows)?,
@@ -104,11 +106,11 @@ impl AttentionCoreScratchBuffers {
             backward_v: DeviceBuffer::zeroed(stream, compact)?,
             backward_d_out: DeviceBuffer::zeroed(stream, compact)?,
             d_out: DeviceBuffer::zeroed(stream, compact)?,
-            scores: DeviceBuffer::zeroed(stream, matrix_storage)?,
+            scores: DeviceBuffer::zeroed(stream, separate_forward_storage)?,
             dot: DeviceBuffer::zeroed(stream, compact)?,
             p: DeviceBuffer::zeroed(stream, compact)?,
             ds: DeviceBuffer::zeroed(stream, compact)?,
-            p_half: DeviceBuffer::zeroed(stream, matrix_storage)?,
+            p_half: DeviceBuffer::zeroed(stream, separate_forward_storage)?,
             ds_half: DeviceBuffer::zeroed(stream, matrix_storage)?,
             d_q: DeviceBuffer::zeroed(stream, compact)?,
             d_k: DeviceBuffer::zeroed(stream, compact)?,
@@ -157,13 +159,18 @@ impl AttentionCoreScratchBuffers {
     }
 
     pub fn forward_tc(&mut self) -> CausalAttentionTcScratch<'_> {
+        let (scores, probs_half) = if self.scores.is_empty() {
+            (&mut self.dot, &mut self.ds_half)
+        } else {
+            (&mut self.scores, &mut self.p_half)
+        };
         CausalAttentionTcScratch {
             q: &mut self.q,
             k: &mut self.k,
             v: &mut self.v,
-            scores: &mut self.scores,
+            scores,
             probs: &mut self.p,
-            probs_half: &mut self.p_half,
+            probs_half,
             compact_out: &mut self.d_out,
             chunk_states: &mut self.backward_q,
         }
