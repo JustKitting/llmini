@@ -359,7 +359,34 @@ mod kernels {
         }
         let first = batch * shape.rank * shape.width + offset;
         let lower_base = batch * shape.rank * shape.rank;
-        for row in 0..shape.rank {
+        let mut row = 0;
+        // Work on two RHS rows together so their FMA chains can overlap.
+        // Each row still subtracts prior solutions in increasing order.
+        while row + 1 < shape.rank {
+            let index = (first + row * shape.width) as usize;
+            let next_index = index + shape.width as usize;
+            let mut value = input[index];
+            let mut next_value = input[next_index];
+            for j in 0..row {
+                let factor = (lower_base + j * shape.rank + row) as usize;
+                let solved = unsafe { SOLVED[(j * SOLVE_THREADS + lane) as usize] };
+                value = fma_f32(-lower[factor], solved, value);
+                next_value = fma_f32(-lower[factor + 1], solved, next_value);
+            }
+            let diagonal = (lower_base + row * shape.rank + row) as usize;
+            let value = value / lower[diagonal];
+            let next_value = fma_f32(-lower[diagonal + 1], value, next_value)
+                / lower[diagonal + shape.rank as usize + 1];
+            let solved = (row * SOLVE_THREADS + lane) as usize;
+            unsafe {
+                SOLVED[solved] = value;
+                SOLVED[solved + SOLVE_THREADS as usize] = next_value;
+                *output.get_unchecked_mut(index) = value;
+                *output.get_unchecked_mut(next_index) = next_value;
+            }
+            row += 2;
+        }
+        if row < shape.rank {
             let index = (first + row * shape.width) as usize;
             let mut value = input[index];
             for j in 0..row {
@@ -369,7 +396,6 @@ mod kernels {
             }
             let value = value / lower[(lower_base + row * shape.rank + row) as usize];
             unsafe {
-                SOLVED[(row * SOLVE_THREADS + lane) as usize] = value;
                 *output.get_unchecked_mut(index) = value;
             }
         }
