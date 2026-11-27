@@ -182,7 +182,11 @@ impl EchelonModule {
         } = args;
         let shape = state.shape;
         let vec_grid = grid_x_config(1, THREADS);
+        // Keep this step's conservative scale when both probes miss. Warm
+        // state must try a different direction on the next step.
+        let next_seed = state.seed.wrapping_add(0x9e37_79b9);
         for iteration in 0..TAIL_ITERATIONS {
+            let last = iteration + 1 == TAIL_ITERATIONS;
             if iteration != 0 || !first_probe_ready {
                 self.0.echelon_thin_vector_kernel(
                     stream,
@@ -193,7 +197,7 @@ impl EchelonModule {
                     shape.long,
                 )?;
             }
-            if iteration + 1 == TAIL_ITERATIONS {
+            if last {
                 self.0.echelon_tail_scale_kernel(
                     stream,
                     vec_grid,
@@ -217,7 +221,7 @@ impl EchelonModule {
                 &scratch.next_z,
                 &mut scratch.z,
                 shape.long,
-                state.seed,
+                if last { next_seed } else { state.seed },
             )?;
         }
         self.0.echelon_store_tail_kernel(
@@ -227,6 +231,7 @@ impl EchelonModule {
             &mut state.warm,
             shape.long,
         )?;
+        state.seed = next_seed;
         Ok(&scratch.inverse)
     }
 

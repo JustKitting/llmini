@@ -96,13 +96,13 @@ fn echelon_tail_removes_the_head_and_reuses_its_warm_vector()
 fn echelon_tail_survives_probe_null_space() -> Result<(), Box<dyn std::error::Error>> {
     let (_, stream, module) = common::cuda_test_module(EchelonModule::from_module)?;
     let shape = Shape::new(3, 4, 1)?;
-    // Seed 61 starts with [+0.5, -0.5, +0.5, +0.5] and restarts
-    // from that same vector after a zero product. T annihilates it.
+    // Seed 61 starts with [+0.5, -0.5, +0.5, +0.5]. The rank-two
+    // tail annihilates it, and its spectral and Frobenius norms differ.
     let mut state = module.new_tail_state(&stream, shape, 61)?;
     let mut scratch = TailScratch::new(&stream, shape)?;
     let residual = DeviceBuffer::from_host(
         &stream,
-        &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        &[2.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0],
     )?;
     let inverse = module.estimate_tail(TailArgs {
         stream: &stream,
@@ -112,27 +112,40 @@ fn echelon_tail_survives_probe_null_space() -> Result<(), Box<dyn std::error::Er
     })?;
     let mut update = DeviceBuffer::zeroed(&stream, 12)?;
     module.add_tail(&stream, inverse, &residual, &mut update, shape)?;
-    let expected = 1.0 / (1.05 * 2.0_f32.sqrt());
+    let expected = 1.0 / (1.05 * 10.0_f32.sqrt());
     let values = update.to_host_vec(&stream)?;
     common::assert_slice_close(
         &values,
         &[
-            expected, expected, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            2.0 * expected, 2.0 * expected, 0.0, 0.0, 0.0, 0.0,
+            expected, -expected, 0.0, 0.0, 0.0, 0.0,
         ],
         1e-6,
     );
     let actual_inverse = inverse.to_host_vec(&stream)?[0];
-    let mut projected = DeviceBuffer::zeroed(&stream, 12)?;
-    let mut fused_state = module.new_tail_state(&stream, shape, 61)?;
-    let fused_inverse = module
-        .estimate_tail_from_projection(
-            &stream,
-            &residual,
-            &mut projected,
-            &mut fused_state,
-            &mut scratch,
-        )?
+    let recovered = module
+        .estimate_tail(TailArgs {
+            stream: &stream,
+            residual: &residual,
+            state: &mut state,
+            scratch: &mut scratch,
+        })?
         .to_host_vec(&stream)?[0];
-    assert_eq!(actual_inverse.to_bits(), fused_inverse.to_bits());
+    common::assert_close(recovered, 1.0 / (1.05 * 8.0_f32.sqrt()), 1e-6);
+
+    let mut fused_state = module.new_tail_state(&stream, shape, 61)?;
+    for expected_inverse in [actual_inverse, recovered] {
+        let mut projected = DeviceBuffer::zeroed(&stream, 12)?;
+        let fused_inverse = module
+            .estimate_tail_from_projection(
+                &stream,
+                &residual,
+                &mut projected,
+                &mut fused_state,
+                &mut scratch,
+            )?
+            .to_host_vec(&stream)?[0];
+        assert_eq!(expected_inverse.to_bits(), fused_inverse.to_bits());
+    }
     Ok(())
 }
