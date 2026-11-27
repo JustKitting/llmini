@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{BufReader, BufWriter, Read, Write},
+    io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
@@ -12,6 +12,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::AppResult;
+
+#[path = "repetition.rs"]
+pub(super) mod repetition;
 
 const TOKEN_BYTES: usize = size_of::<u16>();
 const ROW_BYTES: usize = (GPT2_SEQ_LEN + 1) * TOKEN_BYTES;
@@ -61,15 +64,38 @@ impl Shard {
     }
 }
 
-struct ShardReader {
+#[derive(Clone, Copy)]
+struct RowOrigin<'a> {
+    shard: &'a Path,
+    token_offset: usize,
+}
+
+struct ShardReader<'a> {
     file: BufReader<File>,
+    origin: RowOrigin<'a>,
     remaining: usize,
     overlap: bool,
     last_target: Option<[u8; TOKEN_BYTES]>,
 }
 
-impl ShardReader {
-    fn read_row(&mut self, row: &mut [u8; ROW_BYTES]) -> AppResult {
+impl<'a> ShardReader<'a> {
+    fn open(shard: &'a Shard, skipped_rows: usize) -> AppResult<Self> {
+        let stride = GPT2_SEQ_LEN + usize::from(shard.independent);
+        let token_offset = skipped_rows * stride;
+        let mut file = File::open(&shard.path)?;
+        if token_offset != 0 {
+            file.seek(SeekFrom::Start(u64::try_from(token_offset * TOKEN_BYTES)?))?;
+        }
+        Ok(Self {
+            file: BufReader::with_capacity(1024 * 1024, file),
+            origin: RowOrigin { shard: &shard.path, token_offset },
+            remaining: shard.batches * GPT2_BATCH_SIZE - skipped_rows,
+            overlap: !shard.independent,
+            last_target: None,
+        })
+    }
+
+    fn read_row(&mut self, row: &mut [u8; ROW_BYTES]) -> AppResult<RowOrigin<'a>> {
         let offset = if let Some(target) = self.last_target {
             row[..TOKEN_BYTES].copy_from_slice(&target);
             TOKEN_BYTES
@@ -80,14 +106,16 @@ impl ShardReader {
         if self.overlap {
             self.last_target = Some(row[ROW_BYTES - TOKEN_BYTES..].try_into()?);
         }
+        let origin = self.origin;
+        self.origin.token_offset += GPT2_SEQ_LEN + usize::from(!self.overlap);
         self.remaining -= 1;
-        Ok(())
+        Ok(origin)
     }
 }
 
 struct Pool<'a> {
     shards: std::vec::IntoIter<&'a Shard>,
-    current: Option<ShardReader>,
+    current: Option<ShardReader<'a>>,
 }
 
 impl<'a> Pool<'a> {
@@ -98,7 +126,23 @@ impl<'a> Pool<'a> {
         }
     }
 
-    fn read_row(&mut self, row: &mut [u8; ROW_BYTES]) -> AppResult {
+    fn starting_at(shards: Vec<&'a Shard>, mut skipped_rows: usize) -> AppResult<Self> {
+        let mut pool = Self::new(shards);
+        for shard in pool.shards.by_ref() {
+            let count = shard.batches * GPT2_BATCH_SIZE;
+            if skipped_rows < count {
+                pool.current = Some(ShardReader::open(shard, skipped_rows)?);
+                return Ok(pool);
+            }
+            skipped_rows -= count;
+        }
+        if skipped_rows > 0 {
+            return Err("training prefix is longer than the supplied stream".into());
+        }
+        Ok(pool)
+    }
+
+    fn read_row(&mut self, row: &mut [u8; ROW_BYTES]) -> AppResult<RowOrigin<'a>> {
         if self
             .current
             .as_ref()
@@ -108,12 +152,7 @@ impl<'a> Pool<'a> {
                 .shards
                 .next()
                 .ok_or("interleave source pool exhausted")?;
-            self.current = Some(ShardReader {
-                file: BufReader::with_capacity(1024 * 1024, File::open(&shard.path)?),
-                remaining: shard.batches * GPT2_BATCH_SIZE,
-                overlap: !shard.independent,
-                last_target: None,
-            });
+            self.current = Some(ShardReader::open(shard, 0)?);
         }
         self.current.as_mut().unwrap().read_row(row)
     }

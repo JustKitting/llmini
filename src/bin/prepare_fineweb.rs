@@ -59,18 +59,30 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Replace highly repetitive FineWeb rows with fresh rows from the same stream.
+    ReplaceRepeatedWindows {
+        /// Ordered training-only shard manifest, including rows beyond the attempt cap.
+        #[arg(long)]
+        source: PathBuf,
+        /// Number of complete batches in the paired training prefix.
+        #[arg(long)]
+        steps: NonZeroUsize,
+        /// New directory for training.json, independent windows, and replacement provenance.
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> AppResult {
     let args = Args::parse();
-    if let Some(Command::Interleave {
-        source,
-        curated_shard,
-        replacement_shard,
-        output,
-    }) = args.command
-    {
-        return interleave::prepare(&source, &output, &curated_shard, &replacement_shard);
+    match args.command {
+        Some(Command::Interleave { source, curated_shard, replacement_shard, output }) => {
+            return interleave::prepare(&source, &output, &curated_shard, &replacement_shard);
+        }
+        Some(Command::ReplaceRepeatedWindows { source, steps, output }) => {
+            return interleave::repetition::prepare(&source, &output, steps.get());
+        }
+        None => {}
     }
     if let (Some(parquet), Some(output), Some(tokens), Some(documents)) = (
         args.curated_parquet,
