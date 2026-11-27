@@ -5,6 +5,7 @@ use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN};
 use std::{fs, path::Path, time::Instant};
 mod answers;
 mod causality;
+mod context;
 mod input;
 mod repeatability;
 mod replay_provenance;
@@ -93,6 +94,7 @@ pub(in crate::training) fn run(
     let mut nats = 0_f64;
     let mut targets = 0_usize;
     let mut batches = 0;
+    let mut context_loss = context::ContextLoss::default();
     for group in windows.chunks(GPT2_BATCH_SIZE) {
         let mut flat = group
             .iter()
@@ -102,9 +104,9 @@ pub(in crate::training) fn run(
         let batch = trainer.batch_from_windows(&flat, GPT2_BATCH_SIZE)?;
         let losses = trainer.eval_token_losses(&batch)?;
         for (sequence, window) in group.iter().enumerate() {
-            for &loss in
-                &losses[sequence * GPT2_SEQ_LEN + window.lo..sequence * GPT2_SEQ_LEN + window.hi]
-            {
+            let start = sequence * GPT2_SEQ_LEN;
+            let sequence_losses = &losses[start..start + GPT2_SEQ_LEN];
+            for &loss in &sequence_losses[window.lo..window.hi] {
                 if !loss.is_finite() {
                     return Err(format!(
                         "nonfinite reference target after {targets} scored targets"
@@ -114,6 +116,7 @@ pub(in crate::training) fn run(
                 nats += f64::from(loss);
                 targets += 1;
             }
+            context_loss.record(window, sequence_losses);
         }
         batches += 1;
         if batches % 100 == 0 {
@@ -150,6 +153,7 @@ pub(in crate::training) fn run(
         "loss_sum_nats": nats,
         "mean_token_ce": nats / targets as f64,
         "bits_per_byte": bpb,
+        "long_document_context": context_loss.report(),
         "context_tokens": reference::CONTEXT,
         "sliding_stride_tokens": reference::STRIDE,
         "batch_size": GPT2_BATCH_SIZE,
