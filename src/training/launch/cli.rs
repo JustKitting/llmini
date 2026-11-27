@@ -129,6 +129,10 @@ pub(super) struct TrainArgs {
     #[arg(long, requires_all = ["inspect_gradients", "gradient_shard"])]
     pub(super) gradient_token_offset: Option<usize>,
 
+    /// Feedback passes for the gradient probe. Defaults to the checkpoint's usual depth.
+    #[arg(long, requires = "inspect_gradients")]
+    pub(super) gradient_feedback_passes: Option<NonZeroUsize>,
+
     /// Compare held-out P1/P2/P3/P4 losses of a saved feedback model without training.
     #[arg(long, conflicts_with_all=["dataset","steps","max_seconds","eval_interval"])]
     pub(super) inspect_feedback_depths: Option<PathBuf>,

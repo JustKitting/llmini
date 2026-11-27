@@ -16,6 +16,7 @@ pub(super) fn run(
     replay_record: Option<&Path>,
     shard: Option<&Path>,
     token_offset: Option<usize>,
+    feedback_passes: Option<usize>,
 ) -> AppResult {
     let selected = match (shard, token_offset) {
         (None, None) => None,
@@ -27,12 +28,20 @@ pub(super) fn run(
         )?),
         _ => return Err("gradient shard and token offset must be provided together".into()),
     };
-    let result = inspect_checkpoint_with_replay(checkpoint, replay_record, selected.as_ref())?;
+    let result = inspect_checkpoint_with_replay(
+        checkpoint,
+        replay_record,
+        selected.as_ref(),
+        feedback_passes,
+    )?;
     let output = output.map(Path::to_path_buf).unwrap_or_else(|| {
         checkpoint
             .parent()
             .unwrap_or(Path::new("."))
-            .join("gradient_inspection.json")
+            .join(match feedback_passes {
+                Some(passes) => format!("gradient_inspection_p{passes}.json"),
+                None => "gradient_inspection.json".to_string(),
+            })
     });
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
@@ -53,17 +62,22 @@ pub(super) fn run(
 
 #[cfg(test)]
 fn inspect_checkpoint(checkpoint: &Path) -> AppResult<Value> {
-    inspect_checkpoint_with_replay(checkpoint, None, None)
+    inspect_checkpoint_with_replay(checkpoint, None, None, None)
 }
 fn inspect_checkpoint_with_replay(
     checkpoint: &Path,
     replay_record: Option<&Path>,
     selected: Option<&window::InputWindow>,
+    requested_passes: Option<usize>,
 ) -> AppResult<Value> {
     let sha = reference_validation::sha256(checkpoint)?;
     let validation = TokenDataLoader::fineweb_validation_tokens()?;
-    let mut trainer = Trainer::new(0x47505432)?;
-    trainer.load_model(checkpoint)?;
+    let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
+    let default_passes = trainer.evaluation_passes();
+    let passes = requested_passes.unwrap_or(default_passes);
+    if passes > 1 && trainer.latent_feedback.is_none() {
+        return Err("multiple gradient feedback passes require a latent-feedback checkpoint".into());
+    }
     let validation_batch = trainer.batch_from_windows(&validation, VALIDATION_WINDOWS)?;
     let before = trainer.eval_token_losses(&validation_batch)?;
     let mean_ce = before.iter().map(|&x| f64::from(x)).sum::<f64>() / before.len() as f64;
@@ -79,17 +93,18 @@ fn inspect_checkpoint_with_replay(
         .map(|s| trainer.batch_from_windows(&s.tokens, gpt2_nvfp4::GPT2_BATCH_SIZE))
         .transpose()?;
     let batch = selected_batch.as_ref().unwrap_or(&validation_batch);
-    let probe_before = if selected.is_some() {
-        trainer.eval_token_losses(batch)?
-    } else {
+    let is_default_validation_probe = selected.is_none() && passes == default_passes;
+    let probe_before = if is_default_validation_probe {
         before.clone()
+    } else {
+        trainer.eval_token_losses_for_passes(batch, passes)?
     };
     if probe_before.iter().any(|v| !v.is_finite()) {
         return Err("nonfinite corpus-window checkpoint losses before gradient inspection".into());
     }
     let probe_ce =
         probe_before.iter().map(|&v| f64::from(v)).sum::<f64>() / probe_before.len() as f64;
-    trainer.forward_step(batch)?;
+    trainer.forward_for_passes(batch, passes)?;
     trainer.enqueue_numeric_probe_backward(batch)?;
     // Match the normal update's tied input/output-embedding accumulation, without applying it.
     super::optimizer_apply::add_embedding_lookup_grad(
@@ -127,12 +142,12 @@ fn inspect_checkpoint_with_replay(
     let groups = grouped.into_iter().map(|(kind, square)|
         json!({"kind":kind,"squared_l2":square,"l2":square.sqrt(),"share_of_squared_norm":square/sum}))
         .collect::<Vec<_>>();
-    let probe_after = trainer.eval_token_losses(batch)?;
+    let probe_after = trainer.eval_token_losses_for_passes(batch, passes)?;
     let probe_replay = probe_before == probe_after;
-    let validation_replay = if selected.is_some() {
-        before == trainer.eval_token_losses(&validation_batch)?
-    } else {
+    let validation_replay = if is_default_validation_probe {
         before == probe_after
+    } else {
+        before == trainer.eval_token_losses(&validation_batch)?
     };
     let replay = probe_replay && validation_replay;
     let updates = trainer.buffers.optimizer_state.step;
@@ -153,6 +168,7 @@ fn inspect_checkpoint_with_replay(
         "base_seed":"0x47505432", "native_tokenwise_ce":mean_ce,"recorded_native_ce":expected,
         "native_validation_ce":mean_ce,"native_validation_target_tokens":validation_batch.token_count,
         "probe_tokenwise_ce":probe_ce,"probe_replay_bit_exact":probe_replay,
+        "probe_feedback_passes":passes,"native_validation_feedback_passes":default_passes,
         "native_validation_replay_bit_exact":validation_replay,
         "global_gradient_norm":clip.norm,"clip_scale_diagnostic_only":clip.scale,
         "producer_recorded_native_ce":super::reference_eval::expected_native_ce(checkpoint)?,
