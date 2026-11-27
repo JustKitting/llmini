@@ -7,8 +7,8 @@ use super::args::{
 };
 use super::launcher::Nvfp4QuantModule;
 use super::shape::{
-    four_six_bounded_transpose_tiled_config, four_six_grid_config, four_six_rowwise_pow2,
-    four_six_transpose_tiled_config,
+    four_six_bounded_transpose_tiled_config, four_six_grid_config, four_six_rowwise_grid_config,
+    four_six_rowwise_pow2, four_six_transpose_tiled_config,
 };
 use crate::launch::grid_x_config;
 use crate::nvfp4_tma_matmul::cute::Sm120ScaleLayout;
@@ -564,31 +564,22 @@ impl Nvfp4QuantModule {
         &self,
         args: Nvfp4QuantRowwiseArgs<'_, '_>,
     ) -> Result<(), DriverError> {
+        let (config, row_count) = if args.row_len == 0 {
+            (four_six_grid_config(args.group_count), 1)
+        } else {
+            let rows = args.group_count / (args.row_len / 16);
+            (four_six_rowwise_grid_config(args.row_len, rows), rows)
+        };
         self.four_six.fp32_to_nvfp4_four_six_kernel(
             args.stream,
-            if args.row_len == 0 {
-                four_six_grid_config(args.group_count)
-            } else {
-                crate::launch::launch_config(
-                    (
-                        (args.row_len / 16).div_ceil(64),
-                        args.group_count / (args.row_len / 16),
-                        1,
-                    ),
-                    256,
-                )
-            },
+            config,
             args.x,
             args.amax,
             args.out_fp4,
             args.out_scales,
             args.out_global_scale,
             args.row_len,
-            if args.row_len == 0 {
-                1
-            } else {
-                args.group_count / (args.row_len / 16)
-            },
+            row_count,
             SCALE_OVERRIDE,
         )
     }
@@ -597,16 +588,10 @@ impl Nvfp4QuantModule {
         &self,
         args: Nvfp4QuantRowwiseArgs<'_, '_>,
     ) -> Result<(), DriverError> {
+        let rows = args.group_count / (args.row_len / 16);
         self.four_six.fp32_to_nvfp4_four_six_rowwise_pow2_kernel(
             args.stream,
-            crate::launch::launch_config(
-                (
-                    (args.row_len / 16).div_ceil(64),
-                    args.group_count / (args.row_len / 16),
-                    1,
-                ),
-                256,
-            ),
+            four_six_rowwise_grid_config(args.row_len, rows),
             args.x,
             args.amax,
             args.out_fp4,
@@ -614,7 +599,7 @@ impl Nvfp4QuantModule {
             args.out_global_scale,
             args.row_len.trailing_zeros(),
             args.row_len - 1,
-            args.group_count / (args.row_len / 16),
+            rows,
             SCALE_OVERRIDE,
         )
     }

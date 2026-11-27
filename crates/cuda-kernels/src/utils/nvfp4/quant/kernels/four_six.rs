@@ -100,6 +100,11 @@ pub(crate) mod module {
         logical ^ ((col & 32) >> 4) ^ (row & 31)
     }
 
+    #[inline(always)]
+    fn rowwise_grid_row() -> u32 {
+        thread::blockIdx_z() * thread::gridDim_y() + thread::blockIdx_y()
+    }
+
     #[kernel]
     pub fn fp32_to_nvfp4_four_six_kernel(
         x: &[f32],
@@ -113,11 +118,12 @@ pub(crate) mod module {
     ) {
         let mut group_ctx = four_six_group_ctx();
         if row_len != 0 {
+            let row = rowwise_grid_row();
             let local = thread::blockIdx_x() * 64 + thread::threadIdx_x() / 4;
-            if local >= row_len / 16 {
+            if row >= row_count || local >= row_len / 16 {
                 return;
             }
-            group_ctx.group = (thread::blockIdx_y() * (row_len / 16) + local) as usize;
+            group_ctx.group = (row * (row_len / 16) + local) as usize;
             group_ctx.base = group_ctx.group * GROUP_SIZE;
         }
 
@@ -164,11 +170,12 @@ pub(crate) mod module {
         scale_override: f32,
     ) {
         let mut group_ctx = four_six_group_ctx();
+        let row = rowwise_grid_row();
         let local = thread::blockIdx_x() * 64 + thread::threadIdx_x() / 4;
-        if local >= (row_mask + 1) / 16 {
+        if row >= row_count || local >= (row_mask + 1) / 16 {
             return;
         }
-        group_ctx.group = (thread::blockIdx_y() * ((row_mask + 1) / 16) + local) as usize;
+        group_ctx.group = (row * ((row_mask + 1) / 16) + local) as usize;
         group_ctx.base = group_ctx.group * GROUP_SIZE;
         let row = (group_ctx.base as u32 >> row_shift) as usize;
         let writes_global_scale = (group_ctx.base as u32 & row_mask) == 0;

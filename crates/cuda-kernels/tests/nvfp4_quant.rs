@@ -5,6 +5,7 @@ use rust_kernels_cuda::f32_matrix_ops::{
     F32Linear3SqrtBoundAmaxArgs, F32Linear3SqrtBoundArgs, F32Linear3SqrtBoundRowSumsqArgs,
     F32MatrixOpsModule, F32ScaleInPlaceByAmaxArgs,
 };
+use rust_kernels_cuda::nvfp4::csf;
 use rust_kernels_cuda::nvfp4_quant::{
     MsEdenQuantArgs, Nvfp4QuantArgs, Nvfp4QuantModule, Nvfp4QuantPaddedArgs,
     Nvfp4QuantPairTransposeExactArgs, Nvfp4QuantPairTransposePaddedArgs, Nvfp4QuantRowwiseArgs,
@@ -55,27 +56,38 @@ fn fp32_to_nvfp4_four_six_writes_quantized_outputs() -> Result<(), Box<dyn Error
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
 fn fused_row_amax_four_six_matches_two_pass_rowwise_quantization() -> Result<(), Box<dyn Error>> {
-    const ROWS: usize = 17;
-    const COLS: usize = 2048;
-    let x = (0..ROWS * COLS)
+    compare_rowwise_quantization(17, 2048)
+}
+
+#[ignore = "requires generated sm_120a PTX"]
+#[test]
+fn wide_hnet_precomputed_amax_matches_fused_quantization() -> Result<(), Box<dyn Error>> {
+    compare_rowwise_quantization(8 * 11_904, 512)?;
+    // Exercise the generic rowwise kernel and a partially filled final plane.
+    compare_rowwise_quantization(65_537, 80)
+}
+
+fn compare_rowwise_quantization(rows: usize, cols: usize) -> Result<(), Box<dyn Error>> {
+    let x = (0..rows * cols)
         .map(|index| {
             let signed = (index % 509) as f32 - 254.0;
-            signed * (1.0 + (index / COLS) as f32 * 0.03125) * 0.0078125
+            signed * (1.0 + (index / cols) as f32 * 0.03125) * 0.0078125
         })
         .collect::<Vec<_>>();
     let (_, stream, module) = common::cuda_test_module(Nvfp4QuantModule::from_module)?;
     let x_dev = DeviceBuffer::from_host(&stream, &x)?;
 
-    let mut reference_amax = DeviceBuffer::<f32>::zeroed(&stream, ROWS)?;
+    let mut reference_amax = DeviceBuffer::<f32>::zeroed(&stream, rows)?;
     let mut reference_fp4 = DeviceBuffer::<u8>::zeroed(&stream, x.len() / 2)?;
-    let mut reference_scales = DeviceBuffer::<u8>::zeroed(&stream, x.len() / 16)?;
-    let mut reference_global = DeviceBuffer::<f32>::zeroed(&stream, ROWS)?;
+    let scale_bytes = csf::rowwise_encoded_len(rows, cols);
+    let mut reference_scales = DeviceBuffer::<u8>::zeroed(&stream, scale_bytes)?;
+    let mut reference_global = DeviceBuffer::<f32>::zeroed(&stream, rows)?;
     module.row_amax_f32(RowAmaxArgs {
         stream: &stream,
         x: &x_dev,
         out: &mut reference_amax,
-        row_count: ROWS as u32,
-        row_len: COLS as u32,
+        row_count: rows as u32,
+        row_len: cols as u32,
     })?;
     module.fp32_to_nvfp4_four_six_rowwise(Nvfp4QuantRowwiseArgs {
         stream: &stream,
@@ -85,13 +97,13 @@ fn fused_row_amax_four_six_matches_two_pass_rowwise_quantization() -> Result<(),
         out_scales: &mut reference_scales,
         out_global_scale: &mut reference_global,
         group_count: (x.len() / 16) as u32,
-        row_len: COLS as u32,
+        row_len: cols as u32,
     })?;
 
-    let mut fused_amax = DeviceBuffer::<f32>::zeroed(&stream, ROWS)?;
+    let mut fused_amax = DeviceBuffer::<f32>::zeroed(&stream, rows)?;
     let mut fused_fp4 = DeviceBuffer::<u8>::zeroed(&stream, x.len() / 2)?;
-    let mut fused_scales = DeviceBuffer::<u8>::zeroed(&stream, x.len() / 16)?;
-    let mut fused_global = DeviceBuffer::<f32>::zeroed(&stream, ROWS)?;
+    let mut fused_scales = DeviceBuffer::<u8>::zeroed(&stream, scale_bytes)?;
+    let mut fused_global = DeviceBuffer::<f32>::zeroed(&stream, rows)?;
     module.fp32_to_nvfp4_four_six_rowwise_derived_amax(Nvfp4QuantRowwiseDerivedAmaxArgs {
         stream: &stream,
         x: &x_dev,
@@ -99,8 +111,8 @@ fn fused_row_amax_four_six_matches_two_pass_rowwise_quantization() -> Result<(),
         out_fp4: &mut fused_fp4,
         out_scales: &mut fused_scales,
         out_global_scale: &mut fused_global,
-        row_count: ROWS as u32,
-        row_len: COLS as u32,
+        row_count: rows as u32,
+        row_len: cols as u32,
     })?;
 
     assert_eq!(
@@ -115,10 +127,9 @@ fn fused_row_amax_four_six_matches_two_pass_rowwise_quantization() -> Result<(),
         fused_scales.to_host_vec(&stream)?,
         reference_scales.to_host_vec(&stream)?
     );
-    assert_eq!(
-        fused_global.to_host_vec(&stream)?,
-        reference_global.to_host_vec(&stream)?
-    );
+    let reference_global = reference_global.to_host_vec(&stream)?;
+    assert!(reference_global.iter().all(|&scale| scale > 0.0));
+    assert_eq!(fused_global.to_host_vec(&stream)?, reference_global);
     Ok(())
 }
 
