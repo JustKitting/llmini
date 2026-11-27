@@ -472,7 +472,7 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
     );
     push_info(&mut info, "step_cap", config.step_cap);
     if config.depth_growth {
-        push_info(&mut info, "depth_growth", "lidas_prop1");
+        push_info(&mut info, "depth_growth", "lidas_prop1_full_depth_tail_15pct");
     }
     push_info(&mut info, "log_interval", config.log_interval);
     push_info(&mut info, "max_seconds", config.max_seconds);

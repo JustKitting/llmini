@@ -2,6 +2,8 @@
 
 use crate::config::KIMI_FULL_ATTENTION_PERIOD as GROWTH;
 
+const FULL_DEPTH_TAIL_PERCENT: u128 = 15;
+
 /// Active stack layout shared by training, evaluation and checkpoint replay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LayerLayout {
@@ -38,7 +40,7 @@ impl From<usize> for LayerLayout {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GrowthPlan {
-    total_attempts: usize,
+    proportional_attempts: usize,
     stages: usize,
 }
 
@@ -55,9 +57,13 @@ impl GrowthPlan {
         }
         let stages = final_depth / GROWTH;
         let weights = stages.checked_mul(stages + 1)? / 2;
+        // Reserve the final training block for the complete model.
+        // Very short runs still visit every stage.
+        let tail = ((total_attempts as u128 * FULL_DEPTH_TAIL_PERCENT) / 100) as usize;
+        let proportional_attempts = (total_attempts - tail).max(weights);
         // Guarantee at least one attempt at every depth.
         (total_attempts >= weights).then_some(Self {
-            total_attempts,
+            proportional_attempts,
             stages,
         })
     }
@@ -74,7 +80,7 @@ impl GrowthPlan {
     fn stage_end(&self, stage: usize) -> usize {
         let prefix = stage as u128 * (stage as u128 + 1) / 2;
         let total = self.stages as u128 * (self.stages as u128 + 1) / 2;
-        (self.total_attempts as u128 * prefix / total) as usize
+        (self.proportional_attempts as u128 * prefix / total) as usize
     }
 }
 
@@ -112,22 +118,23 @@ mod tests {
     use crate::uses_full_attention;
 
     #[test]
-    fn twenty_thousand_attempts_keep_the_proportional_stage_boundaries() {
+    fn twenty_thousand_attempts_reserve_the_full_depth_tail() {
         let plan = GrowthPlan::new(16, 20_000).unwrap();
         for (attempt, depth) in [
             (0, 4),
-            (1_999, 4),
-            (2_000, 8),
-            (5_999, 8),
-            (6_000, 12),
-            (11_999, 12),
-            (12_000, 16),
+            (1_699, 4),
+            (1_700, 8),
+            (5_099, 8),
+            (5_100, 12),
+            (10_199, 12),
+            (10_200, 16),
+            (17_000, 16),
             (20_000, 16),
         ] {
             assert_eq!(plan.depth(attempt), depth);
         }
         let applications: usize = (0..20_000).map(|attempt| plan.depth(attempt)).sum();
-        assert_eq!(applications, 240_000);
+        assert_eq!(applications, 252_000);
     }
 
     #[test]
