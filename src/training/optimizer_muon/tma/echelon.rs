@@ -1,7 +1,7 @@
 use cuda_core::{DeviceBuffer, DriverError};
 use rust_kernels_cuda::f32_matrix_ops::{F32Linear2Args, F32Linear3Args};
 use rust_kernels_cuda::optimizer::echelon::{
-    EchelonModule, FrameModule, Shape, TailScratch, TailState,
+    EchelonModule, FrameModule, FrameScratch, Shape, TailScratch, TailState,
 };
 
 use super::{
@@ -44,6 +44,7 @@ struct Scratch {
     gram_squared: DeviceBuffer<f32>,
     polynomial: DeviceBuffer<f32>,
     norm_chunks: DeviceBuffer<f32>,
+    frame: FrameScratch,
     tail: TailScratch,
     momentum_transpose: MuonTmaOperandScratch,
 }
@@ -105,6 +106,7 @@ impl Echelon {
             gram_squared: allocate(square)?,
             polynomial: allocate(square)?,
             norm_chunks: allocate(thin.div_ceil(128))?,
+            frame: FrameScratch::new(stream, 1, max_rank, max_long)?,
             tail: TailScratch::new(stream, capacity)?,
             momentum_transpose: MuonTmaOperandScratch::new(
                 stream,
@@ -156,7 +158,7 @@ impl Echelon {
                 short,
             )?;
             self.qr
-                .orthonormalize(stream, &mut s.factor, &mut s.v, 1, rank, long)?;
+                .orthonormalize(stream, &mut s.factor, &mut s.v, &mut s.frame, 1, rank, long)?;
             product(
                 runtime,
                 tma,
@@ -167,7 +169,7 @@ impl Echelon {
                 long,
             )?;
             self.qr
-                .orthonormalize(stream, &mut s.factor, &mut s.q, 1, rank, short)?;
+                .orthonormalize(stream, &mut s.factor, &mut s.q, &mut s.frame, 1, rank, short)?;
         }
         self.qr.store_warm(stream, &s.q, &mut slot.frame)?;
         product_with_momentum_transpose(

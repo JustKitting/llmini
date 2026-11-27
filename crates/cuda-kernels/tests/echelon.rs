@@ -1,6 +1,6 @@
 use cuda_core::DeviceBuffer;
 use rust_kernels_cuda::optimizer::echelon::{
-    EchelonModule, FrameModule, Shape, TailArgs, TailScratch,
+    EchelonModule, FrameModule, FrameScratch, Shape, TailArgs, TailScratch,
 };
 
 mod common;
@@ -20,8 +20,8 @@ fn echelon_head_bound_sums_absolute_row_entries() -> Result<(), Box<dyn std::err
 }
 
 #[test]
-#[ignore = "runs native thin-frame Householder QR on CUDA"]
-fn echelon_householder_frame_preserves_the_column_space() -> Result<(), Box<dyn std::error::Error>>
+#[ignore = "runs native thin-frame QR and deficient-frame recovery on CUDA"]
+fn echelon_frame_preserves_the_column_space() -> Result<(), Box<dyn std::error::Error>>
 {
     let (_, stream, module) = common::cuda_test_module(FrameModule::from_module)?;
     let input = [
@@ -29,8 +29,12 @@ fn echelon_householder_frame_preserves_the_column_space() -> Result<(), Box<dyn 
     ];
     let mut factors = DeviceBuffer::from_host(&stream, &input)?;
     let mut frames = DeviceBuffer::from_host(&stream, &[0.0; 16])?;
-    module.orthonormalize(&stream, &mut factors, &mut frames, 2, 2, 4)?;
+    let mut scratch = FrameScratch::new(&stream, 2, 2, 4)?;
+    module.orthonormalize(&stream, &mut factors, &mut frames, &mut scratch, 2, 2, 4)?;
     let output = frames.to_host_vec(&stream)?;
+    let consumed = factors.to_host_vec(&stream)?;
+    assert_eq!(&consumed[..8], &input[..8]);
+    assert_ne!(&consumed[8..], &input[8..]);
     let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
     for (source, frame) in input.chunks_exact(8).zip(output.chunks_exact(8)) {
         let (q0, q1) = frame.split_at(4);
@@ -40,7 +44,41 @@ fn echelon_householder_frame_preserves_the_column_space() -> Result<(), Box<dyn 
         for vector in source.chunks_exact(4) {
             let (c0, c1) = (dot(q0, vector), dot(q1, vector));
             for (col, &element) in vector.iter().enumerate() {
-                common::assert_close(c0 * q0[col] + c1 * q1[col], element, 2e-6);
+                common::assert_close(c0 * q0[col] + c1 * q1[col], element, 4e-6);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "runs rank-128 Cholesky QR on the native Echelon frame widths"]
+fn echelon_rank_128_frames_stay_orthogonal() -> Result<(), Box<dyn std::error::Error>> {
+    const RANK: usize = 128;
+    let (_, stream, module) = common::cuda_test_module(FrameModule::from_module)?;
+    let mut scratch = FrameScratch::new(&stream, 1, RANK as u32, 8192)?;
+    for width in [2048, 8192] {
+        let signed = |row: usize, col: usize| {
+            if (row & col).count_ones().is_multiple_of(2) { 1.0 } else { -1.0 }
+        };
+        let input: Vec<_> = (0..RANK * width)
+            .map(|index| {
+                let (row, col) = (index / width, index % width);
+                signed(row, col) + 0.375 * signed(row.saturating_sub(1), col)
+            })
+            .collect();
+        let mut factors = DeviceBuffer::from_host(&stream, &input)?;
+        let mut frames = DeviceBuffer::zeroed(&stream, input.len())?;
+        module.orthonormalize(
+            &stream, &mut factors, &mut frames, &mut scratch, 1, RANK as u32, width as u32,
+        )?;
+        assert_eq!(factors.to_host_vec(&stream)?, input, "unexpected QR recovery");
+        let frames = frames.to_host_vec(&stream)?;
+        for (index, row) in frames.chunks_exact(width).enumerate() {
+            for (other_index, other) in frames.chunks_exact(width).take(index + 1).enumerate() {
+                let value: f32 = row.iter().zip(other).map(|(a, b)| a * b).sum();
+                let expected = if index == other_index { 1.0 } else { 0.0 };
+                common::assert_close(value, expected, 2e-4);
             }
         }
     }

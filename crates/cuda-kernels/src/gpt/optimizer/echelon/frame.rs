@@ -10,15 +10,22 @@ use crate::{
     launch::{grid_x_config, linear_config},
     warp_reduce::{thread_lane_warp, warp_sum_f32},
 };
+use super::cholesky::{CholeskyModule, FrameScratch, FrameShape};
 
 const THREADS: u32 = 256;
 const WARPS: usize = (THREADS / 32) as usize;
 
-pub struct FrameModule(kernels::LoadedModule);
+pub struct FrameModule {
+    kernels: kernels::LoadedModule,
+    cholesky: CholeskyModule,
+}
 
 impl FrameModule {
     pub fn from_module(module: Arc<CudaModule>) -> Result<Self, DriverError> {
-        Ok(Self(kernels::from_module(module)?))
+        Ok(Self {
+            kernels: kernels::from_module(module.clone())?,
+            cholesky: CholeskyModule::from_module(module)?,
+        })
     }
 
     pub fn load_warm(
@@ -31,7 +38,7 @@ impl FrameModule {
         cold: bool,
     ) -> Result<(), DriverError> {
         let len = warm.len() as u32;
-        self.0.echelon_load_frame_kernel(
+        self.kernels.echelon_load_frame_kernel(
             stream,
             linear_config(len, THREADS),
             warm,
@@ -50,34 +57,36 @@ impl FrameModule {
         warm: &mut DeviceBuffer<u16>,
     ) -> Result<(), DriverError> {
         let len = warm.len() as u32;
-        self.0
+        self.kernels
             .echelon_store_frame_kernel(stream, linear_config(len, THREADS), frame, warm, len)
     }
 
     /// Turn a batch of transposed thin factors into transposed orthonormal
-    /// frames. The factors become reflector storage during the operation.
+    /// frames. A deficient Cholesky frame is recovered with Householder QR,
+    /// which uses the original factors as reflector storage.
+    #[allow(clippy::too_many_arguments)]
     pub fn orthonormalize(
         &self,
         stream: &CudaStream,
         factors: &mut DeviceBuffer<f32>,
         frames: &mut DeviceBuffer<f32>,
+        scratch: &mut FrameScratch,
         batch: u32,
         rank: u32,
         vector_len: u32,
     ) -> Result<(), DriverError> {
-        let elements = rank
-            .checked_mul(vector_len)
-            .and_then(|size| size.checked_mul(batch))
-            .filter(|&size| size != 0 && rank <= vector_len)
-            .ok_or(DriverError(1))? as usize;
+        let shape = FrameShape { batch, rank, width: vector_len };
+        let elements = shape.elements()?;
         if factors.len() < elements || frames.len() < elements {
             return Err(DriverError(1));
         }
-        self.0.echelon_householder_frame_kernel(
+        self.cholesky.orthonormalize(stream, factors, frames, scratch, shape)?;
+        self.kernels.echelon_householder_frame_kernel(
             stream,
             grid_x_config(batch, THREADS),
             factors,
             frames,
+            scratch.valid(),
             rank,
             vector_len,
         )
@@ -150,14 +159,19 @@ mod kernels {
     pub fn echelon_householder_frame_kernel(
         mut factors: DisjointSlice<f32>,
         mut frames: DisjointSlice<f32>,
+        valid: &[u32],
         rank: u32,
         vector_len: u32,
     ) {
         static mut REDUCTION: SharedArray<f32, WARPS> = SharedArray::UNINIT;
         static mut REFLECTOR: SharedArray<f32, 2> = SharedArray::UNINIT;
+        let batch = thread::blockIdx_x();
+        if valid[batch as usize] != 0 {
+            return;
+        }
         let (tid, lane, warp) = thread_lane_warp();
         let elements = rank * vector_len;
-        let base = (thread::blockIdx_x() * elements) as usize;
+        let base = (batch * elements) as usize;
         let factors = unsafe { factors.as_mut_ptr().add(base) };
         let frames = unsafe { frames.as_mut_ptr().add(base) };
         // Keep one implicit leading 1 and the reflector coefficient for

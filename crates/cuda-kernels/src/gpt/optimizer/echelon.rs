@@ -12,7 +12,9 @@ use crate::{
     warp_reduce::thread_lane_warp,
 };
 
+mod cholesky;
 mod frame;
+pub use cholesky::FrameScratch;
 pub use frame::FrameModule;
 
 const THREADS: u32 = 128;
