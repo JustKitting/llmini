@@ -13,7 +13,7 @@ use crate::backward::{
     attention_c_proj_backward, causal_attention_backward, layer_norm_backward_add,
     layer_norm_backward_add_amax, layer_norm_backward_amax, qkv_projection_backward,
 };
-use crate::config::uses_value_residual_at_depth;
+use crate::depth_growth::LayerLayout;
 use crate::types::BlockBackwardGrads;
 use crate::{
     AttentionDims, attention_headwise_gate_enabled, attention_headwise_gate_offset,
@@ -23,14 +23,12 @@ use crate::{
 pub fn attention_side_backward(
     args: BlockAttentionBackwardArgs<'_, '_, '_>,
 ) -> Result<Option<u32>, DriverError> {
-    let source_slot = args.block_index;
-    attention_side_backward_at_depth(args, true, crate::GPT2_N_LAYER, source_slot)
+    attention_side_backward_at_depth(args, true, crate::GPT2_N_LAYER.into())
 }
 pub(crate) fn attention_side_backward_at_depth(
     args: BlockAttentionBackwardArgs<'_, '_, '_>,
     add_residual: bool,
-    active_depth: usize,
-    source_slot: usize,
+    layout: LayerLayout,
 ) -> Result<Option<u32>, DriverError> {
     let BlockAttentionBackwardArgs {
         block_index,
@@ -54,7 +52,8 @@ pub(crate) fn attention_side_backward_at_depth(
         scratch,
         seeds,
     } = args;
-    let norm_output_scale = crate::layer_norm_scale(source_slot);
+    let norm_output_scale = crate::layer_norm_scale(layout.source_slot(block_index));
+    let routes_value_residual = layout.mixes_value_residual(block_index);
     let BlockBackwardGrads {
         ln_1: mut ln_1_grads,
         d_canon_a_weight,
@@ -188,7 +187,7 @@ pub(crate) fn attention_side_backward_at_depth(
             saved.row_count,
             dims,
         )?;
-        if uses_value_residual_at_depth(block_index, active_depth) {
+        if routes_value_residual {
             modules.attention.mix_value_residual(
                 rust_kernels_cuda::attention::MixValueResidualArgs {
                     stream,
@@ -232,9 +231,7 @@ pub(crate) fn attention_side_backward_at_depth(
             !use_full_attention,
         )?;
     }
-    let routes_value_residual = uses_value_residual_at_depth(block_index, active_depth);
-    let has_value_residual = uses_value_residual_at_depth(active_depth - 1, active_depth);
-    if routes_value_residual && block_index + 1 == active_depth {
+    if routes_value_residual && block_index + 1 == layout.depth {
         modules
             .attention
             .initialize_value_residual_grad(InitializeValueResidualGradArgs {
@@ -245,7 +242,7 @@ pub(crate) fn attention_side_backward_at_depth(
                 embedding_dim: dims.embedding_dim,
                 qkv_dim: dims.qkv_dim,
             })?;
-    } else if block_index == 0 && has_value_residual {
+    } else if block_index == 0 && layout.mixes_value_residual(layout.depth - 1) {
         modules
             .attention
             .finish_value_residual_grad(FinishValueResidualGradArgs {

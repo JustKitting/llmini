@@ -2,6 +2,7 @@ use cuda_core::DriverError;
 
 use super::forward;
 use super::tensors::AttentionForwardArgs;
+use crate::depth_growth::LayerLayout;
 use crate::random::InitRng;
 use crate::types::{
     HiddenStateDevice, Nvfp4ShapeInit, QkScaleShape, QkScaleTensor, QkvLinear, ResidualLinear,
@@ -18,7 +19,7 @@ impl AttentionWeights {
     pub fn forward_branch<'a, 'scratch>(
         args: AttentionForwardArgs<'a, 'scratch>,
     ) -> Result<HiddenStateDevice<'a>, DriverError> {
-        forward::forward_impl(args, false, crate::GPT2_N_LAYER)
+        forward::forward_impl(args, false, crate::GPT2_N_LAYER.into())
     }
     pub(crate) fn init(rng: &mut InitRng, residual_projection_scale: f32) -> Self {
         Self {
@@ -37,8 +38,8 @@ impl AttentionWeights {
     pub(crate) fn forward_at_depth<'a, 'scratch>(
         args: AttentionForwardArgs<'a, 'scratch>,
         add_residual: bool,
-        active_depth: usize,
+        layout: LayerLayout,
     ) -> Result<HiddenStateDevice<'a>, DriverError> {
-        forward::forward_impl(args, add_residual, active_depth)
+        forward::forward_impl(args, add_residual, layout)
     }
 }

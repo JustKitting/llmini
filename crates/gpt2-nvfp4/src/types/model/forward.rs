@@ -96,8 +96,7 @@ pub(super) fn forward_at_depth<'a>(
     for (block_index, block) in weights.h[..depth].iter().enumerate() {
         hook(block_index, &mut hidden)?;
         hidden = block.forward_at_depth(
-            depth,
-            layout.source_slot(block_index),
+            layout,
             BlockForwardArgs {
                 value_rms,
                 value_projection_observer,

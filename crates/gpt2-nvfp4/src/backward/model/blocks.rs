@@ -70,8 +70,7 @@ pub(super) fn run_blocks(
             d_residual_amax_chunks,
             args.seeds,
             block_index,
-            active_depth,
-            args.layout.source_slot(block_index),
+            args.layout,
             boundary,
         )?;
         if hook(block_index, &mut *args.d_embedding_residual)? {
@@ -102,11 +101,11 @@ fn run_block<'a, 'scratch, 'out>(
     precomputed_d_residual_amax_chunks: Option<u32>,
     seeds: Gpt2BackwardSeeds,
     block_index: usize,
-    active_depth: usize,
-    source_slot: usize,
+    layout: LayerLayout,
     boundary: &mut dyn FnMut(usize, bool, &mut DeviceBuffer<f32>) -> Result<bool, DriverError>,
 ) -> Result<Option<u32>, DriverError> {
     let mut grads = current.reborrow();
+    let source_slot = layout.source_slot(block_index);
     let use_full_attention = uses_full_attention(block_index);
     let branch = block_index * 2;
     let isolated_mlp = boundary(branch + 1, true, d_residual)?;
@@ -163,7 +162,7 @@ fn run_block<'a, 'scratch, 'out>(
         seeds: seeds.attention[block_index],
     };
     let amax =
-        attention_side_backward_at_depth(attention_args, !isolated_attention, active_depth, source_slot)?;
+        attention_side_backward_at_depth(attention_args, !isolated_attention, layout)?;
     Ok(if boundary(branch, false, d_residual)? {
         None
     } else {

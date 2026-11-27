@@ -7,9 +7,14 @@ use crate::AppResult;
 
 pub(super) const NAME: &str = "model.active_depth";
 const SOURCE_BLOCK_POLICY: u32 = 1;
+const SOURCE_BLOCK_AND_VALUE_RESIDUAL_POLICY: u32 = 2;
 
 pub(super) fn extra_tensors(layout: LayerLayout) -> u32 {
-    u32::from(layout.depth != GPT2_N_LAYER || layout.inherit_block_policy)
+    u32::from(
+        layout.depth != GPT2_N_LAYER
+            || layout.inherit_block_policy
+            || layout.value_residual_lineage,
+    )
 }
 
 pub(super) fn write(writer: &mut CheckpointWriter<impl Write>, layout: LayerLayout) -> AppResult {
@@ -19,9 +24,14 @@ pub(super) fn write(writer: &mut CheckpointWriter<impl Write>, layout: LayerLayo
     validate_prefix(layout)?;
     let depth = (layout.depth as u32).to_le_bytes();
     if layout.inherit_block_policy {
+        let policy = if layout.value_residual_lineage {
+            SOURCE_BLOCK_AND_VALUE_RESIDUAL_POLICY
+        } else {
+            SOURCE_BLOCK_POLICY
+        };
         let mut bytes = [0; 8];
         bytes[..4].copy_from_slice(&depth);
-        bytes[4..].copy_from_slice(&SOURCE_BLOCK_POLICY.to_le_bytes());
+        bytes[4..].copy_from_slice(&policy.to_le_bytes());
         writer.write_tensor(NAME, 2, 1.0, &bytes, &[])
     } else {
         writer.write_tensor(NAME, 1, 1.0, &depth, &[])
@@ -36,10 +46,15 @@ pub(super) fn read(tensor: &CheckpointTensor) -> AppResult<LayerLayout> {
         (1, [d0, d1, d2, d3]) => {
             LayerLayout::from(u32::from_le_bytes([*d0, *d1, *d2, *d3]) as usize)
         }
-        (2, [d0, d1, d2, d3, p0, p1, p2, p3])
-            if u32::from_le_bytes([*p0, *p1, *p2, *p3]) == SOURCE_BLOCK_POLICY =>
-        {
-            LayerLayout::grown(u32::from_le_bytes([*d0, *d1, *d2, *d3]) as usize)
+        (2, [d0, d1, d2, d3, p0, p1, p2, p3]) => {
+            let depth = u32::from_le_bytes([*d0, *d1, *d2, *d3]) as usize;
+            match u32::from_le_bytes([*p0, *p1, *p2, *p3]) {
+                SOURCE_BLOCK_POLICY => LayerLayout::grown(depth),
+                SOURCE_BLOCK_AND_VALUE_RESIDUAL_POLICY => {
+                    LayerLayout::grown_with_value_residual_lineage(depth)
+                }
+                _ => return Err("invalid checkpoint active depth policy".into()),
+            }
         }
         _ => return Err("invalid checkpoint active depth descriptor".into()),
     };
@@ -59,6 +74,7 @@ fn validate_prefix(layout: LayerLayout) -> AppResult {
     if (GROWTH..=GPT2_N_LAYER).contains(&depth)
         && depth.is_multiple_of(GROWTH)
         && (depth != GPT2_N_LAYER || layout.inherit_block_policy)
+        && (!layout.value_residual_lineage || layout.inherit_block_policy)
     {
         Ok(())
     } else {
@@ -117,13 +133,27 @@ mod tests {
             let mut tensor = serialized_descriptor(layout)?;
             assert_eq!(tensor.len, 2);
             assert_eq!(read(&tensor)?, layout);
-            tensor.bytes[4] = 2;
+            tensor.bytes[4] = 3;
             assert!(read(&tensor).is_err());
             tensor.bytes[4] = SOURCE_BLOCK_POLICY as u8;
             tensor.bytes[0] |= 1;
             assert!(read(&tensor).is_err());
             tensor.bytes[0] &= !1;
             assert_eq!(take(&mut HashMap::from([(NAME.into(), tensor)]))?, layout);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn growth_checkpoint_preserves_value_residual_lineage() -> AppResult<()> {
+        for depth in (GROWTH..=GPT2_N_LAYER).step_by(GROWTH) {
+            let layout = LayerLayout::grown_with_value_residual_lineage(depth);
+            let tensor = serialized_descriptor(layout)?;
+            assert_eq!(
+                tensor.bytes[4..],
+                SOURCE_BLOCK_AND_VALUE_RESIDUAL_POLICY.to_le_bytes()
+            );
+            assert_eq!(read(&tensor)?, layout);
         }
         Ok(())
     }

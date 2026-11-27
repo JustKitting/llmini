@@ -8,9 +8,10 @@ use super::Trainer;
 use crate::training::launch::TrainConfig;
 use crate::{AppResult, training::TokenDataLoader};
 
-fn configured_growth_trainer() -> AppResult<Trainer> {
+fn configured_growth_trainer(value_residual_lineage: bool) -> AppResult<Trainer> {
     TrainConfig {
         depth_growth: true,
+        depth_growth_value_residual_lineage: value_residual_lineage,
         seed: 0x47505432,
         latent_feedback: false,
         mhc: true,
@@ -112,7 +113,7 @@ fn optimizer_clock(trainer: &Trainer) -> (u32, u32, String) {
 #[ignore = "uses the native B8/S2048 FineWeb/Engram/mHC CUDA trainer"]
 fn native_depth_growth_copies_state_and_reduces_only_active_parameters() -> AppResult {
     assert_eq!((GPT2_BATCH_SIZE, GPT2_SEQ_LEN, GPT2_N_LAYER), (8, 2048, 16));
-    let mut trainer = configured_growth_trainer()?;
+    let mut trainer = configured_growth_trainer(false)?;
     assert_eq!(trainer.layer_layout(), super::LayerLayout::grown(4));
     assert_eq!(trainer.mhc.as_ref().unwrap().active_boundaries, 8);
     assert_eq!(trainer.engram.as_ref().unwrap().active_depth, 4);
@@ -207,13 +208,31 @@ fn native_depth_growth_copies_state_and_reduces_only_active_parameters() -> AppR
 #[test]
 #[ignore = "uses the native NVFP4 CUDA evaluator and a partial Engram/mHC checkpoint"]
 fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
-    let mut trainer = configured_growth_trainer()?;
+    verify_partial_growth_checkpoint(false)
+}
+
+#[test]
+#[ignore = "uses the full native NVFP4 CUDA model to replay the grown value-residual graph"]
+fn partial_growth_checkpoint_replays_value_residual_lineage() -> AppResult {
+    verify_partial_growth_checkpoint(true)
+}
+
+fn verify_partial_growth_checkpoint(value_residual_lineage: bool) -> AppResult {
+    let mut trainer = configured_growth_trainer(value_residual_lineage)?;
     let windows = TokenDataLoader::fineweb_validation_tokens()?;
     let batch = trainer.batch_from_windows(&windows, crate::training::data::VALIDATION_WINDOWS)?;
     trainer.select_training_depth(8)?;
+    let layout = trainer.layer_layout();
+    assert_eq!(layout.value_residual_lineage, value_residual_lineage);
     trainer.materialize_evaluation_weights()?;
     let expected = trainer.eval_token_losses(&batch)?;
     assert!(expected.iter().all(|loss| loss.is_finite()));
+    if value_residual_lineage {
+        trainer.value_residual_lineage = false;
+        let depth_relative = trainer.eval_token_losses(&batch)?;
+        trainer.value_residual_lineage = true;
+        assert_ne!(expected, depth_relative);
+    }
 
     let directory =
         std::env::temp_dir().join(format!("nvfp4-growth-replay-{}", std::process::id()));
@@ -224,7 +243,7 @@ fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
         trainer.select_training_depth(12)?;
         assert_eq!(trainer.active_depth(), 12);
         trainer.load_model(&path)?;
-        assert_eq!(trainer.layer_layout(), super::LayerLayout::grown(8));
+        assert_eq!(trainer.layer_layout(), layout);
         assert_eq!(trainer.mhc.as_ref().unwrap().active_boundaries, 16);
         assert_eq!(trainer.engram.as_ref().unwrap().active_depth, 8);
         assert_eq!(trainer.eval_token_losses(&batch)?, expected);
@@ -235,7 +254,7 @@ fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
         let mut reopened = Trainer::from_checkpoint(0x47505432, &path)?;
         let batch =
             reopened.batch_from_windows(&windows, crate::training::data::VALIDATION_WINDOWS)?;
-        assert_eq!(reopened.layer_layout(), super::LayerLayout::grown(8));
+        assert_eq!(reopened.layer_layout(), layout);
         assert_eq!(reopened.mhc.as_ref().unwrap().active_boundaries, 16);
         assert_eq!(reopened.engram.as_ref().unwrap().active_depth, 8);
         assert_eq!(reopened.eval_token_losses(&batch)?, expected);

@@ -74,6 +74,10 @@ pub(super) struct TrainArgs {
     #[arg(long, conflicts_with = "checkpoint_action")]
     depth_growth: bool,
 
+    /// Preserve existing value-residual connections when LIDAS inserts a block.
+    #[arg(long, requires = "depth_growth")]
+    depth_growth_value_residual_lineage: bool,
+
     /// Training-time ceiling in seconds; overrides TRAIN_MAX_SECONDS.
     #[arg(long, value_parser = positive_seconds)]
     max_seconds: Option<f64>,
@@ -142,6 +146,7 @@ impl TrainArgs {
     pub(super) fn config(&self) -> TrainConfig {
         let mut config = TrainConfig::from_env();
         config.depth_growth = self.depth_growth;
+        config.depth_growth_value_residual_lineage = self.depth_growth_value_residual_lineage;
         if self.latent_feedback {
             config.latent_feedback = true;
         }
@@ -192,6 +197,15 @@ mod depth_growth_cli_tests {
         assert!(!base.config().depth_growth);
         let growth = TrainArgs::try_parse_from(["rust-kernels", "--depth-growth", "--steps", "20000"]).unwrap();
         assert!(growth.config().depth_growth);
+        assert!(!growth.config().depth_growth_value_residual_lineage);
+        let lineage = "--depth-growth-value-residual-lineage";
+        assert!(TrainArgs::try_parse_from(["rust-kernels", lineage]).is_err());
+        assert!(
+            TrainArgs::try_parse_from(["rust-kernels", "--depth-growth", lineage])
+                .unwrap()
+                .config()
+                .depth_growth_value_residual_lineage
+        );
         assert_eq!(growth.config().step_cap, 20_000);
         assert!(TrainArgs::try_parse_from([
             "rust-kernels", "--depth-growth", "--inspect-model", "model.ckpt",

@@ -3,6 +3,7 @@ use rust_kernels_cuda::canon::CanonQuantizeArgs;
 
 use super::args::BlockForwardArgs;
 use super::weights::Gpt2BlockWeights;
+use crate::depth_growth::LayerLayout;
 use crate::types::{
     AttentionForwardArgs, AttentionWeights, HiddenStateDevice, LayerNormWeights, MlpForwardArgs,
     MlpScratch, MlpWeights,
@@ -25,13 +26,12 @@ impl Gpt2BlockWeights {
             &mut HiddenStateDevice<'_>,
         ) -> Result<bool, DriverError>,
     ) -> Result<HiddenStateDevice<'a>, DriverError> {
-        self.forward_at_depth(crate::GPT2_N_LAYER, args.block_index, args, boundary)
+        self.forward_at_depth(crate::GPT2_N_LAYER.into(), args, boundary)
     }
 
     pub(crate) fn forward_at_depth<'a, 'scratch>(
         &self,
-        active_depth: usize,
-        source_slot: usize,
+        layout: LayerLayout,
         args: BlockForwardArgs<'a, 'scratch>,
         boundary: &mut dyn FnMut(
             usize,
@@ -40,6 +40,7 @@ impl Gpt2BlockWeights {
         ) -> Result<bool, DriverError>,
     ) -> Result<HiddenStateDevice<'a>, DriverError> {
         let qkv = args.qkv;
+        let source_slot = layout.source_slot(args.block_index);
         let value_residual = args.value_residual;
         let attention_log_sum_exp = args.attention_log_sum_exp;
         let mlp_activation = args.mlp_activation;
@@ -107,7 +108,7 @@ impl Gpt2BlockWeights {
             tape: attention_tape,
         };
         let mut hidden = AttentionWeights::forward_at_depth(
-            attention_args, !isolated_attention, active_depth,
+            attention_args, !isolated_attention, layout,
         )?;
         boundary(branch, false, &mut hidden)?;
 

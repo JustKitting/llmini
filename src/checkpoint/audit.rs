@@ -55,6 +55,7 @@ pub(crate) fn audit_model(path: &Path) -> AppResult<serde_json::Value> {
             layout = super::depth::read(&tensor)?;
             tensors.push(serde_json::json!({
                 "name": tensor.name, "format": "graph_metadata", "active_depth": layout.depth, "inherited_block_policy": layout.inherit_block_policy,
+                "value_residual_lineage": layout.value_residual_lineage,
             }));
             continue;
         }
@@ -72,6 +73,7 @@ pub(crate) fn audit_model(path: &Path) -> AppResult<serde_json::Value> {
     }
     Ok(serde_json::json!({
         "checkpoint": path, "tensor_count": count, "allocated_values": total, "active_depth": layout.depth, "inherited_block_policy": layout.inherit_block_policy,
+        "value_residual_lineage": layout.value_residual_lineage,
         "nonfinite_values": nonfinite, "tensors": tensors,
         "purpose": "Inspect represented checkpoint values only; no training, no optimizer updates.",
     }))

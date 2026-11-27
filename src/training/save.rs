@@ -46,6 +46,7 @@ impl Trainer {
         let depth = layout.depth;
         self.buffers.optimizer_state.active_depth = depth;
         self.inherit_growth_block_policy = layout.inherit_block_policy;
+        self.value_residual_lineage = layout.value_residual_lineage;
         let mut engram = self
             .uploaded
             .engram

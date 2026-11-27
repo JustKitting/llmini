@@ -9,6 +9,7 @@ const FULL_DEPTH_TAIL_PERCENT: u128 = 15;
 pub struct LayerLayout {
     pub depth: usize,
     pub inherit_block_policy: bool,
+    pub value_residual_lineage: bool,
 }
 
 impl LayerLayout {
@@ -16,6 +17,14 @@ impl LayerLayout {
         Self {
             depth,
             inherit_block_policy: true,
+            value_residual_lineage: false,
+        }
+    }
+
+    pub const fn grown_with_value_residual_lineage(depth: usize) -> Self {
+        Self {
+            value_residual_lineage: true,
+            ..Self::grown(depth)
         }
     }
 
@@ -27,6 +36,45 @@ impl LayerLayout {
             slot
         }
     }
+
+    pub fn mixes_value_residual(self, slot: usize) -> bool {
+        if !self.value_residual_lineage {
+            return crate::config::uses_value_residual_at_depth(slot, self.depth);
+        }
+        slot < self.depth && self.grown_value_mixers()[slot]
+    }
+
+    fn grown_value_mixers(self) -> [bool; crate::GPT2_N_LAYER] {
+        let mut mixers = [false; crate::GPT2_N_LAYER];
+        for (slot, mix) in mixers[..GROWTH].iter_mut().enumerate() {
+            *mix = crate::config::uses_value_residual_at_depth(slot, GROWTH);
+        }
+        for depth in (2 * GROWTH..=self.depth).step_by(GROWTH) {
+            let previous = depth - GROWTH;
+            let transition = GrowthTransition::new(previous, depth).expect("valid growth stage");
+            for (source, destination) in transition.copies() {
+                mixers[destination] = mixers[source];
+            }
+
+            // Surviving layers keep their connections. Spend the added mixer
+            // budget on the new block, retaining inherited connections first.
+            let mut remaining = 3 * depth / 8 - 3 * previous / 8;
+            let inserted = &mut mixers[transition.insert_at..transition.insert_at + GROWTH];
+            for mix in inserted.iter_mut().rev().filter(|mix| **mix) {
+                *mix = remaining > 0;
+                remaining -= usize::from(*mix);
+            }
+            for mix in inserted
+                .iter_mut()
+                .rev()
+                .filter(|mix| !**mix)
+                .take(remaining)
+            {
+                *mix = true;
+            }
+        }
+        mixers
+    }
 }
 
 impl From<usize> for LayerLayout {
@@ -34,6 +82,7 @@ impl From<usize> for LayerLayout {
         Self {
             depth,
             inherit_block_policy: false,
+            value_residual_lineage: false,
         }
     }
 }
@@ -116,6 +165,37 @@ impl GrowthTransition {
 mod tests {
     use super::*;
     use crate::uses_full_attention;
+
+    #[test]
+    fn value_residual_growth_preserves_surviving_connections_and_the_mixer_budget() {
+        let mut previous = LayerLayout::grown_with_value_residual_lineage(GROWTH);
+        for depth in (GROWTH..=crate::GPT2_N_LAYER).step_by(GROWTH) {
+            let current = LayerLayout::grown_with_value_residual_lineage(depth);
+            let active = (0..depth)
+                .filter(|&slot| current.mixes_value_residual(slot))
+                .collect::<Vec<_>>();
+            assert_eq!(active.len(), 3 * depth / 8);
+            assert_ne!(active.first(), Some(&0));
+            assert_eq!(active.last(), Some(&(depth - 1)));
+            if let Some(transition) = GrowthTransition::new(previous.depth, depth) {
+                for old in 0..previous.depth {
+                    let new = old + usize::from(old >= transition.insert_at) * GROWTH;
+                    assert_eq!(
+                        current.mixes_value_residual(new),
+                        previous.mixes_value_residual(old)
+                    );
+                }
+            }
+            match depth {
+                4 => assert_eq!(active, [3]),
+                8 => assert_eq!(active, [3, 6, 7]),
+                12 => assert_eq!(active, [3, 7, 10, 11]),
+                16 => assert_eq!(active, [3, 7, 10, 11, 14, 15]),
+                _ => {}
+            }
+            previous = current;
+        }
+    }
 
     #[test]
     fn twenty_thousand_attempts_reserve_the_full_depth_tail() {

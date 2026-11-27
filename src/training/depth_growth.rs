@@ -18,6 +18,7 @@ impl Trainer {
         LayerLayout {
             depth: self.active_depth(),
             inherit_block_policy: self.inherit_growth_block_policy,
+            value_residual_lineage: self.value_residual_lineage,
         }
     }
 
