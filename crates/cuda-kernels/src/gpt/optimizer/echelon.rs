@@ -5,9 +5,9 @@ use cuda_core::{CudaModule, CudaStream, DeviceBuffer, DeviceCopy, DriverError};
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, thread};
 
 use crate::{
-    block_reduce::block_sum_shared_f32,
+    block_reduce::{block_max_shared_f32_for_warps, block_sum_shared_f32},
     f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32},
-    float_ptx::{fma_f32, max_f32, sqrt_f32},
+    float_ptx::{abs_f32, fma_f32, max_f32, sqrt_f32},
     launch::{grid_x_config, linear_config},
     warp_reduce::thread_lane_warp,
 };
@@ -18,6 +18,7 @@ pub use frame::FrameModule;
 const THREADS: u32 = 128;
 const WARPS: usize = (THREADS / 32) as usize;
 const TAIL_ITERATIONS: usize = 2;
+const COLD_TAIL_ITERATIONS: usize = 6;
 const TAIL_MARGIN: f32 = 1.05;
 
 #[repr(C)]
@@ -47,6 +48,7 @@ pub struct TailState {
     shape: Shape,
     warm: DeviceBuffer<u16>,
     seed: u32,
+    cold: bool,
 }
 
 pub struct TailScratch {
@@ -96,7 +98,12 @@ impl EchelonModule {
             shape.long,
             seed,
         )?;
-        Ok(TailState { shape, warm, seed })
+        Ok(TailState {
+            shape,
+            warm,
+            seed,
+            cold: true,
+        })
     }
 
     /// Estimate the scale of T through its action and its transpose.
@@ -185,8 +192,16 @@ impl EchelonModule {
         // Keep this step's conservative scale when both probes miss. Warm
         // state must try a different direction on the next step.
         let next_seed = state.seed.wrapping_add(0x9e37_79b9);
-        for iteration in 0..TAIL_ITERATIONS {
-            let last = iteration + 1 == TAIL_ITERATIONS;
+        // The seeded first probe can underestimate the residual while its
+        // dominant direction is still being found. Keep the normal two
+        // iterations once the previous update has provided a warm vector.
+        let iterations = if state.cold {
+            COLD_TAIL_ITERATIONS
+        } else {
+            TAIL_ITERATIONS
+        };
+        for iteration in 0..iterations {
+            let last = iteration + 1 == iterations;
             if iteration != 0 || !first_probe_ready {
                 self.0.echelon_thin_vector_kernel(
                     stream,
@@ -232,6 +247,7 @@ impl EchelonModule {
             shape.long,
         )?;
         state.seed = next_seed;
+        state.cold = false;
         Ok(&scratch.inverse)
     }
 
@@ -270,6 +286,22 @@ impl EchelonModule {
             residual,
             head_update,
             len,
+        )
+    }
+
+    pub fn head_gram_spectral_bound(
+        &self,
+        stream: &CudaStream,
+        gram: &DeviceBuffer<f32>,
+        bound: &mut DeviceBuffer<f32>,
+        rank: u32,
+    ) -> Result<(), DriverError> {
+        self.0.echelon_head_gram_spectral_bound_kernel(
+            stream,
+            grid_x_config(1, THREADS),
+            gram,
+            bound,
+            rank,
         )
     }
 
@@ -326,6 +358,30 @@ fn signed_unit(index: u32, seed: u32, width: u32) -> f32 {
 #[cuda_module]
 mod kernels {
     use super::*;
+
+    #[kernel]
+    pub fn echelon_head_gram_spectral_bound_kernel(
+        gram: &[f32],
+        mut bound: DisjointSlice<f32>,
+        rank: u32,
+    ) {
+        static mut REDUCTION: SharedArray<f32, WARPS> = SharedArray::UNINIT;
+        let (tid, lane, warp) = thread_lane_warp();
+        let mut largest = 0.0;
+        for row in (tid..rank).step_by(THREADS as usize) {
+            let mut sum = 0.0;
+            for col in 0..rank {
+                sum += abs_f32(gram[(row * rank + col) as usize]);
+            }
+            largest = max_f32(largest, sum);
+        }
+        let largest = unsafe {
+            block_max_shared_f32_for_warps(&mut REDUCTION, WARPS as u32, largest, lane, warp, 0.0)
+        };
+        if tid == 0 {
+            unsafe { *bound.get_unchecked_mut(0) = largest };
+        }
+    }
 
     #[inline(always)]
     fn normalize(

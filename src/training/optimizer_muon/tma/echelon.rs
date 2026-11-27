@@ -5,10 +5,10 @@ use rust_kernels_cuda::optimizer::echelon::{
 };
 
 use super::{
-    MuonGroupTable, MuonTmaOperandScratch, Runtime, TmaDims, TmaScratchRefs, crop_tma_out,
-    operand_refs, polar_shape, quantize_operand_padded, quantize_operand_padded_with_amax,
-    quantize_operand_transposed_padded, quantize_operand_transposed_padded_with_amax,
-    run_tma_gemm_self_prepared,
+    MuonGroupTable, MuonTmaOperandScratch, Runtime, TmaDims, TmaScratchRefs, bound_source_and_gram,
+    crop_tma_out, operand_refs, polar_shape, quantize_operand_padded,
+    quantize_operand_padded_with_amax, quantize_operand_transposed_padded,
+    quantize_operand_transposed_padded_with_amax, run_tma_gemm_self_prepared,
 };
 
 const HEAD_RANK: u32 = 128;
@@ -204,13 +204,20 @@ impl Echelon {
             &mut s.norm_chunks,
             slot.shape,
         )?;
-        let gram_dims = TmaDims::new(rank, rank, long);
         let square_dims = TmaDims::new(rank, rank, rank);
         let head_dims = TmaDims::new(rank, long, rank);
         for _ in 0..HEAD_ITERATIONS {
             // P <- aP + (bG + cG²)P, with G = PPᵀ. Only the head
             // participates in the quintic; all products use NVFP4.
-            self_product(runtime, tma, &s.polar, &mut s.gram, gram_dims, long)?;
+            bound_head(
+                runtime,
+                tma,
+                &self.kernels,
+                &mut s.polar,
+                &mut s.gram,
+                rank,
+                long,
+            )?;
             self_product(
                 runtime,
                 tma,
@@ -249,6 +256,15 @@ impl Echelon {
             })?;
             std::mem::swap(&mut s.polar, &mut s.next_polar);
         }
+        bound_head(
+            runtime,
+            tma,
+            &self.kernels,
+            &mut s.polar,
+            &mut s.gram,
+            rank,
+            long,
+        )?;
         product(
             runtime,
             tma,
@@ -263,6 +279,39 @@ impl Echelon {
         slot.refreshed = true;
         Ok(())
     }
+}
+
+fn bound_head(
+    runtime: &Runtime,
+    tma: &mut TmaScratchRefs<'_>,
+    kernels: &EchelonModule,
+    head: &mut DeviceBuffer<f32>,
+    gram: &mut DeviceBuffer<f32>,
+    rank: u32,
+    width: u32,
+) -> Result<(), DriverError> {
+    let stream = &runtime.stream;
+    // An entry maximum misses correlated rows. Bound the spectrum of the
+    // symmetric NVFP4 Gram by its largest absolute row sum before the quintic.
+    self_product(
+        runtime,
+        tma,
+        head,
+        gram,
+        TmaDims::new(rank, rank, width),
+        width,
+    )?;
+    kernels.head_gram_spectral_bound(stream, gram, tma.bound_amax, rank)?;
+    bound_source_and_gram(
+        stream,
+        runtime,
+        head,
+        gram,
+        tma.reborrow(),
+        rank,
+        width,
+        false,
+    )
 }
 
 /// Both layouts use the exact amax emitted by momentum preparation. The
@@ -563,5 +612,115 @@ mod tests {
         echelon.apply(&runtime, 0, &zero, &mut residual, &mut update, &mut tma)?;
         assert_eq!(update.to_host_vec(stream)?, [0.0; 15]);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the exact widest Rational NVFP4 matrix geometry"]
+    fn full_width_echelon_rank_128_preserves_head_and_tail() -> crate::AppResult {
+        use crate::training::optimizer_tc_scratch::MuonTmaScratch;
+        use rust_kernels_cuda::nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors;
+
+        let short = gpt2_nvfp4::GPT2_N_EMBD as u32;
+        let long = gpt2_nvfp4::GPT2_QKV as u32;
+        assert_eq!((short, long, HEAD_RANK), (2048, 8320, 128));
+        let runtime = Runtime::new()?;
+        let stream = &runtime.stream;
+        let mut echelon = Echelon::for_shapes(&runtime, [(short, long)].into_iter(), 61)?;
+        let n = (short * long) as usize;
+        let capacity = TmaDims::new(short, long, long);
+        let mut tma = MuonTmaScratch {
+            out_padded: DeviceBuffer::zeroed(stream, (capacity.m * capacity.n) as usize)?,
+            a: MuonTmaOperandScratch::new(
+                stream,
+                (capacity.m * capacity.k) as usize,
+                capacity.m as usize,
+                capacity.k as usize,
+            )?,
+            b: MuonTmaOperandScratch::new(
+                stream,
+                (capacity.n * capacity.k) as usize,
+                capacity.n as usize,
+                capacity.k as usize,
+            )?,
+            bound_amax: DeviceBuffer::zeroed(stream, 1)?,
+            descriptors: TmaNvfp4DeviceScaleDescriptors::new(stream)?,
+        };
+        let mut diagonal = vec![0.0_f32; n];
+        for row in 0..short as usize {
+            diagonal[row * long as usize + row] =
+                if row < HEAD_RANK as usize { 1.0 } else { 0.125 };
+        }
+        let x = DeviceBuffer::from_host(stream, &diagonal)?;
+        drop(diagonal);
+        let mut residual = DeviceBuffer::zeroed(stream, n)?;
+        let mut update = DeviceBuffer::zeroed(stream, n)?;
+        let width = long as usize;
+        for phase in ["cold", "warm"] {
+            let mut scratch = super::super::tma_refs(&mut tma);
+            prepare_fixture_amax(&runtime, &x, &mut scratch)?;
+            echelon.apply(&runtime, 0, &x, &mut residual, &mut update, &mut scratch)?;
+            let represented = update.to_host_vec(stream)?;
+            let polar = echelon.scratch.polar.to_host_vec(stream)?;
+            let head_norm = spectral_probe(&polar, HEAD_RANK as usize, width);
+            let update_norm = spectral_probe(&represented, short as usize, width);
+            assert!(represented.iter().all(|v| v.is_finite()));
+            let mut head_trace = 0.0;
+            let mut tail_trace = 0.0;
+            for (row, values) in represented.chunks_exact(width).enumerate() {
+                let diag = f64::from(values[row]);
+                if row < HEAD_RANK as usize {
+                    head_trace += diag;
+                } else {
+                    tail_trace += diag;
+                }
+            }
+            let head_mean = head_trace / f64::from(HEAD_RANK);
+            let tail_mean = tail_trace / f64::from(short - HEAD_RANK);
+            println!(
+                "phase={phase} short={short} long={long} rank={HEAD_RANK} head_mean={head_mean:.8} tail_mean={tail_mean:.8} head_norm_lower={head_norm:.8} update_norm_lower={update_norm:.8}",
+            );
+            assert!(head_mean > 0.0 && tail_mean > 0.0);
+            assert!(head_norm < 1.0, "unstable head at {phase}: {head_norm}");
+            assert!(
+                update_norm < 3.0_f64.sqrt(),
+                "unstable update at {phase}: {update_norm}"
+            );
+        }
+        Ok(())
+    }
+
+    fn spectral_probe(matrix: &[f32], rows: usize, cols: usize) -> f64 {
+        let mut left = (0..rows)
+            .map(|i| {
+                if (i.wrapping_mul(1789) % 919) & 1 == 0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            })
+            .collect::<Vec<f64>>();
+        let mut right = vec![0.0; cols];
+        let mut right_norm = 0.0;
+        for _ in 0..6 {
+            let norm = left.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm == 0.0 {
+                return 0.0;
+            }
+            right.fill(0.0);
+            for (row, &weight) in matrix.chunks_exact(cols).zip(&left) {
+                for (v, &x) in right.iter_mut().zip(row) {
+                    *v += f64::from(x) * (weight / norm);
+                }
+            }
+            right_norm = right.iter().map(|x| x * x).sum::<f64>().sqrt();
+            for (v, row) in left.iter_mut().zip(matrix.chunks_exact(cols)) {
+                *v = row
+                    .iter()
+                    .zip(&right)
+                    .map(|(&x, &z)| f64::from(x) * z)
+                    .sum::<f64>();
+            }
+        }
+        right_norm
     }
 }

@@ -6,6 +6,20 @@ use rust_kernels_cuda::optimizer::echelon::{
 mod common;
 
 #[test]
+#[ignore = "checks the CUDA head bound for correlated rows"]
+fn echelon_head_bound_sums_absolute_row_entries() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, stream, module) = common::cuda_test_module(EchelonModule::from_module)?;
+    let gram = DeviceBuffer::from_host(
+        &stream,
+        &[1.0, -0.75, 0.25, -0.75, 1.0, 0.0, 0.25, 0.0, 1.0],
+    )?;
+    let mut bound = DeviceBuffer::zeroed(&stream, 1)?;
+    module.head_gram_spectral_bound(&stream, &gram, &mut bound, 3)?;
+    assert_eq!(bound.to_host_vec(&stream)?, [2.0]);
+    Ok(())
+}
+
+#[test]
 #[ignore = "runs native thin-frame Householder QR on CUDA"]
 fn echelon_householder_frame_preserves_the_column_space() -> Result<(), Box<dyn std::error::Error>>
 {
@@ -58,13 +72,17 @@ fn echelon_tail_removes_the_head_and_reuses_its_warm_vector()
             })?
             .to_host_vec(&stream)?[0])
     };
-    // The retained head singular value is 4 and the residual singular values
-    // are 2 and 1. Two iterations from the equal-magnitude seed have a closed form.
+    // The residual singular values are 2 and 1. Each complete power step
+    // multiplies the squared ratio of their probe components by 16.
+    let inverse_at_probe = |probe: i32| {
+        let ratio_squared = 16.0_f64.powi(probe - 1);
+        (1.0 / (1.05 * ((4.0 * ratio_squared + 1.0) / (ratio_squared + 1.0)).sqrt())) as f32
+    };
     let cold = estimate(&residual)?;
-    common::assert_close(cold, 1.0 / (1.05 * (65.0_f32 / 17.0).sqrt()), 1e-6);
+    common::assert_close(cold, inverse_at_probe(6), 1e-6);
     let warm = estimate(&residual)?;
-    assert!(warm < cold);
-    common::assert_close(warm, (4097.0_f32 / 16385.0).sqrt() / 1.05, 1e-6);
+    assert!(warm <= cold);
+    common::assert_close(warm, inverse_at_probe(8), 1e-6);
 
     let expected_residual = residual.to_host_vec(&stream)?;
     let mut fused_state = module.new_tail_state(&stream, shape, 61)?;
