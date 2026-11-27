@@ -44,7 +44,9 @@ pub fn require_tokenizer() -> AppResult {
     {
         return Err("reference documents require the unchanged Mistral v0.1 tokenizer".into());
     }
-    let tokenizer = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/llama2-tokenizer/assets/tokenizers/mistral_v01/tokenizer.json");
-    require_hash(&tokenizer, TOKENIZER_SHA)
+    let actual = format!("{:x}", Sha256::digest(llama2_tokenizer::TOKENIZER_BYTES));
+    if actual != TOKENIZER_SHA {
+        return Err(format!("Mistral v0.1 tokenizer SHA256 {actual}, expected {TOKENIZER_SHA}").into());
+    }
+    Ok(())
 }

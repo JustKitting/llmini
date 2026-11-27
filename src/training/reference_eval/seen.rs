@@ -39,9 +39,9 @@ pub(super) fn score(
     for sample in 0..sample_count {
         // Midpoints of equal strata; independent of losses and gradient norms.
         let row = ((2 * sample + 1) * sources.len()) / (2 * sample_count);
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(sources[row]);
+        let source = Path::new(sources[row]);
         let offset: u64 = offsets[row].parse()?;
-        let mut input = File::open(&source)?;
+        let mut input = File::open(source)?;
         input.seek(SeekFrom::Start(
             offset.checked_mul(2).ok_or("token offset overflow")?,
         ))?;
