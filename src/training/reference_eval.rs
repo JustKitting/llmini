@@ -2,7 +2,12 @@
 use super::{TokenDataLoader, Trainer};
 use crate::{AppResult, reference_validation as reference};
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN};
-use std::{fs, path::Path, time::Instant};
+use std::{
+    fs,
+    io::{BufWriter, Write},
+    path::Path,
+    time::Instant,
+};
 mod answers;
 mod causality;
 mod context;
@@ -25,7 +30,8 @@ pub(in crate::training) fn run(
     if !checkpoint.is_file() {
         return Err(format!("checkpoint does not exist: {}", checkpoint.display()).into());
     }
-    let windows = input::load(documents)?;
+    let reference_input = input::load(documents)?;
+    let windows = &reference_input.windows;
     let checkpoint_sha = reference::sha256(checkpoint)?;
     let output = output.map(Path::to_path_buf).unwrap_or_else(|| {
         checkpoint
@@ -88,10 +94,11 @@ pub(in crate::training) fn run(
         )
         .into());
     }
-    let causality = causality::verify(&mut trainer, &windows)?;
+    let causality = causality::verify(&mut trainer, windows)?;
     let seen_data_replay = seen::score(&mut trainer, checkpoint)?;
 
     let mut nats = 0_f64;
+    let mut window_losses = Vec::with_capacity(windows.len());
     let mut targets = 0_usize;
     let mut batches = 0;
     let mut context_loss = context::ContextLoss::default();
@@ -106,6 +113,7 @@ pub(in crate::training) fn run(
         for (sequence, window) in group.iter().enumerate() {
             let start = sequence * GPT2_SEQ_LEN;
             let sequence_losses = &losses[start..start + GPT2_SEQ_LEN];
+            let mut window_nats = 0_f64;
             for &loss in &sequence_losses[window.lo..window.hi] {
                 if !loss.is_finite() {
                     return Err(format!(
@@ -114,8 +122,10 @@ pub(in crate::training) fn run(
                     .into());
                 }
                 nats += f64::from(loss);
+                window_nats += f64::from(loss);
                 targets += 1;
             }
+            window_losses.push(window_nats);
             context_loss.record(window, sequence_losses);
         }
         batches += 1;
@@ -134,6 +144,10 @@ pub(in crate::training) fn run(
     let reference_bpb = 3.28 * reference::SOURCE_TARGETS as f64
         / reference::RAW_BYTES as f64
         / std::f64::consts::LN_2;
+    let document_losses_path = output.with_extension("document-losses.tsv");
+    let mut document_losses = BufWriter::new(fs::File::create(&document_losses_path)?);
+    reference_input.write_losses(&mut document_losses, &window_losses)?;
+    document_losses.flush()?;
     let result = serde_json::json!({
         "status": "completed",
         "all_scored_losses_finite": true,
@@ -151,6 +165,7 @@ pub(in crate::training) fn run(
         "raw_target_bytes": reference::RAW_BYTES,
         "scored_target_tokens": targets,
         "loss_sum_nats": nats,
+        "document_losses": document_losses_path,
         "mean_token_ce": nats / targets as f64,
         "bits_per_byte": bpb,
         "long_document_context": context_loss.report(),
