@@ -124,7 +124,11 @@ impl CholeskyModule {
         self.0.echelon_frame_gram_kernel(
             stream,
             launch_config(
-                (shape.rank.div_ceil(GRAM_WARPS), shape.rank, shape.batch),
+                (
+                    shape.rank.div_ceil(2 * GRAM_WARPS),
+                    shape.rank,
+                    shape.batch,
+                ),
                 GRAM_THREADS,
             ),
             input,
@@ -174,20 +178,34 @@ mod kernels {
         }
         let (_, lane, warp) = thread_lane_warp();
         let row = thread::blockIdx_y();
-        let col = thread::blockIdx_x() * GRAM_WARPS + warp;
+        let col = 2 * (thread::blockIdx_x() * GRAM_WARPS + warp);
         if col > row {
             return;
         }
         let a = (batch * shape.rank + row) * shape.width;
         let b = (batch * shape.rank + col) * shape.width;
-        let mut dot = 0.0;
+        let paired = col < row;
+        let mut first = 0.0;
+        let mut next = 0.0;
         for k in (lane..shape.width).step_by(32) {
-            dot = fma_f32(input[(a + k) as usize], input[(b + k) as usize], dot);
+            // The two dot products share their left operand and keep the
+            // same per-lane accumulation order as independent warps.
+            let left = input[(a + k) as usize];
+            first = fma_f32(left, input[(b + k) as usize], first);
+            if paired {
+                next = fma_f32(left, input[(b + shape.width + k) as usize], next);
+            }
         }
-        let dot = warp_sum_f32(dot);
+        let first = warp_sum_f32(first);
+        let next = if paired { warp_sum_f32(next) } else { 0.0 };
         if lane == 0 {
             let index = ((batch * shape.rank + col) * shape.rank + row) as usize;
-            unsafe { *gram.get_unchecked_mut(index) = dot };
+            unsafe {
+                *gram.get_unchecked_mut(index) = first;
+                if paired {
+                    *gram.get_unchecked_mut(index + shape.rank as usize) = next;
+                }
+            }
         }
     }
 
