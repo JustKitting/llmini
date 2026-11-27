@@ -20,6 +20,37 @@ const RATIO: RatioObjective = RatioObjective {
     weight: 0.03,
 };
 
+#[derive(Default)]
+struct RoutingCounts {
+    outer_inputs: u64,
+    outer_rows: u64,
+    routed_chunks: u64,
+    backbone_rows: u64,
+}
+
+impl RoutingCounts {
+    fn add(&mut self, outer_inputs: u32, outer_rows: usize, chunks: u32, backbone_rows: u32) {
+        self.outer_inputs += u64::from(outer_inputs);
+        self.outer_rows += outer_rows as u64;
+        self.routed_chunks += u64::from(chunks);
+        self.backbone_rows += u64::from(backbone_rows);
+    }
+
+    fn report(&self) -> serde_json::Value {
+        json!({
+            "outer_inputs": self.outer_inputs,
+            "outer_rows": self.outer_rows,
+            "routed_chunks": self.routed_chunks,
+            "backbone_rows": self.backbone_rows,
+            "inputs_per_chunk": self.outer_inputs as f64 / self.routed_chunks as f64,
+            "inputs_per_backbone_row": self.outer_inputs as f64 / self.backbone_rows as f64,
+            "outer_padding_fraction": 1.0 - self.outer_inputs as f64 / self.outer_rows as f64,
+            "backbone_padding_fraction":
+                1.0 - self.routed_chunks as f64 / self.backbone_rows as f64,
+        })
+    }
+}
+
 pub(in crate::training) fn run(
     training: &Path,
     holdout: &Path,
@@ -66,9 +97,7 @@ pub(in crate::training) fn run(
     let mut elapsed = 0.0;
     let mut attempts = 0;
     let mut trained_bytes = 0_u64;
-    let mut outer_inputs_total = 0_u64;
-    let mut routed_chunks_total = 0_u64;
-    let mut backbone_rows_total = 0_u64;
+    let mut routing = RoutingCounts::default();
     let stop_on_nonfinite = crate::training::env::env_bool("TRAIN_STOP_ON_NONFINITE").unwrap_or(false);
     for index in 0..config.step_cap {
         if elapsed >= config.max_seconds {
@@ -96,9 +125,7 @@ pub(in crate::training) fn run(
         trained_bytes += u64::from(batch.raw_bytes);
         let outer_inputs: u32 = batch.lengths.iter().sum();
         let routed_chunks = step.routed_chunks;
-        outer_inputs_total += u64::from(outer_inputs);
-        routed_chunks_total += u64::from(routed_chunks);
-        backbone_rows_total += u64::from(step.backbone_rows);
+        routing.add(outer_inputs, batch.inputs.len(), routed_chunks, step.backbone_rows);
         let optimizer = step.optimizer;
         let nonfinite = step.has_nonfinite();
         if index.is_multiple_of(config.log_interval)
@@ -155,8 +182,8 @@ pub(in crate::training) fn run(
         "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": RATIO.target,
         "ratio_loss_weight": RATIO.weight, "attempts": attempts, "completed_steps": updates,
         "trained_bytes": trained_bytes, "train_seconds": elapsed, "holdout": metrics,
-        "outer_inputs": outer_inputs_total, "routed_chunks": routed_chunks_total,
-        "backbone_rows": backbone_rows_total,
+        "outer_inputs": routing.outer_inputs, "routed_chunks": routing.routed_chunks,
+        "backbone_rows": routing.backbone_rows, "training_routing": routing.report(),
     });
     let temporary = output.join("holdout.json.partial");
     let metrics_output = File::create_new(&temporary)?;
@@ -237,20 +264,27 @@ fn score_averaged(
     let mut bytes = 0_u64;
     let mut targets = 0_u64;
     let mut nll = 0.0_f64;
+    let mut routing = RoutingCounts::default();
     let mut digest = Sha256::new();
     let mut raw = Vec::new();
     let (batch_size, context) = scratch.batch_shape();
     let continuation_stride =
         (context as usize * reference_validation::STRIDE / reference_validation::CONTEXT) as u32;
     while let Some(batch) = documents.next_holdout_batch(batch_size, context, continuation_stride)? {
-        let losses = trainer.score_hnet_bytes(
+        let scores = trainer.score_hnet_bytes(
             scratch,
             &batch,
             weights.embedding,
             weights.hierarchy(),
             RATIO,
         )?;
-        nll += losses.into_iter().map(f64::from).sum::<f64>();
+        routing.add(
+            batch.lengths.iter().sum(),
+            batch.inputs.len(),
+            scores.routed_chunks,
+            scores.backbone_rows,
+        );
+        nll += scores.losses.into_iter().map(f64::from).sum::<f64>();
         bytes += u64::from(batch.raw_bytes);
         targets += u64::from(batch.scored_targets);
         raw.clear();
@@ -272,6 +306,7 @@ fn score_averaged(
         "bits_per_byte": nll / (std::f64::consts::LN_2 * bytes as f64),
         "scored_targets": targets, "raw_bytes": bytes,
         "continuation_stride_bytes": continuation_stride,
+        "routing": routing.report(),
         "raw_sha256": format!("{:x}", digest.finalize()),
     }))
 }

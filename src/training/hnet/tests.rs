@@ -415,7 +415,8 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     assert_eq!(trainer.buffers.optimizer_state.step, 1);
     let mut outer_checkpoint = Vec::new();
     parameters.write_weights(&stream, &mut outer_checkpoint, 128)?;
-    for (&target, &loss) in batch.targets.iter().zip(&losses) {
+    assert!(losses.routed_chunks >= 2 && losses.routed_chunks <= losses.backbone_rows);
+    for (&target, &loss) in batch.targets.iter().zip(&losses.losses) {
         if target == u32::MAX {
             assert_eq!(loss, 0.0);
         } else {

@@ -77,6 +77,13 @@ pub(super) struct HierarchyAdjoints {
     pub byte_readout: DeviceBuffer<f32>,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) struct HnetScores {
+    pub losses: Vec<f32>,
+    pub routed_chunks: u32,
+    pub backbone_rows: u32,
+}
+
 pub(super) struct HierarchyScratch {
     shape: StageShape,
     stage: HnetStage,
@@ -275,7 +282,7 @@ impl Trainer {
         embedding: &UploadedNvfp4,
         weights: HierarchyWeights<'_>,
         ratio: RatioObjective,
-    ) -> AppResult<Vec<f32>> {
+    ) -> AppResult<HnetScores> {
         let shape = scratch.shape;
         let embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)?;
         let (encoder_output, _) = forward_stack(
@@ -344,7 +351,11 @@ impl Trainer {
             weights.byte_readout,
             shape.features,
         )?;
-        Ok(losses.to_host_vec(&stream)?)
+        Ok(HnetScores {
+            losses: losses.to_host_vec(&stream)?,
+            routed_chunks: plan.routed_chunks(),
+            backbone_rows: plan.batch() * plan.inner_stride(),
+        })
     }
 
     /// Differentiate the native byte hierarchy. The trunk gradients stay in
