@@ -1,6 +1,6 @@
 use std::{fs::File, io::BufReader, path::Path, time::Instant};
 
-use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN, Gpt2Rng};
+use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_MLP_ROUTE_TILE, GPT2_SEQ_LEN, Gpt2Rng};
 use rust_kernels_cuda::hnet_stage::RatioObjective;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -32,7 +32,7 @@ pub(in crate::training) fn run(
     let mut documents = open(training)?;
     open(holdout)?.require_document_layout()?;
     let batch_size = GPT2_BATCH_SIZE as u32;
-    let stride = GPT2_SEQ_LEN as u32;
+    let stride = documents.training_stride(GPT2_SEQ_LEN as u32, GPT2_MLP_ROUTE_TILE as u32)?;
     let mut pending = documents.next_batch(batch_size, stride)?;
     if pending.is_none() {
         return Err("the H-Net training file has no byte targets".into());
@@ -49,11 +49,12 @@ pub(in crate::training) fn run(
     let mut rng = Gpt2Rng::new(config.seed ^ 0x5f4e_4554);
     println!("run_dir={}", output.display());
     println!(
-        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} outer_width={} encoder_layers={} decoder_layers={} ratio={} seed={} steps={}",
+        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} seed={} steps={}",
         training.display(),
         holdout.display(),
         batch_size,
         stride,
+        GPT2_SEQ_LEN,
         OUTER_WIDTH,
         OUTER_LAYERS,
         OUTER_LAYERS,
@@ -97,8 +98,9 @@ pub(in crate::training) fn run(
             || nonfinite
         {
             println!(
-                "hnet_step attempt={attempts} optimizer_step={} byte_ce={:.8} ratio_loss={:.8} grad_norm={:.6} skipped={} skip_loss_spike={} skip_grad_norm_spike={} skip_non_finite={} step_ms={:.3} trained_bytes={trained_bytes}",
+                "hnet_step attempt={attempts} optimizer_step={} routed_stride={} byte_ce={:.8} ratio_loss={:.8} grad_norm={:.6} skipped={} skip_loss_spike={} skip_grad_norm_spike={} skip_non_finite={} step_ms={:.3} trained_bytes={trained_bytes}",
                 trainer.buffers.optimizer_state.step,
+                step.backbone_rows / batch_size,
                 step.byte_ce,
                 step.ratio_loss,
                 optimizer.grad_norm,
@@ -127,7 +129,7 @@ pub(in crate::training) fn run(
     let backbone = output.join("hnet-backbone.ckpt.partial");
     let outer = output.join("hnet-outer.ckpt.partial");
     trainer.save_model(&backbone)?;
-    parameters.save_weights(&trainer.runtime.stream, &outer)?;
+    parameters.save_weights(&trainer.runtime.stream, &outer, stride)?;
     std::fs::rename(backbone, output.join(BACKBONE_FILE))?;
     std::fs::rename(outer, output.join(OUTER_FILE))?;
     let updates = trainer.buffers.optimizer_state.step;
@@ -139,7 +141,8 @@ pub(in crate::training) fn run(
     );
     let report = json!({
         "training_documents": training, "holdout_documents": holdout, "seed": config.seed,
-        "batch_size": batch_size, "context_bytes": stride, "encoder_layers": OUTER_LAYERS,
+        "batch_size": batch_size, "context_bytes": stride, "routed_context": GPT2_SEQ_LEN,
+        "encoder_layers": OUTER_LAYERS,
         "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": RATIO.target,
         "ratio_loss_weight": RATIO.weight, "attempts": attempts, "completed_steps": updates,
         "trained_bytes": trained_bytes, "train_seconds": elapsed, "holdout": metrics,
@@ -182,10 +185,11 @@ pub(in crate::training) fn evaluate(
     open(holdout)?.require_document_layout()?;
     let mut trainer = Trainer::from_hnet_backbone_checkpoint(0x47505432, File::open(&backbone)?)?;
     let snapshot = Snapshot::load(&trainer.runtime, &outer, OUTER_LAYERS)?;
+    let context = snapshot.byte_context.unwrap_or(GPT2_SEQ_LEN as u32);
     let mut scratch = HierarchyScratch::new(
         &trainer.runtime,
         GPT2_BATCH_SIZE as u32,
-        GPT2_SEQ_LEN as u32,
+        context,
         OUTER_WIDTH as u32,
     )?;
     let metrics = score_averaged(&mut trainer, &mut scratch, holdout, snapshot.weights())?;
@@ -195,7 +199,8 @@ pub(in crate::training) fn evaluate(
         "outer_checkpoint": outer,
         "outer_sha256": outer_sha,
         "holdout_documents": holdout,
-        "context_bytes": GPT2_SEQ_LEN,
+        "context_bytes": context,
+        "routed_context": GPT2_SEQ_LEN,
         "batch_size": GPT2_BATCH_SIZE,
         "holdout": metrics,
     });
@@ -223,13 +228,10 @@ fn score_averaged(
     let mut nll = 0.0_f64;
     let mut digest = Sha256::new();
     let mut raw = Vec::new();
+    let (batch_size, context) = scratch.batch_shape();
     let continuation_stride =
-        (GPT2_SEQ_LEN * reference_validation::STRIDE / reference_validation::CONTEXT) as u32;
-    while let Some(batch) = documents.next_holdout_batch(
-        GPT2_BATCH_SIZE as u32,
-        GPT2_SEQ_LEN as u32,
-        continuation_stride,
-    )? {
+        (context as usize * reference_validation::STRIDE / reference_validation::CONTEXT) as u32;
+    while let Some(batch) = documents.next_holdout_batch(batch_size, context, continuation_stride)? {
         let losses = trainer.score_hnet_bytes(
             scratch,
             &batch,

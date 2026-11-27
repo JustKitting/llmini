@@ -15,6 +15,7 @@ use crate::{
 };
 
 pub(super) struct HnetStep {
+    pub backbone_rows: u32,
     pub byte_ce: f32,
     pub ratio_loss: f32,
     pub optimizer: OptimizerTrace,
@@ -35,6 +36,7 @@ mod tests {
     #[test]
     fn hnet_separates_finite_spike_rejections_from_numerical_failures() {
         let mut step = HnetStep {
+            backbone_rows: 128,
             byte_ce: 5.0,
             ratio_loss: 0.03,
             optimizer: OptimizerTrace {
@@ -91,6 +93,7 @@ impl Trainer {
         let result = self.update_hnet_backbone(adjoints.backbone_rows, Some(loss))?;
         parameters.update(&self.runtime, step, &result, rng)?;
         Ok(HnetStep {
+            backbone_rows: adjoints.backbone_rows,
             byte_ce,
             ratio_loss,
             optimizer: result.trace,

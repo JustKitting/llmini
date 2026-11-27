@@ -414,7 +414,7 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     )?;
     assert_eq!(trainer.buffers.optimizer_state.step, 1);
     let mut outer_checkpoint = Vec::new();
-    parameters.write_weights(&stream, &mut outer_checkpoint)?;
+    parameters.write_weights(&stream, &mut outer_checkpoint, 128)?;
     for (&target, &loss) in batch.targets.iter().zip(&losses) {
         if target == u32::MAX {
             assert_eq!(loss, 0.0);
@@ -461,6 +461,7 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
         Trainer::from_hnet_backbone_checkpoint(0x47505432, backbone_checkpoint.as_slice())?;
     drop(backbone_checkpoint);
     let snapshot = Snapshot::read(&reopened.runtime, outer_checkpoint.as_slice(), 1)?;
+    assert_eq!(snapshot.byte_context, Some(128));
     let mut scratch = HierarchyScratch::new(&reopened.runtime, 2, 128, OUTER_WIDTH as u32)?;
     let saved = snapshot.weights();
     let saved_losses = reopened.score_hnet_bytes(

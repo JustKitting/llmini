@@ -101,16 +101,18 @@ impl WeightViews<'_> {
 }
 
 impl Parameters {
-    pub fn save_weights(&self, stream: &CudaStream, path: &Path) -> AppResult {
-        self.write_weights(stream, File::create_new(path)?)
+    pub fn save_weights(&self, stream: &CudaStream, path: &Path, byte_context: u32) -> AppResult {
+        self.write_weights(stream, File::create_new(path)?, byte_context)
     }
 
     pub(super) fn write_weights(
         &self,
         stream: &CudaStream,
-        output: impl std::io::Write,
+        mut output: impl std::io::Write,
+        byte_context: u32,
     ) -> AppResult {
         use crate::checkpoint::{CheckpointWriter, write_nvfp4_tensor};
+        use std::io::Write;
         let parameters = self
             .encoder
             .iter()
@@ -135,12 +137,18 @@ impl Parameters {
                 &self.residual_bias,
                 &self.padding,
             ]);
-        let mut writer = CheckpointWriter::new(BufWriter::new(output));
-        writer.write_header(u32::try_from(parameters.clone().count())?)?;
-        for parameter in parameters {
-            write_nvfp4_tensor(&mut writer, stream, &parameter.name, &parameter.tensor)?;
+        {
+            let mut writer = CheckpointWriter::new(BufWriter::new(&mut output));
+            writer.write_header(u32::try_from(parameters.clone().count())?)?;
+            for parameter in parameters {
+                write_nvfp4_tensor(&mut writer, stream, &parameter.name, &parameter.tensor)?;
+            }
+            writer.finish()?;
         }
-        writer.finish()
+        output.write_all(super::snapshot::BYTE_CONTEXT_TRAILER)?;
+        output.write_all(&byte_context.to_le_bytes())?;
+        output.flush()?;
+        Ok(())
     }
 
     pub fn new(trainer: &mut Trainer, layers: usize, ratio: f32, seed: u64) -> AppResult<Self> {

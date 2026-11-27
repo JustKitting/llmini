@@ -66,6 +66,15 @@ impl<R: Read> ByteDocuments<R> {
         self.read_batch(batch, stride, stride)
     }
 
+    pub fn training_stride(&self, document_stride: u32, alignment: u32) -> io::Result<u32> {
+        match self.packed_max_inputs {
+            Some(maximum) => maximum
+                .checked_next_multiple_of(alignment)
+                .ok_or_else(|| invalid_data("packed H-Net byte context overflows")),
+            None => Ok(document_stride),
+        }
+    }
+
     /// Replay the same document's recent inputs as context for new targets.
     /// Context-only rows are visible to the model and masked from the loss.
     pub fn next_holdout_batch(

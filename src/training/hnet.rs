@@ -71,9 +71,13 @@ impl Trainer {
         }
         let batch_size = plan.batch();
         let seq_len = plan.inner_stride();
-        if batch_size as usize > GPT2_BATCH_SIZE
-            || seq_len as usize > GPT2_SEQ_LEN
-            || plan.features() as usize > GPT2_N_EMBD
+        if batch_size as usize > GPT2_BATCH_SIZE || seq_len as usize > GPT2_SEQ_LEN {
+            return Err(format!(
+                "H-Net routing produced {batch_size} sequences with {seq_len} aligned chunks each; native backbone capacity is {GPT2_BATCH_SIZE} by {GPT2_SEQ_LEN}"
+            )
+            .into());
+        }
+        if plan.features() as usize > GPT2_N_EMBD
             || !seq_len.is_multiple_of(GPT2_MLP_ROUTE_TILE as u32)
             || !plan.uses_stream(&self.runtime.stream)
         {

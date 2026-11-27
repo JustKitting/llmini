@@ -1,11 +1,11 @@
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::{BufRead, BufReader, Read},
     path::Path,
 };
 
 use cuda_core::DeviceBuffer;
-use gpt2_nvfp4::GPT2_N_EMBD;
+use gpt2_nvfp4::{GPT2_N_EMBD, KDA_CHUNK_SIZE};
 use rust_kernels_cuda::{
     hnet_byte_head::{BYTE_BOS, BYTE_LOGIT_STRIDE},
     nvfp4::csf,
@@ -22,6 +22,7 @@ use crate::{
 
 pub(super) const BACKBONE_FILE: &str = "hnet-backbone.ckpt";
 pub(super) const OUTER_FILE: &str = "hnet-outer.ckpt";
+pub(super) const BYTE_CONTEXT_TRAILER: &[u8; 4] = b"CTX1";
 
 struct Block {
     qkv: UploadedNvfp4,
@@ -42,6 +43,7 @@ impl Block {
 }
 
 pub(super) struct Snapshot {
+    pub byte_context: Option<u32>,
     encoder: Vec<Block>,
     decoder: Vec<Block>,
     encoder_norm: UploadedNvfp4,
@@ -124,11 +126,31 @@ impl Snapshot {
         let residual = take("hnet.skip", width, width)?;
         let residual_bias = take("hnet.skip.bias", 1, width)?;
         let padding = take("hnet.width_padding", 1, added)?;
+        // Older outer checkpoints end after the last weight tensor.
+        let mut input = reader.into_inner();
+        let byte_context = if input.fill_buf()?.is_empty() {
+            None
+        } else {
+            let mut marker = [0; 4];
+            let mut context = [0; 4];
+            input.read_exact(&mut marker)?;
+            input.read_exact(&mut context)?;
+            let context = u32::from_le_bytes(context);
+            if &marker != BYTE_CONTEXT_TRAILER
+                || context == 0
+                || !context.is_multiple_of(KDA_CHUNK_SIZE as u32)
+                || !input.fill_buf()?.is_empty()
+            {
+                return Err("invalid H-Net byte context in outer checkpoint".into());
+            }
+            Some(context)
+        };
         let mut represented_padding = DeviceBuffer::zeroed(stream, added)?;
         let mut scratch = DeviceBuffer::zeroed(stream, added)?;
         represent_padding(runtime, &padding, &mut scratch, &mut represented_padding)?;
         stream.synchronize()?;
         Ok(Self {
+            byte_context,
             encoder,
             decoder,
             encoder_norm,

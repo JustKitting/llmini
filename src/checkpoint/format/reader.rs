@@ -20,6 +20,10 @@ impl<R: Read> CheckpointReader<R> {
         Self { reader }
     }
 
+    pub fn into_inner(self) -> BufReader<R> {
+        self.reader
+    }
+
     pub fn read_header(&mut self) -> AppResult<u32> {
         let mut magic = vec![0_u8; MAGIC.len()];
         self.reader.read_exact(&mut magic)?;

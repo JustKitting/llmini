@@ -95,6 +95,10 @@ struct ByteReadoutScratch {
 }
 
 impl HierarchyScratch {
+    pub(super) fn batch_shape(&self) -> (u32, u32) {
+        (self.shape.batch, self.shape.outer_stride)
+    }
+
     #[cfg(test)]
     pub(super) fn assert_byte_pack_matches_rescan(
         &self,
