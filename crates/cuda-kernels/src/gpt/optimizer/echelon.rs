@@ -19,6 +19,7 @@ pub use frame::FrameModule;
 
 const THREADS: u32 = 128;
 const WARPS: usize = (THREADS / 32) as usize;
+const TAIL_TRANSPOSE_THREADS: u32 = 32;
 const TAIL_ITERATIONS: usize = 2;
 const COLD_TAIL_ITERATIONS: usize = 6;
 const TAIL_MARGIN: f32 = 1.05;
@@ -226,7 +227,7 @@ impl EchelonModule {
             }
             self.0.echelon_tail_transpose_kernel(
                 stream,
-                linear_config(shape.long, THREADS),
+                linear_config(shape.long, TAIL_TRANSPOSE_THREADS),
                 residual,
                 &scratch.w,
                 &mut scratch.next_z,
@@ -506,7 +507,9 @@ mod kernels {
         mut z: DisjointSlice<f32>,
         shape: Shape,
     ) {
-        let column = thread::blockIdx_x() * THREADS + thread::threadIdx_x();
+        // Spread the columns over more SMs without reordering a column's
+        // sequential dot product. Adjacent lanes still load contiguous values.
+        let column = thread::blockIdx_x() * TAIL_TRANSPOSE_THREADS + thread::threadIdx_x();
         if column < shape.long {
             let mut sum = 0.0;
             for row in 0..shape.short {
