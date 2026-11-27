@@ -18,9 +18,14 @@ macro_rules! cross_entropy_loss {
     ) => {
         let $row_base = $row as usize * $params.vocab_size as usize;
         let mut local_max = f32::NEG_INFINITY;
+        let mut local_argmax = f32::NEG_INFINITY;
         let mut $col = $thread;
         while $col < $params.vocab_size {
-            local_max = max_f32(local_max, $logits[$row_base + $col as usize]);
+            let score = $logits[$row_base + $col as usize];
+            if score > local_max || (score == local_max && local_argmax == f32::NEG_INFINITY) {
+                local_argmax = -($col as f32);
+            }
+            local_max = max_f32(local_max, score);
             $col += CROSS_ENTROPY_THREADS_PER_BLOCK;
         }
         let $row_max = unsafe {
@@ -33,14 +38,10 @@ macro_rules! cross_entropy_loss {
                 f32::NEG_INFINITY,
             )
         };
-        // Exclude exactly one maximum, retaining all tied classes.
-        let mut local_argmax = f32::NEG_INFINITY;
-        $col = $thread;
-        while $col < $params.vocab_size {
-            if $logits[$row_base + $col as usize] == $row_max {
-                local_argmax = max_f32(local_argmax, -($col as f32));
-            }
-            $col += CROSS_ENTROPY_THREADS_PER_BLOCK;
+        // Select the earliest row maximum across threads. The loss below
+        // excludes that one term and retains all the other tied classes.
+        if local_max != $row_max {
+            local_argmax = f32::NEG_INFINITY;
         }
         let maximum_col = -unsafe {
             block_max_shared_f32_for_warps(
