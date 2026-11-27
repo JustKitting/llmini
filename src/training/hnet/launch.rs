@@ -30,7 +30,7 @@ pub(in crate::training) fn run(
         return Err("H-Net training and holdout must use separate byte documents".into());
     }
     let mut documents = open(training)?;
-    open(holdout)?;
+    open(holdout)?.require_document_layout()?;
     let batch_size = GPT2_BATCH_SIZE as u32;
     let stride = GPT2_SEQ_LEN as u32;
     let mut pending = documents.next_batch(batch_size, stride)?;
@@ -179,7 +179,7 @@ pub(in crate::training) fn evaluate(
     let outer = run.join(OUTER_FILE);
     let backbone_sha = crate::reference_validation::sha256(&backbone)?;
     let outer_sha = crate::reference_validation::sha256(&outer)?;
-    open(holdout)?;
+    open(holdout)?.require_document_layout()?;
     let mut trainer = Trainer::from_hnet_backbone_checkpoint(0x47505432, File::open(&backbone)?)?;
     let snapshot = Snapshot::load(&trainer.runtime, &outer, OUTER_LAYERS)?;
     let mut scratch = HierarchyScratch::new(

@@ -1,4 +1,4 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -8,6 +8,10 @@ mod byte_reference;
 mod byte_training;
 #[path = "prepare_fineweb/curated.rs"]
 mod curated;
+#[path = "../hnet_packed_data.rs"]
+mod hnet_packed_data;
+#[path = "prepare_fineweb/packed_hnet.rs"]
+mod packed_hnet;
 #[path = "prepare_fineweb/reference.rs"]
 mod reference;
 #[path = "../reference_validation.rs"]
@@ -17,7 +21,10 @@ mod reference_validation;
 type AppResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[derive(Parser)]
+#[command(args_conflicts_with_subcommands = true)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Reproduce byte documents from the local FineWeb Parquets and native training shards.
     #[arg(long, requires_all = ["training_byte_output", "training_byte_documents"],
         conflicts_with_all = ["reference_tokens", "reference_byte_documents", "curated_parquet"])]
@@ -57,8 +64,41 @@ struct Args {
     exclude_answers: Vec<PathBuf>,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Write aligned native BPE and H-Net byte training samples.
+    PackHnet {
+        #[arg(long)]
+        documents: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long, default_value = "2048")]
+        token_context: NonZeroUsize,
+        #[arg(long, default_value = "8")]
+        batch_size: NonZeroUsize,
+        #[arg(long, default_value = "20000")]
+        steps: NonZeroUsize,
+    },
+}
+
 fn main() -> AppResult {
     let args = Args::parse();
+    if let Some(Command::PackHnet {
+        documents,
+        output,
+        token_context,
+        batch_size,
+        steps,
+    }) = args.command
+    {
+        return packed_hnet::prepare(
+            &documents,
+            &output,
+            token_context.get(),
+            batch_size.get(),
+            steps.get(),
+        );
+    }
     if let (Some(source), Some(output), Some(documents)) = (
         args.training_byte_fineweb,
         args.training_byte_output,

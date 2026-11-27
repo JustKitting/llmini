@@ -1,5 +1,7 @@
 use std::io::{self, Read};
 
+use crate::hnet_packed_data;
+
 use rust_kernels_cuda::hnet_byte_head::{BYTE_BOS, BYTE_EOS, BYTE_PADDING_TARGET};
 
 pub(super) const MAGIC: &[u8] = b"NVFP4_REFERENCE_BYTES_V1\n";
@@ -9,6 +11,7 @@ pub(super) const MAGIC: &[u8] = b"NVFP4_REFERENCE_BYTES_V1\n";
 pub(super) struct ByteDocuments<R> {
     input: R,
     records: u32,
+    packed_max_inputs: Option<u32>,
     current: Option<Document>,
     scratch: Vec<u8>,
     context: Vec<u32>,
@@ -34,17 +37,24 @@ impl<R: Read> ByteDocuments<R> {
     pub fn new(mut input: R) -> io::Result<Self> {
         let mut magic = [0; MAGIC.len()];
         input.read_exact(&mut magic)?;
-        if magic != MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "incorrect byte document header",
-            ));
+        let packed = magic == hnet_packed_data::MAGIC;
+        if !packed && magic != MAGIC {
+            return Err(invalid_data("incorrect byte data header"));
         }
-        let mut count = [0; 4];
-        input.read_exact(&mut count)?;
+        let records = read_u32(&mut input)?;
+        let packed_max_inputs = if packed {
+            let inputs = read_u32(&mut input)?;
+            if records == 0 || inputs == 0 {
+                return Err(invalid_data("empty packed byte data"));
+            }
+            Some(inputs)
+        } else {
+            None
+        };
         Ok(Self {
             input,
-            records: u32::from_le_bytes(count),
+            records,
+            packed_max_inputs,
             current: None,
             scratch: Vec::new(),
             context: Vec::new(),
@@ -64,7 +74,17 @@ impl<R: Read> ByteDocuments<R> {
         context: u32,
         continuation_stride: u32,
     ) -> io::Result<Option<ByteBatch>> {
+        self.require_document_layout()?;
         self.read_batch(batch, context, continuation_stride)
+    }
+
+    pub fn require_document_layout(&self) -> io::Result<()> {
+        if self.packed_max_inputs.is_some() {
+            return Err(invalid_data(
+                "H-Net holdout requires individual document frames",
+            ));
+        }
+        Ok(())
     }
 
     fn read_batch(
@@ -79,6 +99,19 @@ impl<R: Read> ByteDocuments<R> {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "incorrect byte batch shape")
             })? as usize;
+        if let Some(maximum) = self.packed_max_inputs {
+            if maximum > context {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "packed H-Net data requires a byte context of at least {maximum}, configured {context}"
+                    ),
+                ));
+            }
+            if !self.records.is_multiple_of(batch) {
+                return Err(invalid_data("packed H-Net data requires complete batches"));
+            }
+        }
         let mut result = ByteBatch {
             inputs: vec![BYTE_BOS; rows],
             targets: vec![BYTE_PADDING_TARGET; rows],
@@ -87,6 +120,14 @@ impl<R: Read> ByteDocuments<R> {
             scored_targets: 0,
             raw_bytes: 0,
         };
+        if let Some(maximum) = self.packed_max_inputs {
+            if self.records == 0 {
+                self.finish()?;
+                return Ok(None);
+            }
+            self.read_packed(&mut result, maximum)?;
+            return Ok(Some(result));
+        }
         let context = context as usize;
         let continuation_stride = continuation_stride as usize;
         if continuation_stride == context {
@@ -143,6 +184,50 @@ impl<R: Read> ByteDocuments<R> {
         Ok((result.scored_targets > 0).then_some(result))
     }
 
+    fn read_packed(&mut self, batch: &mut ByteBatch, maximum: u32) -> io::Result<()> {
+        for (row, length) in batch.lengths.iter_mut().enumerate() {
+            let symbols = read_u32(&mut self.input)?;
+            let prefix = read_u32(&mut self.input)?;
+            let inputs = symbols
+                .checked_sub(1)
+                .filter(|&count| count <= maximum)
+                .ok_or_else(|| invalid_data("packed row exceeds its declared byte context"))?;
+            if !(1..symbols).contains(&prefix) {
+                return Err(invalid_data("packed row has an invalid context prefix"));
+            }
+            let size = usize::try_from(u64::from(symbols) * 2)
+                .map_err(|_| invalid_data("packed byte row is too large"))?;
+            self.scratch.resize(size, 0);
+            self.input.read_exact(&mut self.scratch)?;
+            let mut decoded = self
+                .scratch
+                .chunks_exact(2)
+                .map(|word| u32::from(u16::from_le_bytes([word[0], word[1]])));
+            let mut previous = decoded.next().expect("validated packed symbol count");
+            let first = row * batch.stride as usize;
+            let mut scored = 0;
+            for (column, symbol) in decoded.enumerate() {
+                if previous > BYTE_BOS || symbol > BYTE_BOS {
+                    return Err(invalid_data("packed row contains an invalid byte symbol"));
+                }
+                batch.inputs[first + column] = previous;
+                if column + 1 >= prefix as usize && symbol != BYTE_BOS {
+                    batch.targets[first + column] = symbol;
+                    batch.raw_bytes += u32::from(symbol < BYTE_EOS);
+                    scored += 1;
+                }
+                previous = symbol;
+            }
+            if scored == 0 {
+                return Err(invalid_data("packed row has no scored targets"));
+            }
+            *length = inputs;
+            batch.scored_targets += scored;
+            self.records -= 1;
+        }
+        Ok(())
+    }
+
     fn advance_document(&mut self) -> io::Result<bool> {
         if self.current.is_some() {
             return Ok(true);
@@ -170,18 +255,29 @@ impl<R: Read> ByteDocuments<R> {
                 return Ok(true);
             }
         }
+        self.finish()?;
+        Ok(false)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
         if !self.exhausted {
-            let mut trailing = [0];
-            if self.input.read(&mut trailing)? != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "bytes after final framed document",
-                ));
+            if self.input.read(&mut [0])? != 0 {
+                return Err(invalid_data("bytes after final byte record"));
             }
             self.exhausted = true;
         }
-        Ok(false)
+        Ok(())
     }
+}
+
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn read_u32(input: &mut impl Read) -> io::Result<u32> {
+    let mut word = [0; 4];
+    input.read_exact(&mut word)?;
+    Ok(u32::from_le_bytes(word))
 }
 
 #[cfg(test)]
