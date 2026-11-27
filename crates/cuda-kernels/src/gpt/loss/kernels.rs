@@ -1,9 +1,7 @@
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, thread};
 
 use super::{CROSS_ENTROPY_THREADS_PER_BLOCK, CROSS_ENTROPY_WARPS_PER_BLOCK, CrossEntropyParams};
-use crate::block_reduce::{
-    block_max_leader_f32, block_max_shared_f32_for_warps, block_sum_shared_f32,
-};
+use crate::block_reduce::{block_max_shared_f32_for_warps, block_sum_shared_f32};
 use crate::float_ptx::{abs_f32, exp_preserve_subnormal_f32, log1p_f32, max_f32};
 use crate::warp_reduce::thread_lane_warp;
 
@@ -140,7 +138,6 @@ mod module {
                 REDUCE,
                 (row_base, row_max, denom, target, col)
             );
-            let mut local_dlogits_amax = 0.0_f32;
             let mut local_nontarget_sum = 0.0_f32;
             col = thread;
             while col < params.vocab_size {
@@ -150,7 +147,6 @@ mod module {
                             / denom;
                     let dlogit = probability / params.token_count as f32;
                     local_nontarget_sum += dlogit;
-                    local_dlogits_amax = max_f32(local_dlogits_amax, abs_f32(dlogit));
                     unsafe {
                         *dlogits.get_unchecked_mut(row_base + col as usize) = dlogit;
                     }
@@ -162,17 +158,13 @@ mod module {
                 block_sum_shared_f32(&mut REDUCE, local_nontarget_sum, lane, warp_in_block)
             };
             if thread == 0 {
+                // Non-target gradients are nonnegative. Their sum is at
+                // least as large as any one of them. Keep the zero maximum
+                // for an invalid row whose denominator made every term NaN.
                 unsafe {
                     *dlogits.get_unchecked_mut(row_base + target as usize) = target_gradient;
-                }
-                local_dlogits_amax = max_f32(local_dlogits_amax, abs_f32(target_gradient));
-            }
-
-            if let Some(row_dlogits_amax) = unsafe {
-                block_max_leader_f32(&mut REDUCE, local_dlogits_amax, lane, warp_in_block)
-            } {
-                unsafe {
-                    *dlogits_row_amax.get_unchecked_mut(row as usize) = row_dlogits_amax;
+                    *dlogits_row_amax.get_unchecked_mut(row as usize) =
+                        max_f32(0.0, abs_f32(target_gradient));
                 }
             }
         }
