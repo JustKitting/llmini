@@ -65,6 +65,7 @@ pub(super) struct OuterGradients<'a> {
 
 pub(super) struct HierarchyAdjoints {
     pub backbone_rows: u32,
+    pub routed_chunks: u32,
     pub byte_losses: DeviceBuffer<f32>,
     pub ratio_loss: DeviceBuffer<f32>,
     pub embeddings: DeviceBuffer<f32>,
@@ -391,6 +392,7 @@ impl Trainer {
         )
         .map_err(|error| format!("chunk routing: {error}"))?;
         let backbone_rows = plan.batch() * plan.inner_stride();
+        let routed_chunks = plan.routed_chunks();
         let inner = self.forward_routed_backbone(
             stage,
             &plan,
@@ -489,6 +491,7 @@ impl Trainer {
         .map_err(|error| format!("outer encoder backward: {error}"))?;
         Ok(HierarchyAdjoints {
             backbone_rows,
+            routed_chunks,
             byte_losses,
             ratio_loss,
             embeddings,

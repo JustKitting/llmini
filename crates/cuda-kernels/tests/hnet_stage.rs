@@ -23,7 +23,7 @@ fn fused_decoder_preserves_causal_expansion_and_skip_rounding()
 -> Result<(), Box<dyn std::error::Error>> {
     use rust_kernels_cuda::nvfp4::{Nvfp4DeviceTensor, csf};
 
-    const WIDTH: usize = 16;
+    const WIDTH: usize = 128;
     let (_, stream, stage) = common::cuda_test_module(HnetStage::from_module)?;
     let mut queries = [1, 0, 0, 0].repeat(8);
     queries[4..8].copy_from_slice(&[1, 1, 1, 1]);
@@ -51,6 +51,7 @@ fn fused_decoder_preserves_causal_expansion_and_skip_rounding()
         },
     )?;
     assert_eq!(plan.inner_lengths().to_host_vec(&stream)?, [3, 1]);
+    assert_eq!(plan.routed_chunks(), 4);
 
     let mut compact = fp16(&[2; WIDTH]);
     compact.extend(fp16(&[6; WIDTH]));
@@ -64,7 +65,8 @@ fn fused_decoder_preserves_causal_expansion_and_skip_rounding()
     skip[5 * WIDTH..].fill(f32::NAN);
     let skip_dev = DeviceBuffer::from_host(&stream, &skip)?;
     let biases = DeviceBuffer::from_host(&stream, &[0x22_u8; WIDTH / 2])?;
-    let scales = DeviceBuffer::from_host(&stream, &csf::encode_host(&[0x38], 1, WIDTH))?;
+    let scales =
+        DeviceBuffer::from_host(&stream, &csf::encode_host(&[0x38; WIDTH / 16], 1, WIDTH))?;
     let global = DeviceBuffer::from_host(&stream, &[1.0_f32])?;
     let actual = stage
         .decoder_input(

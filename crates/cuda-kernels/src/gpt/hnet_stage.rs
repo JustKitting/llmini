@@ -39,6 +39,7 @@ pub struct StagePlan<'a> {
     keys: &'a DeviceBuffer<u16>,
     lengths: &'a DeviceBuffer<u32>,
     valid_chunks: DeviceBuffer<u32>,
+    routed_chunks: u32,
     inner_stride: u32,
     probability: DeviceBuffer<u16>,
     row_to_chunk: DeviceBuffer<u32>,
@@ -96,6 +97,10 @@ impl StagePlan<'_> {
 
     pub fn inner_lengths(&self) -> &DeviceBuffer<u32> {
         &self.valid_chunks
+    }
+
+    pub fn routed_chunks(&self) -> u32 {
+        self.routed_chunks
     }
 
     pub fn ratio_loss(&self) -> &DeviceBuffer<f32> {
@@ -194,11 +199,8 @@ impl HnetStage {
             batch,
             outer_stride,
         )?;
-        let maximum = valid_chunks
-            .to_host_vec(stream)?
-            .into_iter()
-            .max()
-            .unwrap_or(0);
+        let counts = valid_chunks.to_host_vec(stream)?;
+        let maximum = counts.iter().copied().max().unwrap_or(0);
         if maximum == 0 || maximum > outer_stride {
             return Err(DriverError(1));
         }
@@ -223,6 +225,7 @@ impl HnetStage {
             keys,
             lengths,
             valid_chunks,
+            routed_chunks: counts.into_iter().sum(),
             inner_stride,
             probability,
             row_to_chunk,

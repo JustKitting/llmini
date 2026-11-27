@@ -66,6 +66,9 @@ pub(in crate::training) fn run(
     let mut elapsed = 0.0;
     let mut attempts = 0;
     let mut trained_bytes = 0_u64;
+    let mut outer_inputs_total = 0_u64;
+    let mut routed_chunks_total = 0_u64;
+    let mut backbone_rows_total = 0_u64;
     let stop_on_nonfinite = crate::training::env::env_bool("TRAIN_STOP_ON_NONFINITE").unwrap_or(false);
     for index in 0..config.step_cap {
         if elapsed >= config.max_seconds {
@@ -91,6 +94,11 @@ pub(in crate::training) fn run(
         elapsed += step_time;
         attempts = index + 1;
         trained_bytes += u64::from(batch.raw_bytes);
+        let outer_inputs: u32 = batch.lengths.iter().sum();
+        let routed_chunks = step.routed_chunks;
+        outer_inputs_total += u64::from(outer_inputs);
+        routed_chunks_total += u64::from(routed_chunks);
+        backbone_rows_total += u64::from(step.backbone_rows);
         let optimizer = step.optimizer;
         let nonfinite = step.has_nonfinite();
         if index.is_multiple_of(config.log_interval)
@@ -99,7 +107,7 @@ pub(in crate::training) fn run(
             || nonfinite
         {
             println!(
-                "hnet_step attempt={attempts} optimizer_step={} routed_stride={} byte_ce={:.8} ratio_loss={:.8} grad_norm={:.6} skipped={} skip_loss_spike={} skip_grad_norm_spike={} skip_non_finite={} step_ms={:.3} trained_bytes={trained_bytes}",
+                "hnet_step attempt={attempts} optimizer_step={} routed_stride={} outer_inputs={outer_inputs} routed_chunks={routed_chunks} byte_ce={:.8} ratio_loss={:.8} grad_norm={:.6} skipped={} skip_loss_spike={} skip_grad_norm_spike={} skip_non_finite={} step_ms={:.3} trained_bytes={trained_bytes}",
                 trainer.buffers.optimizer_state.step,
                 step.backbone_rows / batch_size,
                 step.byte_ce,
@@ -147,6 +155,8 @@ pub(in crate::training) fn run(
         "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": RATIO.target,
         "ratio_loss_weight": RATIO.weight, "attempts": attempts, "completed_steps": updates,
         "trained_bytes": trained_bytes, "train_seconds": elapsed, "holdout": metrics,
+        "outer_inputs": outer_inputs_total, "routed_chunks": routed_chunks_total,
+        "backbone_rows": backbone_rows_total,
     });
     let temporary = output.join("holdout.json.partial");
     let metrics_output = File::create_new(&temporary)?;
