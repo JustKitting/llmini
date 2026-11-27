@@ -35,15 +35,10 @@ pub(super) fn score(
     for sample in 0..sample_count {
         // Midpoints of equal strata; independent of losses and gradient norms.
         let row = ((2 * sample + 1) * sources.len()) / (2 * sample_count);
-        let recorded = Path::new(sources[row]);
-        let source = if recorded.is_absolute() || recorded.exists() {
-            recorded.to_path_buf()
-        } else {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(recorded)
-        };
+        let source = Path::new(sources[row]);
         let offset = offsets[row].parse()?;
-        let layout = TrainingWindowLayout::for_shard(&source, GPT2_BATCH_SIZE, GPT2_SEQ_LEN)?;
-        let (flat, _) = layout.read(&source, offset)?;
+        let layout = TrainingWindowLayout::for_shard(source, GPT2_BATCH_SIZE, GPT2_SEQ_LEN)?;
+        let (flat, _) = layout.read(source, offset)?;
         let mut bytes = 0;
         for sequence in flat.chunks_exact(GPT2_SEQ_LEN + 1) {
             let target_ids = sequence[1..]
