@@ -2,8 +2,11 @@ use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 use gpt2_nvfp4::{
     attention_headwise_gate_enabled, uses_exclusive_self_attention, uses_full_attention,
     AttentionLogSumExp, BlockForwardSaved, BlockForwardTape, HiddenState, MlpActivation,
-    QkvActivation, GPT2_BATCH_SIZE, GPT2_MLP_ROUTE_MASKS, GPT2_N_HEAD, GPT2_N_LAYER, GPT2_SEQ_LEN,
+    QkvActivation, GPT2_BATCH_SIZE, GPT2_FULL_ATTENTION_WINDOW, GPT2_MLP_ROUTE_MASKS, GPT2_N_HEAD,
+    GPT2_N_LAYER, GPT2_SEQ_LEN,
 };
+
+use rust_kernels_cuda::f16_tc_matmul::windowed_score_columns;
 
 use super::device_buffer::zero;
 use super::tape_leaf::{LayerNormTapeBuffers, RowwiseTapeBuffers};
@@ -46,7 +49,10 @@ impl BlockTapeBuffers {
             {
                 Some(zero(
                     stream,
-                    GPT2_BATCH_SIZE * GPT2_N_HEAD * GPT2_SEQ_LEN * GPT2_SEQ_LEN,
+                    GPT2_BATCH_SIZE * GPT2_N_HEAD * GPT2_SEQ_LEN
+                        * windowed_score_columns(
+                            GPT2_SEQ_LEN as u32, GPT2_FULL_ATTENTION_WINDOW as u32,
+                        ) as usize,
                 )?)
             } else {
                 None

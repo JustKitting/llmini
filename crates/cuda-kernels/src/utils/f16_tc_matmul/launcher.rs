@@ -137,9 +137,16 @@ impl F16TcMatmulModule {
         assert_window(args.window, args.m);
         assert!(args.a.len() >= elements(args.batch_count, args.m, args.k));
         assert!(args.b_t.len() >= elements(args.batch_count, args.n, args.k));
-        assert!(args.probs.len() >= elements(args.batch_count, args.m, args.n));
+        let band = super::score_band::matrix_band(
+            args.batch_count, args.m, args.window, args.probs.len(),
+        );
+        assert_eq!(
+            band,
+            super::score_band::matrix_band(args.batch_count, args.m, args.window, args.out.len()),
+            "probabilities and their adjoints require the same storage layout",
+        );
+
         assert!(args.softmax_d.len() >= elements(args.batch_count, args.m, 1));
-        assert!(args.out.len() >= elements(args.batch_count, args.m, args.n));
 
         self.module.f16_cta_tc_matmul_windowed_lower_ds_kernel(
             args.stream,
@@ -154,6 +161,7 @@ impl F16TcMatmulModule {
             args.n,
             args.k,
             args.window,
+            band,
         )
     }
 
@@ -165,10 +173,17 @@ impl F16TcMatmulModule {
         assert_window(args.window, args.m);
         assert!(args.a.len() >= elements(args.batch_count, args.m, args.k));
         assert!(args.b_t.len() >= elements(args.batch_count, args.n, args.k));
-        assert!(args.probs.len() >= elements(args.batch_count, args.m, args.n));
+        let band = super::score_band::matrix_band(
+            args.batch_count, args.m, args.window, args.probs.len(),
+        );
+        assert_eq!(
+            band,
+            super::score_band::matrix_band(args.batch_count, args.m, args.window, args.out.len()),
+            "probabilities and their adjoints require the same storage layout",
+        );
+
         assert!(args.softmax_d.len() >= elements(args.batch_count, args.m, 1));
         assert!(args.tile_scales.len() >= sparse_tile_elements(args.batch_count, args.m));
-        assert!(args.out.len() >= elements(args.batch_count, args.m, args.n));
 
         self.module
             .f16_cta_tc_matmul_windowed_lower_ds_sparse_kernel(
@@ -185,6 +200,7 @@ impl F16TcMatmulModule {
                 args.n,
                 args.k,
                 args.window,
+                band,
             )
     }
 
@@ -237,7 +253,7 @@ impl F16TcMatmulModule {
     ) -> Result<(), DriverError> {
         assert_eq!(args.m, args.k);
         assert_window(args.window, args.k);
-        assert!(args.a.len() >= elements(args.batch_count, args.m, args.k));
+        let band = super::score_band::matrix_band(args.batch_count, args.m, args.window, args.a.len());
         assert!(args.rhs.len() >= elements(args.batch_count, args.k, args.n));
         assert!(args.out.len() >= elements(args.batch_count, args.m, args.n));
         self.module
@@ -252,6 +268,7 @@ impl F16TcMatmulModule {
                 args.n,
                 args.k,
                 args.window,
+                band,
             )
     }
 
@@ -261,7 +278,7 @@ impl F16TcMatmulModule {
     ) -> Result<(), DriverError> {
         assert_eq!(args.m, args.k);
         assert_window(args.window, args.k);
-        assert!(args.a.len() >= elements(args.batch_count, args.k, args.m));
+        let band = super::score_band::matrix_band(args.batch_count, args.m, args.window, args.a.len());
         assert!(args.rhs.len() >= elements(args.batch_count, args.k, args.n));
         assert!(args.out.len() >= elements(args.batch_count, args.m, args.n));
         self.module
@@ -276,6 +293,7 @@ impl F16TcMatmulModule {
                 args.n,
                 args.k,
                 args.window,
+                band,
             )
     }
 
@@ -283,7 +301,7 @@ impl F16TcMatmulModule {
         &self,
         args: F16TcMatmulHalfRhsSparseWindowArgs<'_, '_>,
     ) -> Result<(), DriverError> {
-        validate_sparse_half_rhs(&args);
+        let band = validate_sparse_half_rhs(&args);
         self.module
             .f16_cta_tc_matmul_half_rhs_windowed_lower_a_sparse_kernel(
                 args.stream,
@@ -297,6 +315,7 @@ impl F16TcMatmulModule {
                 args.n,
                 args.k,
                 args.window,
+                band,
             )
     }
 
@@ -304,7 +323,7 @@ impl F16TcMatmulModule {
         &self,
         args: F16TcMatmulHalfRhsSparseWindowArgs<'_, '_>,
     ) -> Result<(), DriverError> {
-        validate_sparse_half_rhs(&args);
+        let band = validate_sparse_half_rhs(&args);
         self.module
             .f16_cta_tc_matmul_half_a_transposed_rhs_windowed_lower_a_sparse_kernel(
                 args.stream,
@@ -318,6 +337,7 @@ impl F16TcMatmulModule {
                 args.n,
                 args.k,
                 args.window,
+                band,
             )
     }
 
@@ -325,7 +345,7 @@ impl F16TcMatmulModule {
         &self,
         args: F16TcMatmulHalfRhsSparseWindowArgs<'_, '_>,
     ) -> Result<(), DriverError> {
-        validate_sparse_half_rhs(&args);
+        let band = validate_sparse_half_rhs(&args);
         self.module
             .f16_cta_tc_matmul_half_a_transposed_rhs_windowed_lower_a_sparse_scaled_kernel(
                 args.stream,
@@ -339,17 +359,18 @@ impl F16TcMatmulModule {
                 args.n,
                 args.k,
                 args.window,
+                band,
             )
     }
 }
 
-fn validate_sparse_half_rhs(args: &F16TcMatmulHalfRhsSparseWindowArgs<'_, '_>) {
+fn validate_sparse_half_rhs(args: &F16TcMatmulHalfRhsSparseWindowArgs<'_, '_>) -> u32 {
     assert_eq!(args.m, args.k);
     assert_window(args.window, args.k);
-    assert!(args.a.len() >= elements(args.batch_count, args.m, args.k));
     assert!(args.rhs.len() >= elements(args.batch_count, args.k, args.n));
     assert!(args.tile_scales.len() >= sparse_tile_elements(args.batch_count, args.m));
     assert!(args.out.len() >= elements(args.batch_count, args.m, args.n));
+    super::score_band::matrix_band(args.batch_count, args.m, args.window, args.a.len())
 }
 
 fn sparse_tile_elements(batch_count: u32, seq_len: u32) -> usize {

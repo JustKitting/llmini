@@ -39,7 +39,13 @@ impl AttentionModule {
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
         dense_value_gradient: bool,
     ) -> Result<u32, DriverError> {
-        let params = args.params();
+        let mut params = args.params();
+        if args.reuse_forward_probs {
+            let elements = args.forward_probs_f16.map_or(args.scratch.p_half.len(), |p| p.len());
+            params.probability_band = crate::f16_tc_matmul::score_band::matrix_band(
+                args.batch_size * args.head_count, args.seq_len, params.attention_window, elements,
+            );
+        }
         let CausalAttentionBackwardTcArgs {
             reuse_forward_probs,
             forward_probs_f16,

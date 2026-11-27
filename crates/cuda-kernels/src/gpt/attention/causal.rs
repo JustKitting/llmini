@@ -17,6 +17,7 @@ pub struct CausalAttentionParams {
     pub head_dim: u32,
     pub attention_window: u32,
     pub(crate) packed_scores: u32,
+    pub(crate) probability_band: u32,
     pub partial_key_offset: u32,
     pub scale: f32,
     pub stable_mask_gamma: f32,
@@ -46,6 +47,7 @@ impl CausalAttentionParams {
             head_dim,
             attention_window: seq_len,
             packed_scores: 0,
+            probability_band: 0,
             partial_key_offset: 0,
             scale: 1.0 / (head_dim as f32).sqrt(),
             stable_mask_gamma: 0.0,
@@ -85,17 +87,17 @@ impl CausalAttentionParams {
 
     #[inline(always)]
     pub(crate) fn qk_score_index(&self, batch: u32, head: u32, query: u32, key: u32) -> usize {
-        use crate::f16_tc_matmul::score_band::{
-            windowed_score_columns, windowed_score_first_key,
-        };
-        let row = (batch * self.head_count + head) as usize * self.seq_len as usize
-            + query as usize;
-        if self.packed_scores == 0 {
-            return row * self.seq_len as usize + key as usize;
-        }
-        let columns = windowed_score_columns(self.seq_len, self.attention_window);
-        let first_key = windowed_score_first_key(query, self.attention_window);
-        row * columns as usize + (key - first_key) as usize
+        let band = if self.packed_scores == 0 { 0 } else { self.attention_window };
+        crate::f16_tc_matmul::score_band::windowed_matrix_index(
+            batch * self.head_count + head, self.seq_len, band, query, key,
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn probability_index(&self, batch_head: u32, query: u32, key: u32) -> usize {
+        crate::f16_tc_matmul::score_band::windowed_matrix_index(
+            batch_head, self.seq_len, self.probability_band, query, key,
+        )
     }
 
     #[inline(always)]

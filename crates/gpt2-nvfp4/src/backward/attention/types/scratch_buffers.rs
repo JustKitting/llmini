@@ -40,9 +40,9 @@ impl AttentionCoreScratchBuffers {
         Self::new_backbone(stream, GPT2_SEQ_LEN)
     }
 
-    /// The trainer reuses saved probabilities in the full-attention adjoint.
-    /// Its QK score workspace serves forward windowed scores and compact KDA.
-    pub fn new_with_windowed_scores(stream: &CudaStream) -> Result<Self, DriverError> {
+    /// Reserve one causal band for each attention matrix and retain the
+    /// capacity required by the compact KDA path.
+    pub fn new_with_windowed_attention(stream: &CudaStream) -> Result<Self, DriverError> {
         let columns =
             windowed_score_columns(GPT2_SEQ_LEN as u32, GPT2_FULL_ATTENTION_WINDOW as u32) as usize;
         Self::new_backbone(stream, columns)
@@ -51,13 +51,11 @@ impl AttentionCoreScratchBuffers {
     fn new_backbone(stream: &CudaStream, score_columns: usize) -> Result<Self, DriverError> {
         let compact = GPT2_BATCH_SIZE * GPT2_SEQ_LEN * GPT2_N_EMBD;
         let batch_head_rows = GPT2_BATCH_SIZE * GPT2_N_HEAD * GPT2_SEQ_LEN;
-        let square = batch_head_rows * GPT2_SEQ_LEN;
-        let scores = (batch_head_rows * score_columns).max(compact);
+        let matrix_storage = (batch_head_rows * score_columns).max(compact);
         Self::allocate(
             stream,
             compact,
-            square,
-            scores,
+            matrix_storage,
             batch_head_rows,
             2 * GPT2_N_LAYER * GPT2_N_HEAD,
         )
@@ -83,7 +81,6 @@ impl AttentionCoreScratchBuffers {
             stream,
             compact,
             compact,
-            compact,
             head_rows as usize,
             2 * heads as usize,
         )
@@ -93,7 +90,6 @@ impl AttentionCoreScratchBuffers {
         stream: &CudaStream,
         compact: usize,
         matrix_storage: usize,
-        score_storage: usize,
         batch_head_rows: usize,
         qk_norm_count: usize,
     ) -> Result<Self, DriverError> {
@@ -108,7 +104,7 @@ impl AttentionCoreScratchBuffers {
             backward_v: DeviceBuffer::zeroed(stream, compact)?,
             backward_d_out: DeviceBuffer::zeroed(stream, compact)?,
             d_out: DeviceBuffer::zeroed(stream, compact)?,
-            scores: DeviceBuffer::zeroed(stream, score_storage)?,
+            scores: DeviceBuffer::zeroed(stream, matrix_storage)?,
             dot: DeviceBuffer::zeroed(stream, compact)?,
             p: DeviceBuffer::zeroed(stream, compact)?,
             ds: DeviceBuffer::zeroed(stream, compact)?,

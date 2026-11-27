@@ -75,7 +75,7 @@ impl BackwardScratchBuffers {
             final_head: LinearScratch::new(stream, GPT2_N_EMBD, GPT2_VOCAB_SIZE)?,
             attention_c_proj: LinearScratch::new(stream, GPT2_N_EMBD, GPT2_N_EMBD)?,
             attention_qkv: LinearScratch::new(stream, GPT2_N_EMBD, GPT2_QKV)?,
-            attention_core: AttentionCoreScratchBuffers::new_with_windowed_scores(stream)?,
+            attention_core: AttentionCoreScratchBuffers::new_with_windowed_attention(stream)?,
             mlp_down: LinearScratch::new(stream, GPT2_MLP, GPT2_N_EMBD)?,
             mlp_up: LinearScratch::new(stream, GPT2_N_EMBD, GPT2_MLP_UP)?,
             d_residual_after_attention: zero(stream, HiddenState::LEN)?,

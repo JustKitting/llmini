@@ -43,8 +43,10 @@ pub(super) fn sparsify_attention_probs_f16_body(
         let local_col = local_index - local_row * CTA_N;
         let row = query_base + local_row;
         let col = key_base + local_col;
-        if row < params.seq_len && col < params.seq_len {
-            let index = ((batch_head * params.seq_len + row) * params.seq_len + col) as usize;
+        if row < params.seq_len && col < params.seq_len
+            && (params.probability_band == 0 || params.key_is_visible(row, col))
+        {
+            let index = params.probability_index(batch_head, row, col);
             local_mass += cvt_f32_f16(load_f16_global_bits_read_only(probs.as_ptr(), index));
         }
         local_index += SPARSE_PROB_THREADS_PER_BLOCK;

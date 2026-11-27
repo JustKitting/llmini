@@ -24,6 +24,9 @@ impl AttentionModule {
             params.attention_window < args.seq_len && scratch.scores.len() < dense_score_elements,
         );
         let probs_half = args.forward_probs_f16.unwrap_or(scratch.probs_half);
+        params.probability_band = crate::f16_tc_matmul::score_band::matrix_band(
+            batch_head, args.seq_len, params.attention_window, probs_half.len(),
+        );
         let selection_mask_tape = args.qkv_f16;
 
         let gather_config = linear_config(

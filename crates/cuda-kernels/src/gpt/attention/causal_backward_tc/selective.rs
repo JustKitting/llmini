@@ -284,8 +284,5 @@ fn score_index(
     key: u32,
     params: &CausalAttentionParams,
 ) -> usize {
-    (((batch as usize * params.head_count as usize + head as usize) * params.seq_len as usize
-        + query as usize)
-        * params.seq_len as usize)
-        + key as usize
+    params.probability_index(batch * params.head_count + head, query, key)
 }

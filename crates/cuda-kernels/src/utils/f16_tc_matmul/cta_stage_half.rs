@@ -122,7 +122,7 @@ fn stage_a_windowed_lower(
             && in_causal_window(global_row, global_col, window)
             && in_causal_window(global_row, global_col + 1, window)
         {
-            let index = ((tile.batch * dims.m + global_row) * dims.k + global_col) as usize;
+            let index = dims.attention_index(tile.batch, global_row, global_col);
             load_f16x2_global_bits_read_only(src.as_ptr(), index)
         } else {
             let lo = if global_row < dims.m
@@ -131,7 +131,7 @@ fn stage_a_windowed_lower(
             {
                 load_f16_global_bits_read_only(
                     src.as_ptr(),
-                    ((tile.batch * dims.m + global_row) * dims.k + global_col) as usize,
+                    dims.attention_index(tile.batch, global_row, global_col),
                 )
             } else {
                 0
@@ -143,7 +143,7 @@ fn stage_a_windowed_lower(
             {
                 load_f16_global_bits_read_only(
                     src.as_ptr(),
-                    ((tile.batch * dims.m + global_row) * dims.k + hi_col) as usize,
+                    dims.attention_index(tile.batch, global_row, hi_col),
                 )
             } else {
                 0
@@ -205,7 +205,7 @@ fn stage_a_transposed_windowed_lower(
         {
             load_f16_global_bits_read_only(
                 src.as_ptr(),
-                ((tile.batch * dims.k + global_col) * dims.m + global_row) as usize,
+                dims.attention_index(tile.batch, global_col, global_row),
             )
         } else {
             0
@@ -217,7 +217,7 @@ fn stage_a_transposed_windowed_lower(
         {
             load_f16_global_bits_read_only(
                 src.as_ptr(),
-                ((tile.batch * dims.k + hi_col) * dims.m + global_row) as usize,
+                dims.attention_index(tile.batch, hi_col, global_row),
             )
         } else {
             0
@@ -248,7 +248,7 @@ fn stage_a_transposed_windowed_lower_scaled(
                 a_scale
                     * super::convert::cvt_f32_f16(load_f16_global_bits_read_only(
                         src.as_ptr(),
-                        ((tile.batch * dims.k + global_col) * dims.m + global_row) as usize,
+                        dims.attention_index(tile.batch, global_col, global_row),
                     )),
             )
         } else {
@@ -263,7 +263,7 @@ fn stage_a_transposed_windowed_lower_scaled(
                 a_scale
                     * super::convert::cvt_f32_f16(load_f16_global_bits_read_only(
                         src.as_ptr(),
-                        ((tile.batch * dims.k + hi_col) * dims.m + global_row) as usize,
+                        dims.attention_index(tile.batch, hi_col, global_row),
                     )),
             )
         } else {

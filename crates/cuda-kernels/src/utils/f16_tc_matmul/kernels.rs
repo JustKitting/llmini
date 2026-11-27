@@ -202,10 +202,11 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        band_window: u32,
     ) {
         call_with_tiles!(
             cta_matmul_windowed_lower_ds_body; a, b_t, probs, softmax_d, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, band_window
         );
     }
 
@@ -222,11 +223,12 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        band_window: u32,
     ) {
         call_with_tiles!(
             cta_matmul_windowed_lower_ds_sparse_body;
             a, b_t, probs, softmax_d, tile_scales, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, band_window
         );
     }
 
@@ -269,10 +271,11 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        band_window: u32,
     ) {
         call_with_tiles!(
             cta_matmul_half_rhs_windowed_lower_a_body; a, rhs, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, band_window
         );
     }
 
@@ -286,10 +289,11 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        band_window: u32,
     ) {
         call_with_tiles!(
             cta_matmul_half_a_transposed_rhs_windowed_lower_a_body; a, rhs, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, band_window
         );
     }
 
@@ -304,11 +308,12 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        band_window: u32,
     ) {
         call_with_tiles!(
             cta_matmul_half_rhs_windowed_lower_a_sparse_body;
             a, rhs, tile_scales, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, band_window
         );
     }
 
@@ -323,11 +328,12 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        band_window: u32,
     ) {
         call_with_tiles!(
             cta_matmul_half_a_transposed_rhs_windowed_lower_a_sparse_body;
             a, rhs, tile_scales, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, band_window
         );
     }
 
@@ -342,11 +348,12 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        band_window: u32,
     ) {
         call_with_tiles!(
             cta_matmul_half_a_transposed_rhs_windowed_lower_a_sparse_scaled_body;
             a, rhs, tile_scales, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, band_window
         );
     }
 

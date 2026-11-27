@@ -146,7 +146,7 @@ fn softmax_f16_impl<const SELECTIVE: bool>(
     }
 
     let first_key = params.first_visible_key(query);
-    if !SELECTIVE {
+    if !SELECTIVE && params.probability_band == 0 {
         let mut key = tid;
         while key < first_key {
             unsafe {
@@ -181,8 +181,14 @@ fn zero_prob_row(probs: &mut DisjointSlice<f32>, ctx: SoftmaxRow<'_>) {
 }
 
 fn zero_prob_row_f16(probs: &mut DisjointSlice<u16>, ctx: SoftmaxRow<'_>) {
-    let mut key = ctx.tid;
-    while key < ctx.params.seq_len {
+    let (first, end) = if ctx.params.probability_band == 0 {
+        (0, ctx.params.seq_len)
+    } else {
+        (ctx.params.first_visible_key(ctx.query), ctx.query + 1)
+    };
+    let mut key = first + ctx.tid;
+    while key < end {
+
         unsafe {
             *probs
                 .get_unchecked_mut(score_index(ctx.batch, ctx.head, ctx.query, key, ctx.params)) =

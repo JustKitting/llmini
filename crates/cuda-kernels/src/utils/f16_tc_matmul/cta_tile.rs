@@ -15,6 +15,7 @@ pub(crate) struct CtaMatmulDims {
     pub(crate) m: u32,
     pub(crate) n: u32,
     pub(crate) k: u32,
+    pub(crate) band_window: u32,
 }
 
 impl CtaMatmulDims {
@@ -25,7 +26,19 @@ impl CtaMatmulDims {
             m,
             n,
             k,
+            band_window: 0,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_band(mut self, band_window: u32) -> Self {
+        self.band_window = band_window;
+        self
+    }
+
+    #[inline(always)]
+    pub(crate) fn attention_index(self, batch: u32, query: u32, key: u32) -> usize {
+        super::score_band::windowed_matrix_index(batch, self.m, self.band_window, query, key)
     }
 
     #[inline(always)]

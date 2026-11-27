@@ -16,7 +16,7 @@ pub(super) fn cta_matmul_lower_ds_body(
     b_tile: &mut super::CtaBTile,
     dims: CtaMatmulDims,
 ) {
-    cta_matmul_windowed_lower_ds_body(a, b_t, probs, softmax_d, out, a_tile, b_tile, dims, dims.m);
+    cta_matmul_windowed_lower_ds_body(a, b_t, probs, softmax_d, out, a_tile, b_tile, dims, dims.m, 0);
 }
 
 #[expect(clippy::too_many_arguments, reason = "CUDA ABI uses explicit buffers")]
@@ -30,7 +30,9 @@ pub(super) fn cta_matmul_windowed_lower_ds_body(
     b_tile: &mut super::CtaBTile,
     dims: CtaMatmulDims,
     window: u32,
+    band_window: u32,
 ) {
+    let dims = dims.with_band(band_window);
     let tile_col = thread::blockIdx_x();
     let tile_row = thread::blockIdx_y();
     let window_tiles = window / super::cta_tile::CTA_N;
@@ -82,7 +84,9 @@ pub(super) fn cta_matmul_windowed_lower_ds_sparse_body(
     b_tile: &mut super::CtaBTile,
     dims: CtaMatmulDims,
     window: u32,
+    band_window: u32,
 ) {
+    let dims = dims.with_band(band_window);
     let tile_col = thread::blockIdx_x();
     let tile_row = thread::blockIdx_y();
     let window_tiles = window / super::cta_tile::CTA_N;
@@ -189,8 +193,15 @@ fn store_pair(
 ) {
     let (row0, col0) = tile.accumulator_coords(warp_n, acc_index);
     let (row1, col1) = tile.accumulator_coords(warp_n, acc_index + 1);
-    if row0 < dims.m && row1 == row0 && col0 + 1 == col1 && col1 < dims.n && col1 <= row0 {
-        let offset = ((tile.batch * dims.m + row0) * dims.n + col0) as usize;
+        if row0 < dims.m
+        && row1 == row0
+        && col0 + 1 == col1
+        && col1 < dims.n
+        && col1 <= row0
+        && (dims.band_window == 0 || row0 - col0 < dims.band_window)
+    {
+
+        let offset = dims.attention_index(tile.batch, row0, col0);
         let packed_probs = load_f16x2_global_bits_read_only(probs.as_ptr(), offset);
         let d =
             load_f32_global_read_only(softmax_d.as_ptr(), (tile.batch * dims.m + row0) as usize);
@@ -236,8 +247,10 @@ fn store_one(
     probability_scale: f32,
 ) {
     let (row, col) = tile.accumulator_coords(warp_n, acc_index);
-    if row < dims.m && col < dims.n && col <= row {
-        let offset = ((tile.batch * dims.m + row) * dims.n + col) as usize;
+    if row < dims.m && col < dims.n && col <= row
+        && (dims.band_window == 0 || row - col < dims.band_window)
+    {
+        let offset = dims.attention_index(tile.batch, row, col);
         let d = load_f32_global_read_only(softmax_d.as_ptr(), (tile.batch * dims.m + row) as usize);
         let grad = probability_scale
             * cvt_f32_f16(load_f16_global_bits_read_only(probs.as_ptr(), offset))

@@ -62,7 +62,9 @@ pub(super) fn cta_matmul_half_rhs_windowed_lower_a_body(
     b_tile: &mut super::CtaBTile,
     dims: super::cta_tile::CtaMatmulDims,
     window: u32,
+    band_window: u32,
 ) {
+    let dims = dims.with_band(band_window);
     let Some(tile) = super::cta_tile::active_wide_tile(dims.batch_count) else {
         return;
     };
@@ -99,7 +101,9 @@ pub(super) fn cta_matmul_half_a_transposed_rhs_windowed_lower_a_body(
     b_tile: &mut super::CtaBTile,
     dims: super::cta_tile::CtaMatmulDims,
     window: u32,
+    band_window: u32,
 ) {
+    let dims = dims.with_band(band_window);
     let Some(tile) = super::cta_tile::active_wide_tile(dims.batch_count) else {
         return;
     };
@@ -132,7 +136,9 @@ pub(super) fn cta_matmul_half_rhs_windowed_lower_a_sparse_body(
     b_tile: &mut super::CtaBTile,
     dims: super::cta_tile::CtaMatmulDims,
     window: u32,
+    band_window: u32,
 ) {
+    let dims = dims.with_band(band_window);
     let Some(tile) = super::cta_tile::active_wide_tile(dims.batch_count) else {
         return;
     };
@@ -185,7 +191,9 @@ pub(super) fn cta_matmul_half_a_transposed_rhs_windowed_lower_a_sparse_body(
     b_tile: &mut super::CtaBTile,
     dims: super::cta_tile::CtaMatmulDims,
     window: u32,
+    band_window: u32,
 ) {
+    let dims = dims.with_band(band_window);
     let Some(tile) = super::cta_tile::active_wide_tile(dims.batch_count) else {
         return;
     };
@@ -233,7 +241,9 @@ pub(super) fn cta_matmul_half_a_transposed_rhs_windowed_lower_a_sparse_scaled_bo
     b_tile: &mut super::CtaBTile,
     dims: super::cta_tile::CtaMatmulDims,
     window: u32,
+    band_window: u32,
 ) {
+    let dims = dims.with_band(band_window);
     let Some(tile) = super::cta_tile::active_wide_tile(dims.batch_count) else {
         return;
     };

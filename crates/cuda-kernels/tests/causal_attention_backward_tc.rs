@@ -37,7 +37,7 @@ fn canonical_qk_scale_storage(
 
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
-fn packed_qk_scores_preserve_attention_outputs_and_saved_probs() -> Result<(), Box<dyn Error>> {
+fn packed_attention_preserves_probabilities_and_both_backward_paths() -> Result<(), Box<dyn Error>> {
     const BATCH: usize = 2;
     const SEQUENCE: usize = 256;
     const HEADS: usize = 2;
@@ -53,6 +53,7 @@ fn packed_qk_scores_preserve_attention_outputs_and_saved_probs() -> Result<(), B
     let tc = F16TcMatmulModule::from_module(ptx)?;
     let qkv_values = selective_qkv(ROWS, HEADS, HEAD_DIM);
     let qkv = DeviceBuffer::from_host(&stream, &qkv_values)?;
+    let d_out = DeviceBuffer::from_host(&stream, &selective_d_out(ROWS, HEADS, HEAD_DIM))?;
     let (qk_scale_bytes, qk_scale_scales) = canonical_qk_scale_storage(&stream, 0x22_u8)?;
     let qk_scale_global = DeviceBuffer::from_host(&stream, &[1.0_f32])?;
     let qk_scale =
@@ -62,7 +63,7 @@ fn packed_qk_scores_preserve_attention_outputs_and_saved_probs() -> Result<(), B
     tape_values.resize(ROWS * (QKV + WINDOW), 0);
 
     for selective in [false, true] {
-        let launch = |columns| -> Result<_, Box<dyn Error>> {
+        let launch = |columns, probability_columns| -> Result<_, Box<dyn Error>> {
             let mut scores =
                 DeviceBuffer::<f32>::zeroed(&stream, BATCH_HEADS * SEQUENCE * columns)?;
             let mut workspace =
@@ -71,8 +72,9 @@ fn packed_qk_scores_preserve_attention_outputs_and_saved_probs() -> Result<(), B
             scratch.scores = &mut scores;
             let mut out = DeviceBuffer::<f32>::zeroed(&stream, ROWS * WIDTH)?;
             let mut qkv_tape = DeviceBuffer::from_host(&stream, &tape_values)?;
+            let mut attention_out_f16 = DeviceBuffer::<u16>::zeroed(&stream, ROWS * WIDTH)?;
             let mut probs =
-                DeviceBuffer::<u16>::zeroed(&stream, BATCH_HEADS * SEQUENCE * SEQUENCE)?;
+                DeviceBuffer::<u16>::zeroed(&stream, BATCH_HEADS * SEQUENCE * probability_columns)?;
             let mut lse = DeviceBuffer::<f32>::zeroed(&stream, BATCH_HEADS * SEQUENCE)?;
             attention.causal_attention_tc(CausalAttentionTcArgs {
                 stream: &stream,
@@ -81,7 +83,7 @@ fn packed_qk_scores_preserve_attention_outputs_and_saved_probs() -> Result<(), B
                 qk_scale,
                 out: &mut out,
                 qkv_f16: Some(&mut qkv_tape),
-                attention_out_f16: None,
+                attention_out_f16: Some(&mut attention_out_f16),
                 forward_probs_f16: Some(&mut probs),
                 kda_v_new: None,
                 kda_akk_inv: None,
@@ -101,18 +103,91 @@ fn packed_qk_scores_preserve_attention_outputs_and_saved_probs() -> Result<(), B
                 selective_attention: selective,
                 stable_mask_gamma: 0.7,
             })?;
+            let mut gradients = Vec::new();
+            for (budget, dense_value) in [(0.0, false), (2.0, false), (2.0, true)] {
+                let mut backward =
+                    TcScratchBuffers::new_for_shape(&stream, BATCH_HEADS, SEQUENCE, HEAD_DIM)?;
+                let mut ds =
+                    DeviceBuffer::<u16>::zeroed(&stream, BATCH_HEADS * SEQUENCE * probability_columns)?;
+                let mut scratch = backward.args();
+                scratch.ds_half = &mut ds;
+                let mut softmax_d = DeviceBuffer::<f32>::zeroed(&stream, BATCH_HEADS * SEQUENCE)?;
+                let mut norm_max = DeviceBuffer::<f32>::zeroed(&stream, HEADS * 2)?;
+                let mut d_qkv = DeviceBuffer::<f32>::zeroed(&stream, ROWS * QKV)?;
+                let mut amax = DeviceBuffer::<f32>::zeroed(&stream, ROWS * 3)?;
+                let mut d_scale = DeviceBuffer::<f32>::zeroed(&stream, 16)?;
+                let args = CausalAttentionBackwardTcArgs {
+                    reuse_forward_probs: true,
+                    forward_probs_f16: Some(&probs),
+                    stream: &stream,
+                    tc_module: &tc,
+                    qkv: &qkv_tape,
+                    attention_out: &attention_out_f16,
+                    kda_v_new: None,
+                    kda_akk_inv: None,
+                    kda_w: None,
+                    kda_aqk: None,
+                    d_out: &d_out,
+                    qk_scale,
+                    log_sum_exp: &lse,
+                    softmax_d: &mut softmax_d,
+                    qk_norm_max: &mut norm_max,
+                    d_qkv: &mut d_qkv,
+                    d_qkv_chunk_amax: &mut amax,
+                    d_qk_scale: &mut d_scale,
+                    accumulate_value_grad: false,
+                    scratch,
+                    row_count: (ROWS - 5) as u32,
+                    seq_len: SEQUENCE as u32,
+                    batch_size: BATCH as u32,
+                    embedding_dim: WIDTH as u32,
+                    qkv_dim: QKV as u32,
+                    head_count: HEADS as u32,
+                    head_dim: HEAD_DIM as u32,
+                    attention_window: WINDOW as u32,
+                    partial_key_offset: true,
+                    selective_attention: selective,
+                    qk_norm_offset: 0,
+                    backward_mask_seed: 0x12345678,
+                    backward_tile_budget: budget,
+                };
+                if dense_value {
+                    attention.causal_attention_backward_tc_dense_value(args)?;
+                } else {
+                    attention.causal_attention_backward_tc(args)?;
+                }
+                gradients.push((d_qkv.to_host_vec(&stream)?, d_scale.to_host_vec(&stream)?));
+            }
+
+            let stored = probs.to_host_vec(&stream)?;
+            let mut visible = Vec::new();
+            for batch_head in 0..BATCH_HEADS {
+                for query in 0..SEQUENCE {
+                    let origin = if probability_columns == SEQUENCE {
+                        0
+                    } else {
+                        (query / 64 * 64).saturating_sub(WINDOW)
+                    };
+                    let base = (batch_head * SEQUENCE + query) * probability_columns;
+                    let first = (query + 1).saturating_sub(WINDOW);
+                    visible.extend_from_slice(&stored[base + first - origin..=base + query - origin]);
+                }
+            }
             Ok((
                 out.to_host_vec(&stream)?,
-                probs.to_host_vec(&stream)?,
+                visible,
                 lse.to_host_vec(&stream)?,
                 qkv_tape.to_host_vec(&stream)?,
+                gradients,
             ))
         };
         let packed_columns = rust_kernels_cuda::f16_tc_matmul::windowed_score_columns(
             SEQUENCE as u32, WINDOW as u32,
         ) as usize;
-        let dense = launch(SEQUENCE)?;
-        let packed = launch(packed_columns)?;
+        let dense = launch(SEQUENCE, SEQUENCE)?;
+        let scores_only = launch(packed_columns, SEQUENCE)?;
+        assert_eq!(scores_only, dense, "selective={selective}, packed scores");
+        let packed = launch(packed_columns, packed_columns)?;
         assert_eq!(packed, dense, "selective={selective}");
     }
     Ok(())
