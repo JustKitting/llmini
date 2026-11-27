@@ -33,6 +33,25 @@ pub(super) struct ByteBatch {
     pub raw_bytes: u32,
 }
 
+impl ByteBatch {
+    pub fn empty(batch: u32, stride: u32) -> io::Result<Self> {
+        let rows = batch
+            .checked_mul(stride)
+            .filter(|&rows| rows > 0)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "incorrect byte batch shape")
+            })? as usize;
+        Ok(Self {
+            inputs: vec![BYTE_BOS; rows],
+            targets: vec![BYTE_PADDING_TARGET; rows],
+            lengths: vec![0; batch as usize],
+            stride,
+            scored_targets: 0,
+            raw_bytes: 0,
+        })
+    }
+}
+
 impl<R: Read> ByteDocuments<R> {
     pub fn new(mut input: R) -> io::Result<Self> {
         let mut magic = [0; MAGIC.len()];
@@ -102,12 +121,12 @@ impl<R: Read> ByteDocuments<R> {
         context: u32,
         continuation_stride: u32,
     ) -> io::Result<Option<ByteBatch>> {
-        let rows = batch
-            .checked_mul(context)
-            .filter(|&rows| rows > 0 && (1..=context).contains(&continuation_stride))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "incorrect byte batch shape")
-            })? as usize;
+        if batch == 0 || !(1..=context).contains(&continuation_stride) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "incorrect byte batch shape",
+            ));
+        }
         if let Some(maximum) = self.packed_max_inputs {
             if maximum > context {
                 return Err(io::Error::new(
@@ -121,14 +140,7 @@ impl<R: Read> ByteDocuments<R> {
                 return Err(invalid_data("packed H-Net data requires complete batches"));
             }
         }
-        let mut result = ByteBatch {
-            inputs: vec![BYTE_BOS; rows],
-            targets: vec![BYTE_PADDING_TARGET; rows],
-            lengths: vec![0; batch as usize],
-            stride: context,
-            scored_targets: 0,
-            raw_bytes: 0,
-        };
+        let mut result = ByteBatch::empty(batch, context)?;
         if let Some(maximum) = self.packed_max_inputs {
             if self.records == 0 {
                 self.finish()?;

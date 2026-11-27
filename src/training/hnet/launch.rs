@@ -15,7 +15,7 @@ use super::{
 use crate::{AppResult, reference_validation, training::launch::TrainConfig};
 
 const OUTER_LAYERS: usize = 4;
-const RATIO: RatioObjective = RatioObjective {
+pub(super) const RATIO: RatioObjective = RatioObjective {
     target: 4.0,
     weight: 0.03,
 };
@@ -211,37 +211,66 @@ fn materialize_averaged_weights(trainer: &mut Trainer, parameters: &mut Paramete
     parameters.materialize(&trainer.runtime, &mut trainer.buffers.optimizer, 1.0)
 }
 
+pub(in crate::training) enum EvaluationData<'a> {
+    Documents(&'a Path),
+    Answers(&'a Path),
+}
+
 pub(in crate::training) fn evaluate(
     run: &Path,
-    holdout: &Path,
+    input: EvaluationData<'_>,
     output: Option<&Path>,
 ) -> AppResult {
+    let answers = match input {
+        EvaluationData::Documents(holdout) => {
+            open(holdout)?.require_document_layout()?;
+            None
+        }
+        EvaluationData::Answers(path) => {
+            Some(crate::training::reference_eval::answers::load(path)?)
+        }
+    };
     let backbone = run.join(BACKBONE_FILE);
     let outer = run.join(OUTER_FILE);
     let backbone_sha = crate::reference_validation::sha256(&backbone)?;
     let outer_sha = crate::reference_validation::sha256(&outer)?;
-    open(holdout)?.require_document_layout()?;
     let mut trainer = Trainer::from_hnet_backbone_checkpoint(0x47505432, File::open(&backbone)?)?;
     let snapshot = Snapshot::load(&trainer.runtime, &outer, OUTER_LAYERS)?;
     let context = snapshot.byte_context.unwrap_or(GPT2_SEQ_LEN as u32);
-    let mut scratch = HierarchyScratch::new(
-        &trainer.runtime,
-        GPT2_BATCH_SIZE as u32,
-        context,
-        OUTER_WIDTH as u32,
-    )?;
-    let metrics = score_averaged(&mut trainer, &mut scratch, holdout, snapshot.weights())?;
-    let report = json!({
+    let checkpoints = json!({
         "backbone_checkpoint": backbone,
         "backbone_sha256": backbone_sha,
         "outer_checkpoint": outer,
         "outer_sha256": outer_sha,
-        "holdout_documents": holdout,
         "context_bytes": context,
         "routed_context": GPT2_SEQ_LEN,
         "batch_size": GPT2_BATCH_SIZE,
-        "holdout": metrics,
     });
+    let mut report = match input {
+        EvaluationData::Documents(holdout) => {
+            let mut scratch = HierarchyScratch::new(
+                &trainer.runtime,
+                GPT2_BATCH_SIZE as u32,
+                context,
+                OUTER_WIDTH as u32,
+            )?;
+            let metrics = score_averaged(&mut trainer, &mut scratch, holdout, snapshot.weights())?;
+            json!({"holdout_documents": holdout, "holdout": metrics})
+        }
+        EvaluationData::Answers(path) => {
+            let (digest, records) = answers.expect("answer records loaded before CUDA");
+            let mut result = super::answers::score(&mut trainer, &snapshot, &records, context)?;
+            result["status"] = json!("completed");
+            result["model"] = json!("hnet");
+            result["answer_file"] = json!(path);
+            result["answer_file_sha256"] = json!(digest);
+            result
+        }
+    };
+    report
+        .as_object_mut()
+        .unwrap()
+        .extend(checkpoints.as_object().unwrap().clone());
     let text = serde_json::to_string_pretty(&report)?;
     if let Some(path) = output {
         use std::io::Write;
