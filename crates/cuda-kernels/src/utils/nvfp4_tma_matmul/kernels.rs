@@ -286,6 +286,45 @@ pub mod affine_strided {
     }
 }
 
+macro_rules! initialize_csf_exact_storage {
+    (
+        $a_tma:expr, $b_tma:expr, $a_scale_tma:expr, $b_scale_tma:expr, $thread_id:expr;
+        $tma_bars:ident, $empty_bars:ident, $a_scales:ident, $b_scales:ident,
+        $a_packs:ident, $b_packs:ident $(,)?
+    ) => {
+        static mut TMA_BARS: BarrierSmemStages = SharedArray::UNINIT;
+        static mut EMPTY_BARS: BarrierSmemStages = SharedArray::UNINIT;
+        static mut A_SCALES_SM: CsfAScalesSmemStages = SharedArray::UNINIT;
+        static mut B_SCALES_SM: CsfBScalesSmemStages = SharedArray::UNINIT;
+        static mut A_PACKS_SM: APacksSmemStages = SharedArray::UNINIT;
+        static mut B_PACKS_SM: BPacksSmemStages = SharedArray::UNINIT;
+
+        let $tma_bars = unsafe { (&mut *(&raw mut TMA_BARS)).as_mut_ptr() };
+        let $empty_bars = unsafe { (&mut *(&raw mut EMPTY_BARS)).as_mut_ptr() };
+        let $a_scales = unsafe { (&mut *(&raw mut A_SCALES_SM)).as_mut_ptr() };
+        let $b_scales = unsafe { (&mut *(&raw mut B_SCALES_SM)).as_mut_ptr() };
+        let $a_packs = unsafe { (&mut *(&raw mut A_PACKS_SM)).as_mut_ptr() };
+        let $b_packs = unsafe { (&mut *(&raw mut B_PACKS_SM)).as_mut_ptr() };
+
+        if $thread_id == 0 {
+            prefetch_tma_descriptor($a_tma);
+            prefetch_tma_descriptor($b_tma);
+            prefetch_tma_descriptor($a_scale_tma);
+            prefetch_tma_descriptor($b_scale_tma);
+            unsafe {
+                let mut stage = 0;
+                while stage < TMA_PIPELINE_STAGES {
+                    mbarrier_init(stage_barrier($tma_bars, stage), 1);
+                    mbarrier_init(stage_barrier($empty_bars, stage), MMA_THREADS_PER_BLOCK);
+                    stage += 1;
+                }
+                fence_proxy_async_shared_cta();
+            }
+        }
+        thread::sync_threads();
+    };
+}
+
 #[cuda_module]
 pub mod module {
     use super::*;
@@ -1056,42 +1095,20 @@ pub mod module {
             params.route_mode = ROUTE_NONE;
         }
         let thread_id = thread::threadIdx_x();
-
-        static mut TMA_BARS: BarrierSmemStages = SharedArray::UNINIT;
-        static mut EMPTY_BARS: BarrierSmemStages = SharedArray::UNINIT;
-        static mut A_SCALES_SM: CsfAScalesSmemStages = SharedArray::UNINIT;
-        static mut B_SCALES_SM: CsfBScalesSmemStages = SharedArray::UNINIT;
-        static mut A_PACKS_SM: APacksSmemStages = SharedArray::UNINIT;
-        static mut B_PACKS_SM: BPacksSmemStages = SharedArray::UNINIT;
-
         let tile = CtaTile::new_csf(thread_id);
         if !FUSED && !routed_output_tile_active(tile, params) {
             zero_output_tile_f32(tile, params, &mut out);
             return;
         }
-        let tma_bars = unsafe { (&mut *(&raw mut TMA_BARS)).as_mut_ptr() };
-        let empty_bars = unsafe { (&mut *(&raw mut EMPTY_BARS)).as_mut_ptr() };
-        let a_scales_base = unsafe { (&mut *(&raw mut A_SCALES_SM)).as_mut_ptr() };
-        let b_scales_base = unsafe { (&mut *(&raw mut B_SCALES_SM)).as_mut_ptr() };
-        let a_packs_base = unsafe { (&mut *(&raw mut A_PACKS_SM)).as_mut_ptr() };
-        let b_packs_base = unsafe { (&mut *(&raw mut B_PACKS_SM)).as_mut_ptr() };
-
-        if thread_id == 0 {
-            prefetch_tma_descriptor(a_tma);
-            prefetch_tma_descriptor(b_tma);
-            prefetch_tma_descriptor(a_scale_tma);
-            prefetch_tma_descriptor(b_scale_tma);
-            unsafe {
-                let mut stage = 0;
-                while stage < TMA_PIPELINE_STAGES {
-                    mbarrier_init(stage_barrier(tma_bars, stage), 1);
-                    mbarrier_init(stage_barrier(empty_bars, stage), MMA_THREADS_PER_BLOCK);
-                    stage += 1;
-                }
-                fence_proxy_async_shared_cta();
-            }
-        }
-        thread::sync_threads();
+        initialize_csf_exact_storage!(
+            a_tma, b_tma, a_scale_tma, b_scale_tma, thread_id;
+            tma_bars,
+            empty_bars,
+            a_scales_base,
+            b_scales_base,
+            a_packs_base,
+            b_packs_base,
+        );
 
         if FUSED {
             static mut EXP_SUMS: SharedArray<f32, TMA_NVFP4_WARPS_PER_BLOCK> = SharedArray::UNINIT;
@@ -1195,6 +1212,44 @@ pub mod module {
             out,
             params,
             GemmGradientTransform::default(),
+        );
+    }
+
+    #[kernel]
+    #[launch_bounds(288, 1)]
+    pub fn nvfp4_gemm_tma_csf_dense_f16_kernel(
+        a_tma: *const TmaDescriptor,
+        b_tma: *const TmaDescriptor,
+        a_scale_tma: *const TmaDescriptor,
+        b_scale_tma: *const TmaDescriptor,
+        mut out: DisjointSlice<u16>,
+        params: Nvfp4GemmParams,
+    ) {
+        let thread_id = thread::threadIdx_x();
+        let tile = CtaTile::new_csf(thread_id);
+        initialize_csf_exact_storage!(
+            a_tma, b_tma, a_scale_tma, b_scale_tma, thread_id;
+            tma_bars,
+            empty_bars,
+            a_scales_base,
+            b_scales_base,
+            a_packs_base,
+            b_packs_base,
+        );
+        run_csf_exact!(
+            a_tma,
+            b_tma,
+            a_scale_tma,
+            b_scale_tma,
+            tile,
+            params,
+            a_packs_base,
+            b_packs_base,
+            a_scales_base,
+            b_scales_base,
+            tma_bars,
+            empty_bars,
+            &mut out,
         );
     }
 
