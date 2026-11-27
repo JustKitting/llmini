@@ -1017,6 +1017,36 @@ fn quantize_operand_padded_with_amax(
     padded_cols: u32,
     next_amax: &mut DeviceBuffer<f32>,
 ) -> Result<(), DriverError> {
+    if !cols.is_multiple_of(16) {
+        runtime.quant.fp32_to_nvfp4_four_six_padded(Nvfp4QuantPaddedArgs {
+            stream,
+            x: input,
+            amax: scratch.amax,
+            out_fp4: scratch.bytes,
+            out_scales: &mut *scratch.scales,
+            out_global_scale: scratch.global_scale,
+            rows,
+            cols,
+            padded_rows,
+            padded_cols,
+        })?;
+        runtime.optimizer.tma_scale_pack().pack(
+            stream,
+            scratch.scales,
+            scratch.scale_packed,
+            padded_rows,
+            padded_cols,
+        )?;
+        // The packed-scale kernel normally clears the next product's amax.
+        return unsafe {
+            cuda_core::memory::memset_d8_async(
+                next_amax.cu_deviceptr(),
+                0,
+                size_of::<f32>(),
+                stream.cu_stream(),
+            )
+        };
+    }
     runtime.quant.fp32_to_nvfp4_four_six_padded_packed_scales(
         Nvfp4QuantPaddedArgs {
             stream,

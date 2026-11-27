@@ -20,14 +20,16 @@ pub struct TrainingTokenizer {
 
 impl TrainingTokenizer {
     pub fn from_default_assets() -> AppResult<Self> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("assets/tokenizers")
-            .join(TOKENIZER_ASSET_SUBDIR);
-        Self::from_file(root.join("tokenizer.json"))
+        let tokenizer = Tokenizer::from_bytes(TOKENIZER_BYTES).map_err(tokenizer_error)?;
+        Self::with_validated_vocab(tokenizer)
     }
 
     pub fn from_file(path: impl AsRef<Path>) -> AppResult<Self> {
         let tokenizer = Tokenizer::from_file(path).map_err(tokenizer_error)?;
+        Self::with_validated_vocab(tokenizer)
+    }
+
+    fn with_validated_vocab(tokenizer: Tokenizer) -> AppResult<Self> {
         if tokenizer.get_vocab_size(false) != TOKENIZER_VOCAB_SIZE {
             return Err(format!(
                 "{TOKENIZER_NAME} tokenizer vocab size is {}, expected {TOKENIZER_VOCAB_SIZE}",
