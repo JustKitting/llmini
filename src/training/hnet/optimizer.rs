@@ -73,7 +73,8 @@ impl Trainer {
             &self.runtime,
             &mut self.buffers.optimizer,
             schedule_free_beta(step),
-        )?;
+        )
+        .map_err(|error| format!("outer weight materialization: {error}"))?;
         let (weights, gradients) = parameters.training_views();
         let (adjoints, lookup) = self.backward_hnet_bytes(
             scratch,
@@ -85,13 +86,19 @@ impl Trainer {
             rng,
         )?;
         let stream = &self.runtime.stream;
-        parameters.bind_gradients(stream, &adjoints, &lookup)?;
+        parameters
+            .bind_gradients(stream, &adjoints, &lookup)
+            .map_err(|error| format!("outer gradient binding: {error}"))?;
         let nll_sum: f32 = adjoints.byte_losses.to_host_vec(stream)?.into_iter().sum();
         let ratio_loss = adjoints.ratio_loss.to_host_vec(stream)?[0];
         let byte_ce = nll_sum / batch.scored_targets as f32;
         let loss = byte_ce + ratio_loss;
-        let result = self.update_hnet_backbone(adjoints.backbone_rows, Some(loss))?;
-        parameters.update(&self.runtime, step, &result, rng)?;
+        let result = self
+            .update_hnet_backbone(adjoints.backbone_rows, Some(loss))
+            .map_err(|error| format!("routed backbone update: {error}"))?;
+        parameters
+            .update(&self.runtime, step, &result, rng)
+            .map_err(|error| format!("outer weight update: {error}"))?;
         Ok(HnetStep {
             backbone_rows: adjoints.backbone_rows,
             byte_ce,

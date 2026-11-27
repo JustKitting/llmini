@@ -249,7 +249,8 @@ impl Trainer {
         let shape = scratch.shape;
         let rows = shape.batch * shape.outer_stride;
         let stream = self.runtime.stream.clone();
-        let embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)?;
+        let embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)
+            .map_err(|error| format!("byte embedding: {error}"))?;
         let adjoints = self.backward_hnet(scratch, embedded.view(), weights, gradients, ratio, rng)?;
         let mut lookup = DeviceBuffer::zeroed(&stream, embedding.len)?;
         self.runtime
@@ -362,7 +363,8 @@ impl Trainer {
             &mut scratch.outer,
             weights.encoder,
             batch.embeddings,
-        )?;
+        )
+        .map_err(|error| format!("outer encoder: {error}"))?;
         let (encoded, encoder_normalization) = normalize_outer(
             &scratch.norms,
             &self.runtime,
@@ -370,12 +372,13 @@ impl Trainer {
             batch.valid_lengths,
             &encoder_output,
             weights.encoder_norm,
-        )?;
+        )
+        .map_err(|error| format!("outer encoder normalization: {error}"))?;
         drop(encoder_output);
-        let projections =
-            scratch
-                .stage_projection
-                .forward(&self.runtime, weights.stage, &encoded)?;
+        let projections = scratch
+            .stage_projection
+            .forward(&self.runtime, weights.stage, &encoded)
+            .map_err(|error| format!("router projections: {error}"))?;
         let stream = self.runtime.stream.clone();
         let stage = &scratch.stage;
         let plan = stage.route(
@@ -385,7 +388,8 @@ impl Trainer {
             batch.valid_lengths,
             scratch.shape,
             ratio,
-        )?;
+        )
+        .map_err(|error| format!("chunk routing: {error}"))?;
         let backbone_rows = plan.batch() * plan.inner_stride();
         let inner = self.forward_routed_backbone(
             stage,
@@ -394,19 +398,26 @@ impl Trainer {
             weights.width_padding,
             &scratch.norms,
             weights.backbone_norm.device(),
-        )?;
-        let smoothed = stage.smooth_chunks(&plan, inner.output())?;
+        )
+        .map_err(|error| {
+            format!("routed backbone forward (stride {}): {error}", plan.inner_stride())
+        })?;
+        let smoothed = stage
+            .smooth_chunks(&plan, inner.output())
+            .map_err(|error| format!("chunk smoothing: {error}"))?;
         let decoder_input = stage.decoder_input(
             &smoothed,
             &projections.residual,
             weights.stage.residual_bias.device(),
-        )?;
+        )
+        .map_err(|error| format!("decoder input: {error}"))?;
         let (decoder_output, decoder) = forward_stack(
             &inner.trainer.runtime,
             &mut scratch.outer,
             weights.decoder,
             &decoder_input,
-        )?;
+        )
+        .map_err(|error| format!("outer decoder: {error}"))?;
         let (decoded, decoder_normalization) = normalize_outer(
             &scratch.norms,
             &inner.trainer.runtime,
@@ -414,7 +425,8 @@ impl Trainer {
             batch.valid_lengths,
             &decoder_output,
             weights.decoder_norm,
-        )?;
+        )
+        .map_err(|error| format!("outer decoder normalization: {error}"))?;
         drop(decoder_output);
         // The decoder tape is independent of the byte loss and projection scratch.
         let (byte_losses, d_decoded, byte_readout) = scratch.byte.readout(
@@ -424,11 +436,13 @@ impl Trainer {
             weights.byte_readout,
             scratch.shape.features,
             rng,
-        )?;
+        )
+        .map_err(|error| format!("byte readout backward: {error}"))?;
         let (d_decoded, decoder_norm) =
             scratch
                 .norms
-                .backward(&stream, decoder_normalization, &d_decoded)?;
+                .backward(&stream, decoder_normalization, &d_decoded)
+                .map_err(|error| format!("outer decoder normalization backward: {error}"))?;
         let mut d_skip = backward_stack(
             &inner.trainer.runtime,
             &mut scratch.outer,
@@ -436,11 +450,18 @@ impl Trainer {
             gradients.decoder,
             d_decoded,
             rng,
-        )?;
+        )
+        .map_err(|error| format!("outer decoder backward: {error}"))?;
         stage.mask_decoder_input_adjoint(&plan, &mut d_skip)?;
-        let route_adjoint = stage.backward(&smoothed, &d_skip)?;
+        let route_adjoint = stage
+            .backward(&smoothed, &d_skip)
+            .map_err(|error| format!("chunk routing backward: {error}"))?;
         drop(smoothed);
-        let (inner_adjoint, backbone_norm) = inner.backward(&route_adjoint.d_inner)?;
+        let (inner_adjoint, backbone_norm) = inner
+            .backward(&route_adjoint.d_inner)
+            .map_err(|error| {
+                format!("routed backbone backward (stride {}): {error}", plan.inner_stride())
+            })?;
         let mut d_encoded = stage.scatter(&plan, &inner_adjoint.d_features)?;
         let ratio_loss = plan.into_ratio_loss();
         let stage = scratch.stage_projection.backward(
@@ -450,11 +471,13 @@ impl Trainer {
             &d_skip,
             &mut d_encoded,
             [rng.next_u32(), rng.next_u32()],
-        )?;
+        )
+        .map_err(|error| format!("router projections backward: {error}"))?;
         let (d_encoded, encoder_norm) =
             scratch
                 .norms
-                .backward(&stream, encoder_normalization, &d_encoded)?;
+                .backward(&stream, encoder_normalization, &d_encoded)
+                .map_err(|error| format!("outer encoder normalization backward: {error}"))?;
         let embeddings = backward_stack(
             &self.runtime,
             &mut scratch.outer,
@@ -462,7 +485,8 @@ impl Trainer {
             gradients.encoder,
             d_encoded,
             rng,
-        )?;
+        )
+        .map_err(|error| format!("outer encoder backward: {error}"))?;
         Ok(HierarchyAdjoints {
             backbone_rows,
             byte_losses,

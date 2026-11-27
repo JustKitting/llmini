@@ -83,8 +83,9 @@ pub(in crate::training) fn run(
                 .next_batch(batch_size, stride)?
                 .ok_or("H-Net training file stopped supplying targets")?
         };
-        let step =
-            trainer.train_hnet_step(&mut scratch, &mut parameters, &batch, RATIO, &mut rng)?;
+        let step = trainer
+            .train_hnet_step(&mut scratch, &mut parameters, &batch, RATIO, &mut rng)
+            .map_err(|error| format!("H-Net attempt {}: {error}", index + 1))?;
         trainer.runtime.stream.synchronize()?;
         let step_time = start.elapsed().as_secs_f64();
         elapsed += step_time;
