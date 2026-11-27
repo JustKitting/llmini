@@ -98,6 +98,18 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Spread byte-fallback-heavy windows without dropping training rows.
+    BalanceByteFallback {
+        /// Ordered manifest of the original contiguous training shards.
+        #[arg(long)]
+        source: PathBuf,
+        /// Number of complete training batches in the experiment.
+        #[arg(long)]
+        steps: NonZeroUsize,
+        /// Create the packed shards, training manifest, and swap report here.
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> AppResult {
@@ -114,6 +126,9 @@ fn main() -> AppResult {
         }
         Some(Command::AuditEngramExposure { source, documents, steps, output }) => {
             return interleave::engram_exposure::audit(&source, &documents, steps.get(), &output);
+        }
+        Some(Command::BalanceByteFallback { source, steps, output }) => {
+            return interleave::fallback_balance::prepare(&source, steps.get(), &output);
         }
         None => {}
     }

@@ -17,6 +17,8 @@ use crate::AppResult;
 pub(super) mod duplicates;
 #[path = "engram_exposure.rs"]
 pub(super) mod engram_exposure;
+#[path = "fallback_balance.rs"]
+pub(super) mod fallback_balance;
 #[path = "repetition.rs"]
 pub(super) mod repetition;
 
