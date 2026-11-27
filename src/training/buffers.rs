@@ -34,9 +34,9 @@ pub struct TrainBuffers {
     pub log_sum_exp: DeviceBuffer<f32>,
     pub logits: DeviceBuffer<f32>,
     pub forward_tma: ForwardTmaBuffers,
-    pub next_latent: NextLatBuffers,
+    pub next_latent: Option<NextLatBuffers>,
     pub next_latent_grads: NextLatGradBuffers,
-    pub next_latent_scratch: NextLatScratchBuffers,
+    pub next_latent_scratch: Option<NextLatScratchBuffers>,
     pub tape: ForwardTapeBuffers,
     pub backward: BackwardBuffers,
     pub scratch: BackwardScratchBuffers,
@@ -52,20 +52,33 @@ impl TrainBuffers {
         stream: &CudaStream,
         runtime: &Runtime,
         uploaded: &UploadedModel,
+        token_head: bool,
     ) -> Result<Self, DriverError> {
-        let backward = BackwardBuffers::new(stream)?;
-        let next_latent_grads = NextLatGradBuffers::new(stream)?;
+        let backward = BackwardBuffers::new(stream, token_head)?;
+        let next_latent_grads = NextLatGradBuffers::new(stream, token_head)?;
         let optimizer_state =
             OptimizerStateBuffers::new(stream, &runtime.decode, &runtime.optimizer, uploaded)?;
-        let muon_tables = MuonPointerTables::new(
-            stream,
-            uploaded,
-            &backward,
-            &next_latent_grads,
-            &optimizer_state,
-        )?;
-        let grad_clip =
-            GradientClipBuffers::new(stream, &backward, &next_latent_grads, &muon_tables)?;
+        let (muon_tables, grad_clip) = if token_head {
+            let tables = MuonPointerTables::new(
+                stream,
+                uploaded,
+                &backward,
+                &next_latent_grads,
+                &optimizer_state,
+            )?;
+            let clip = GradientClipBuffers::new(stream, &backward, &next_latent_grads, &tables)?;
+            (tables, clip)
+        } else {
+            let tables = MuonPointerTables::new_backbone(
+                stream,
+                uploaded,
+                &backward,
+                &optimizer_state,
+                None,
+            )?;
+            let clip = GradientClipBuffers::new_backbone(stream, &backward, &tables, &[], &[])?;
+            (tables, clip)
+        };
 
         Ok(Self {
             residual: zero(stream, HiddenState::LEN)?,
@@ -81,14 +94,18 @@ impl TrainBuffers {
             qkv: zero(stream, QkvActivation::LEN)?,
             value_residual: zero(stream, HiddenState::LEN)?,
             log_sum_exp: zero(stream, AttentionLogSumExp::LEN)?,
-            logits: zero(stream, Logits::LEN)?,
+            logits: zero(stream, if token_head { Logits::LEN } else { 0 })?,
             forward_tma: ForwardTmaBuffers::new(stream)?,
-            next_latent: NextLatBuffers::new(stream)?,
+            next_latent: token_head
+                .then(|| NextLatBuffers::new(stream))
+                .transpose()?,
             next_latent_grads,
-            next_latent_scratch: NextLatScratchBuffers::new(stream)?,
+            next_latent_scratch: token_head
+                .then(|| NextLatScratchBuffers::new(stream))
+                .transpose()?,
             tape: ForwardTapeBuffers::new(stream)?,
             backward,
-            scratch: BackwardScratchBuffers::new(stream)?,
+            scratch: BackwardScratchBuffers::new(stream, token_head)?,
             optimizer: OptimizerScratch::new(stream)?,
             optimizer_state,
             muon: MuonScratchBuffers::new(stream)?,

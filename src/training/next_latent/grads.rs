@@ -21,20 +21,21 @@ pub struct NextLatGradBuffers {
 }
 
 impl NextLatGradBuffers {
-    pub fn new(stream: &CudaStream) -> Result<Self, DriverError> {
+    pub fn new(stream: &CudaStream, token_head: bool) -> Result<Self, DriverError> {
+        let buffer = |len| zero(stream, if token_head { len } else { 0 });
         Ok(Self {
-            d_act2: zero(stream, gpt2_nvfp4::NextLatHiddenActivation::LEN)?,
-            d_pre2: zero(stream, gpt2_nvfp4::NextLatHiddenActivation::LEN)?,
-            d_next_token_embeddings: zero(stream, HiddenState::LEN)?,
-            d_current_states: zero(stream, HiddenState::LEN)?,
-            d_norm_weight: zero(stream, NEXTLAT_INPUT)?,
-            d_norm_bias: zero(stream, NEXTLAT_INPUT)?,
-            d_input_projection_weight: zero(stream, NEXTLAT_INPUT * NEXTLAT_HIDDEN)?,
-            d_input_projection_bias: zero(stream, NEXTLAT_HIDDEN)?,
-            d_transition_weight: zero(stream, NEXTLAT_HIDDEN * NEXTLAT_HIDDEN)?,
-            d_transition_bias: zero(stream, NEXTLAT_HIDDEN)?,
-            d_output_projection_weight: zero(stream, NEXTLAT_HIDDEN * GPT2_N_EMBD)?,
-            d_output_projection_bias: zero(stream, GPT2_N_EMBD)?,
+            d_act2: buffer(gpt2_nvfp4::NextLatHiddenActivation::LEN)?,
+            d_pre2: buffer(gpt2_nvfp4::NextLatHiddenActivation::LEN)?,
+            d_next_token_embeddings: buffer(HiddenState::LEN)?,
+            d_current_states: buffer(HiddenState::LEN)?,
+            d_norm_weight: buffer(NEXTLAT_INPUT)?,
+            d_norm_bias: buffer(NEXTLAT_INPUT)?,
+            d_input_projection_weight: buffer(NEXTLAT_INPUT * NEXTLAT_HIDDEN)?,
+            d_input_projection_bias: buffer(NEXTLAT_HIDDEN)?,
+            d_transition_weight: buffer(NEXTLAT_HIDDEN * NEXTLAT_HIDDEN)?,
+            d_transition_bias: buffer(NEXTLAT_HIDDEN)?,
+            d_output_projection_weight: buffer(NEXTLAT_HIDDEN * GPT2_N_EMBD)?,
+            d_output_projection_bias: buffer(GPT2_N_EMBD)?,
         })
     }
 }

@@ -84,6 +84,9 @@ impl Trainer {
         let stream = self.runtime.stream.as_ref();
         let buffers = &mut self.buffers;
         let uploaded = &self.uploaded;
+        if readout && buffers.logits.is_empty() {
+            return Err("routed backbone has no token readout".into());
+        }
 
         let engram = &mut self.engram;
         let runtime = &self.runtime;
@@ -239,7 +242,7 @@ impl Trainer {
                 weights: &uploaded.next_latent,
                 targets: &batch.targets,
                 current_states: hidden.normalized,
-                buffers: &mut buffers.next_latent,
+                buffers: buffers.next_latent.as_mut().ok_or("missing NextLat buffers")?,
                 batch_size: batch.batch_size as u32,
                 seq_len: batch.seq_len as u32,
                 row_count: batch.token_count as u32,

@@ -14,7 +14,7 @@ pub struct BackwardScratchBuffers {
     value_tma: rust_kernels_cuda::nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors,
     pub mlp_paired: DeviceBuffer<f32>,
     mlp_recompute_tma: rust_kernels_cuda::nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors,
-    final_head: LinearScratch,
+    final_head: Option<LinearScratch>,
     attention_c_proj: LinearScratch,
     attention_qkv: LinearScratch,
     pub attention_core: AttentionCoreScratchBuffers,
@@ -27,7 +27,7 @@ pub struct BackwardScratchBuffers {
 }
 
 impl BackwardScratchBuffers {
-    pub fn new(stream: &CudaStream) -> Result<Self, DriverError> {
+    pub fn new(stream: &CudaStream, token_head: bool) -> Result<Self, DriverError> {
         Ok(Self {
             value_qkv_recompute: zero(
                 stream,
@@ -72,7 +72,9 @@ impl BackwardScratchBuffers {
                 rust_kernels_cuda::nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors::new(
                     stream,
                 )?,
-            final_head: LinearScratch::new(stream, GPT2_N_EMBD, GPT2_VOCAB_SIZE)?,
+            final_head: token_head
+                .then(|| LinearScratch::new(stream, GPT2_N_EMBD, GPT2_VOCAB_SIZE))
+                .transpose()?,
             attention_c_proj: LinearScratch::new(stream, GPT2_N_EMBD, GPT2_N_EMBD)?,
             attention_qkv: LinearScratch::new(stream, GPT2_N_EMBD, GPT2_QKV)?,
             attention_core: AttentionCoreScratchBuffers::new_with_windowed_attention(stream)?,
@@ -99,7 +101,7 @@ impl BackwardScratchBuffers {
             (&self.value_first_grad, d_value_residual)
         };
         Gpt2BackwardScratch {
-            final_head: self.final_head.final_head(),
+            final_head: self.final_head.as_mut().map(LinearScratch::final_head),
             attention: BlockAttentionBackwardScratch {
                 value_rms: gpt2_nvfp4::ValueRmsBackwardScratch {
                     qkv: &mut self.value_qkv_recompute,

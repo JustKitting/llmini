@@ -60,6 +60,21 @@ impl Trainer {
         Self::new_architecture(seed, false, false, false)
     }
 
+    pub(in crate::training) fn new_hnet_backbone(seed: u64) -> AppResult<Self> {
+        if !gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD {
+            return Err("H-Net requires a GPT2_KDA_BACKWARD=full native build".into());
+        }
+        if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC || super::engram::enabled() {
+            return Err("H-Net training requires a standalone routed backbone".into());
+        }
+        let runtime = Runtime::new()?;
+        let mut model = Gpt2::new();
+        model.init(seed);
+        let weights = model.weights().expect("Gpt2::init must create weights");
+        let uploaded = UploadedModel::new_with_engram(&runtime, weights, false)?;
+        Self::with_uploaded_model(seed, runtime, model, uploaded, false)
+    }
+
     pub(in crate::training) fn from_hnet_backbone_checkpoint(
         seed: u64,
         checkpoint: impl Read,
@@ -77,7 +92,7 @@ impl Trainer {
         }
         let mut model = Gpt2::new();
         model.init(seed);
-        Self::with_uploaded_model(seed, runtime, model, uploaded)
+        Self::with_uploaded_model(seed, runtime, model, uploaded, false)
     }
     pub fn new_engram_mhc(seed: u64) -> AppResult<Self> {
         Self::new_architecture(seed, false, true, true)
@@ -180,7 +195,7 @@ impl Trainer {
                 super::engram::Weights::new_multistream(&runtime)?
             });
         }
-        Self::with_uploaded_model(seed, runtime, model, uploaded)
+        Self::with_uploaded_model(seed, runtime, model, uploaded, true)
     }
 
     fn with_uploaded_model(
@@ -188,9 +203,10 @@ impl Trainer {
         runtime: Runtime,
         model: Gpt2,
         uploaded: UploadedModel,
+        token_head: bool,
     ) -> AppResult<Self> {
         let stream = runtime.stream.as_ref();
-        let mut buffers = buffers::TrainBuffers::new(stream, &runtime, &uploaded)?;
+        let mut buffers = buffers::TrainBuffers::new(stream, &runtime, &uploaded, token_head)?;
         let engram = uploaded
             .engram
             .as_ref()
@@ -206,7 +222,7 @@ impl Trainer {
             .as_ref()
             .map(|w| super::mhc::Mhc::new(&runtime, w))
             .transpose()?;
-        if engram.is_some() || latent_feedback.is_some() || mhc.is_some() {
+        if token_head && (engram.is_some() || latent_feedback.is_some() || mhc.is_some()) {
             buffers.muon_tables = super::optimizer_muon::MuonPointerTables::new_with_architectures(
                 stream,
                 &uploaded,

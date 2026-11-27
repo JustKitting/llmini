@@ -81,9 +81,13 @@ impl Trainer {
                     quant: &self.runtime.quant,
                     layer_norm: &self.runtime.layer_norm_backward,
                     weights: &self.uploaded.next_latent,
-                    forward: &self.buffers.next_latent,
+                    forward: self.buffers.next_latent.as_ref().ok_or("missing NextLat buffers")?,
                     grads: &mut self.buffers.next_latent_grads,
-                    scratch: &mut self.buffers.next_latent_scratch,
+                    scratch: self
+                        .buffers
+                        .next_latent_scratch
+                        .as_mut()
+                        .ok_or("missing NextLat backward workspace")?,
                     row_count,
                     seeds: NextLatBackwardSeeds::from_rng(&mut self.rng),
                 })?;
@@ -158,7 +162,12 @@ impl Trainer {
             .residual
             .grad_accumulate(ResidualGradAccumulateArgs {
                 stream,
-                branch: self.buffers.next_latent.losses(),
+                branch: self
+                    .buffers
+                    .next_latent
+                    .as_ref()
+                    .ok_or("missing NextLat buffers")?
+                    .losses(),
                 out: &mut self.buffers.backward.losses,
                 len: row_count,
             })?;

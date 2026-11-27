@@ -56,7 +56,7 @@ pub fn backward_with_boundaries(
         Gpt2BackwardInput::TokenLoss { saved, targets, losses, extra_final_normalized_grad, d_lm_head_weight } => {
             run_final_head(
                 stream, modules, saved, weights, targets, losses, dlogits, &mut *d_hidden,
-                d_lm_head_weight, scratch.final_head, seeds.final_head,
+                d_lm_head_weight, scratch.final_head.ok_or(DriverError(1))?, seeds.final_head,
             )?;
             if let Some(extra) = extra_final_normalized_grad {
                 modules.residual.grad_accumulate(ResidualGradAccumulateArgs {

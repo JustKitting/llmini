@@ -24,11 +24,12 @@ pub struct BackwardParts<'a> {
 }
 
 impl BackwardBuffers {
-    pub fn new(stream: &CudaStream) -> Result<Self, DriverError> {
+    pub fn new(stream: &CudaStream, token_head: bool) -> Result<Self, DriverError> {
+        let token_len = |len| if token_head { len } else { 0 };
         Ok(Self {
-            losses: zero(stream, GPT2_TOKEN_ROWS)?,
-            d_lm_head_weight: zero(stream, GPT2_VOCAB_SIZE * GPT2_N_EMBD)?,
-            dlogits: zero(stream, Logits::LEN)?,
+            losses: zero(stream, token_len(GPT2_TOKEN_ROWS))?,
+            d_lm_head_weight: zero(stream, token_len(GPT2_VOCAB_SIZE * GPT2_N_EMBD))?,
+            dlogits: zero(stream, token_len(Logits::LEN))?,
             d_embedding_residual: zero(stream, HiddenState::LEN)?,
             d_xsa_alphas: zero(stream, GPT2_XSA_ALPHA_STORAGE)?,
             blocks: block_array(|_| BlockGradBuffers::new(stream))?,

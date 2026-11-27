@@ -35,7 +35,7 @@ pub struct Gpt2BackwardWeights<'a> {
 }
 
 pub struct Gpt2BackwardScratch<'scratch> {
-    pub final_head: FinalHeadBackwardScratch<'scratch>,
+    pub final_head: Option<FinalHeadBackwardScratch<'scratch>>,
     pub attention: BlockAttentionBackwardScratch<'scratch>,
     pub mlp: MlpBackwardScratch<'scratch>,
     pub d_residual_after_attention: &'scratch mut DeviceBuffer<f32>,

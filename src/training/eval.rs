@@ -124,7 +124,7 @@ mod tests {
                 vocab_size: GPT2_VOCAB_DIM,
             })?;
             let reference = trainer.buffers.backward.losses.to_host_vec(&stream)?;
-            let next_latent = trainer.buffers.next_latent.losses();
+            let next_latent = trainer.buffers.next_latent.as_ref().unwrap().losses();
             unsafe {
                 cuda_core::memory::memset_d8_async(
                     next_latent.cu_deviceptr(),
@@ -144,6 +144,8 @@ mod tests {
                 trainer
                     .buffers
                     .next_latent
+                    .as_ref()
+                    .unwrap()
                     .losses()
                     .to_host_vec(&stream)?
                     .iter()
