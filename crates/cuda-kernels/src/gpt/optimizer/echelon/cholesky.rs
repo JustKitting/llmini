@@ -11,9 +11,12 @@ use crate::{
 };
 
 const SOLVE_THREADS: u32 = 32;
-const FACTOR_THREADS: u32 = 128;
+const MAX_RANK: u32 = 128;
+const FACTOR_GROUPS: u32 = 4;
+const FACTOR_THREADS: u32 = FACTOR_GROUPS * MAX_RANK;
 const GRAM_THREADS: u32 = 256;
 const FACTOR_WARPS: usize = (FACTOR_THREADS / 32) as usize;
+const FACTOR_ELEMENTS: usize = (MAX_RANK * (MAX_RANK + 1) / 2) as usize;
 const GRAM_WARPS: u32 = GRAM_THREADS / 32;
 const DIAGONAL_SHIFT: f32 = 1.0e-6;
 
@@ -42,7 +45,7 @@ impl FrameScratch {
     ) -> Result<Self, DriverError> {
         let shape = FrameShape { batch, rank, width };
         let elements = shape.elements()?;
-        if rank > FACTOR_THREADS {
+        if rank > MAX_RANK {
             return Err(DriverError(1));
         }
         Ok(Self {
@@ -83,7 +86,7 @@ impl CholeskyModule {
         scratch: &mut FrameScratch,
         shape: FrameShape,
     ) -> Result<(), DriverError> {
-        if shape.rank > FACTOR_THREADS
+        if shape.rank > MAX_RANK
             || scratch.first_frame.len() < shape.elements()?
             || scratch.gram.len() < (shape.batch * shape.rank * shape.rank) as usize
             || scratch.valid.len() < shape.batch as usize
@@ -217,15 +220,17 @@ mod kernels {
         second: u32,
     ) {
         static mut REDUCTION: SharedArray<f32, FACTOR_WARPS> = SharedArray::UNINIT;
-        static mut COLUMN: SharedArray<f32, { FACTOR_THREADS as usize }> = SharedArray::UNINIT;
+        static mut LOWER: SharedArray<f32, FACTOR_ELEMENTS> = SharedArray::UNINIT;
         let batch = thread::blockIdx_x() as usize;
         let status = unsafe { valid.as_mut_ptr().add(batch) };
         if second != 0 && unsafe { *status } == 0 {
             return;
         }
-        let (row, lane, warp) = thread_lane_warp();
+        let (tid, lane, warp) = thread_lane_warp();
+        let row = tid % MAX_RANK;
+        let group = tid / MAX_RANK;
         let gram = unsafe { gram.as_mut_ptr().add(batch * (rank * rank) as usize) };
-        let diagonal = if row < rank {
+        let diagonal = if tid < rank {
             unsafe { *gram.add((row * rank + row) as usize) }
         } else {
             0.0
@@ -233,7 +238,7 @@ mod kernels {
         let mean =
             unsafe { block_sum_shared_f32(&mut REDUCTION, diagonal, lane, warp) } / rank as f32;
         if !(mean > 0.0 && mean < f32::INFINITY) {
-            if row == 0 {
+            if tid == 0 {
                 unsafe { *status = 0 };
             }
             return;
@@ -243,7 +248,7 @@ mod kernels {
             // come out of its solve. Bound the second Gram away from zero
             // so its diagonal shift doesn't erase directions in the result.
             let mut off_diagonal = 0.0;
-            if row < rank {
+            if tid < rank {
                 for col in 0..row {
                     off_diagonal += abs_f32(unsafe { *gram.add((col * rank + row) as usize) });
                 }
@@ -251,61 +256,89 @@ mod kernels {
                     off_diagonal += abs_f32(unsafe { *gram.add((row * rank + col) as usize) });
                 }
             }
-            let deficient = if row < rank && !(diagonal - off_diagonal > 0.5 * mean) {
+            let deficient = if tid < rank && !(diagonal - off_diagonal > 0.5 * mean) {
                 1.0
             } else {
                 0.0
             };
             let deficient = unsafe { block_sum_shared_f32(&mut REDUCTION, deficient, lane, warp) };
             if deficient != 0.0 {
-                if row == 0 {
+                if tid == 0 {
                     unsafe { *status = 0 };
                 }
                 return;
             }
         }
+        // Keep the trailing rank-one updates in shared memory. Each packed
+        // column stores rows col..rank, with adjacent rows on adjacent lanes.
+        // The groups update independent columns for a given pivot.
+        if row < rank {
+            let mut col = group;
+            while col <= row {
+                let index = packed_index(rank, col, row);
+                unsafe { LOWER[index] = *gram.add((col * rank + row) as usize) };
+                col += FACTOR_GROUPS;
+            }
+        }
+        thread::sync_threads();
         let shift = mean * DIAGONAL_SHIFT;
         for k in 0..rank {
-            let col = unsafe { gram.add((k * rank) as usize) };
-            if row == k {
-                let pivot = unsafe { *col.add(k as usize) } + shift;
+            let pivot_index = packed_index(rank, k, k);
+            if tid == k {
+                let pivot = unsafe { LOWER[pivot_index] } + shift;
                 let factor = if pivot > 0.0 && pivot < f32::INFINITY {
                     sqrt_f32(pivot)
                 } else {
                     0.0
                 };
-                unsafe { COLUMN[k as usize] = factor };
+                unsafe { LOWER[pivot_index] = factor };
             }
             thread::sync_threads();
-            let factor = unsafe { COLUMN[k as usize] };
+            let factor = unsafe { LOWER[pivot_index] };
             if factor == 0.0 {
-                if row == 0 {
+                if tid == 0 {
                     unsafe { *status = 0 };
                 }
                 return;
             }
-            if row == k {
-                unsafe { *col.add(k as usize) = factor };
-            } else if row > k && row < rank {
-                let value = unsafe { *col.add(row as usize) / factor };
-                unsafe {
-                    *col.add(row as usize) = value;
-                    COLUMN[row as usize] = value;
-                }
+            if tid > k && tid < rank {
+                let index = packed_index(rank, k, row);
+                unsafe { LOWER[index] /= factor };
             }
             thread::sync_threads();
             if row > k && row < rank {
-                let value = unsafe { COLUMN[row as usize] };
-                for trailing in k + 1..=row {
-                    let cell = unsafe { &mut *gram.add((trailing * rank + row) as usize) };
-                    *cell = fma_f32(-value, unsafe { COLUMN[trailing as usize] }, *cell);
+                let value = unsafe { LOWER[packed_index(rank, k, row)] };
+                let mut trailing = k + 1 + group;
+                while trailing <= row {
+                    let index = packed_index(rank, trailing, row);
+                    unsafe {
+                        LOWER[index] = fma_f32(
+                            -value,
+                            LOWER[packed_index(rank, k, trailing)],
+                            LOWER[index],
+                        )
+                    };
+                    trailing += FACTOR_GROUPS;
                 }
             }
             thread::sync_threads();
         }
-        if row == 0 {
+        if row < rank {
+            let mut col = group;
+            while col <= row {
+                let index = packed_index(rank, col, row);
+                unsafe { *gram.add((col * rank + row) as usize) = LOWER[index] };
+                col += FACTOR_GROUPS;
+            }
+        }
+        if tid == 0 {
             unsafe { *status = 1 };
         }
+    }
+
+    #[inline(always)]
+    fn packed_index(rank: u32, col: u32, row: u32) -> usize {
+        (col * (2 * rank - col - 1) / 2 + row) as usize
     }
 
     #[kernel]
@@ -316,7 +349,7 @@ mod kernels {
         mut output: DisjointSlice<f32>,
         shape: FrameShape,
     ) {
-        static mut SOLVED: SharedArray<f32, { (FACTOR_THREADS * SOLVE_THREADS) as usize }> =
+        static mut SOLVED: SharedArray<f32, { (MAX_RANK * SOLVE_THREADS) as usize }> =
             SharedArray::UNINIT;
         let batch = thread::blockIdx_y();
         let lane = thread::threadIdx_x();
