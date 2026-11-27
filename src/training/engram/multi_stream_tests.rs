@@ -39,6 +39,16 @@ fn native_budgeted_four_stream_engram_complete_graph_checkpoint_and_causality() 
 #[test]
 #[ignore = "full 500M-table native four-gram Engram/mHC checkpoint and backward"]
 fn native_four_gram_engram_complete_graph_checkpoint_and_causality() -> AppResult {
+    verify_four_gram_trainer(None)
+}
+
+#[test]
+#[ignore = "full 500M-table four-gram Engram/mHC with the second module before block 8"]
+fn native_relocated_four_gram_engram_complete_graph_checkpoint_and_causality() -> AppResult {
+    verify_four_gram_trainer(Some(8))
+}
+
+fn verify_four_gram_trainer(second_layer: Option<usize>) -> AppResult {
     let config = crate::training::launch::TrainConfig {
         seed: 0x47505432,
         latent_feedback: false,
@@ -46,7 +56,7 @@ fn native_four_gram_engram_complete_graph_checkpoint_and_causality() -> AppResul
         engram_mhc: true,
         engram_table_params: Some(500_000_000),
         engram_four_grams: true,
-        engram_second_layer: None,
+        engram_second_layer: second_layer,
         step_cap: 20000,
         log_interval: 1,
         eval_interval: Some(1000),
@@ -58,7 +68,11 @@ fn native_four_gram_engram_complete_graph_checkpoint_and_causality() -> AppResul
         assert_eq!((module.cfg.max_ngram(), module.cfg.memory()), (4, 1536));
         assert_eq!(module.cfg.convolution_dilation, 4);
     }
-    verify_complete_trainer(t, config.engram_table_params)
+    verify_complete_trainer_at(
+        t,
+        config.engram_table_params,
+        [super::LAYERS[0], second_layer.unwrap_or(super::LAYERS[1])],
+    )
 }
 
 #[test]
@@ -347,8 +361,9 @@ fn verify_complete_trainer_at(
     t.materialize_evaluation_weights()?;
     let before = t.eval_token_losses(&b)?;
     assert!(before.iter().all(|x| x.is_finite()));
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if layers != super::LAYERS {
-        format!("target/checks/engram-relocated-{}-roundtrip.ckpt", layers[1])
+    let path = std::path::PathBuf::from(if layers != super::LAYERS {
+        let suffix = if max_ngram == 4 { "-four-gram" } else { "" };
+        format!("target/checks/engram-relocated-{}{suffix}-roundtrip.ckpt", layers[1])
     } else if max_ngram == 4 {
         "target/checks/four-gram-engram-mhc-roundtrip.ckpt".into()
     } else if gpt2_nvfp4::GPT2_STATIONARY_ROPE_ENGRAM_MHC {
