@@ -19,6 +19,7 @@ pub(in crate::training) struct TrainConfig {
     pub(in crate::training) engram_mhc: bool,
     pub(in crate::training) engram_table_params: Option<usize>,
     pub(in crate::training) engram_four_grams: bool,
+    pub(in crate::training) engram_retain_bigram_capacity: bool,
     pub(in crate::training) engram_second_layer: Option<usize>,
     pub(in crate::training) step_cap: usize,
     pub(in crate::training) log_interval: usize,
@@ -32,6 +33,7 @@ impl TrainConfig {
         crate::training::engram::MultistreamOptions {
             requested_values: self.engram_table_params,
             four_grams: self.engram_four_grams,
+            retain_bigram_capacity: self.engram_retain_bigram_capacity,
             second_layer: self.engram_second_layer,
         }
     }
@@ -44,6 +46,7 @@ impl TrainConfig {
             engram_mhc: super::super::engram::multistream_enabled(),
             engram_table_params: None,
             engram_four_grams: false,
+            engram_retain_bigram_capacity: false,
             engram_second_layer: None,
             step_cap: env_usize("TRAIN_STEPS").unwrap_or(DEFAULT_TRAIN_STEP_CAP),
             log_interval: env_usize("TRAIN_LOG_INTERVAL").unwrap_or(1).max(1),

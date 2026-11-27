@@ -55,6 +55,10 @@ pub(super) struct TrainArgs {
     #[arg(long, requires = "complete_engram")]
     engram_four_grams: bool,
 
+    /// Keep the three-gram recipe's bigram tables and allocate the remaining rows 2:1 to trigrams and four-grams.
+    #[arg(long, requires = "engram_four_grams", conflicts_with = "checkpoint_action")]
+    engram_retain_bigram_capacity: bool,
+
     /// Zero-based block before which to insert the second complete Engram module.
     #[arg(long, requires = "complete_engram", conflicts_with = "checkpoint_action")]
     engram_second_layer: Option<NonZeroUsize>,
@@ -167,6 +171,7 @@ impl TrainArgs {
         }
         config.engram_table_params = self.engram_table_params.map(NonZeroUsize::get);
         config.engram_four_grams = self.engram_four_grams;
+        config.engram_retain_bigram_capacity = self.engram_retain_bigram_capacity;
         config.engram_second_layer = self.engram_second_layer.map(NonZeroUsize::get);
         if let Some(steps) = self.steps {
             config.step_cap = steps.get();

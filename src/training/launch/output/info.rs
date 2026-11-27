@@ -308,10 +308,29 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
         "engram_table_parameters",
         memory_config.iter().map(|c| c.table_len()).sum::<usize>(),
     );
+    for config in &memory_config {
+        let values_by_order = config
+            .primes
+            .chunks_exact(crate::training::engram::HEADS)
+            .map(|heads| {
+                let rows = heads.iter().map(|&prime| prime as usize).sum::<usize>();
+                (rows * config.head_dim).to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        push_info(
+            &mut info,
+            &format!("engram_block_{}_table_values_by_order", config.layer),
+            values_by_order,
+        );
+    }
     push_info(
         &mut info,
         "engram_convolution",
-        "depthwise_kernel4_dilation3_rmsnorm_silu",
+        format!(
+            "depthwise_kernel4_dilation{}_rmsnorm_silu",
+            memory_config[0].convolution_dilation
+        ),
     );
     push_info(
         &mut info,

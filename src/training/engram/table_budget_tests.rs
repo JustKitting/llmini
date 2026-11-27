@@ -1,5 +1,5 @@
 //! Metadata failure cases declared before implementing explicit capacity.
-use super::{Config, LAYERS};
+use super::{Config, HEADS, LAYERS, MultistreamOptions};
 #[test]
 fn omitted_table_budget_preserves_every_default_descriptor() {
     let configured = Config::multistream_with_table_budget(None).unwrap();
@@ -98,6 +98,50 @@ fn four_gram_budget_serializes_all_orders_without_reinterpreting_v4() {
             assert!(Config::parse(&duplicate_head, false).is_err());
         }
     }
+}
+
+#[test]
+fn retaining_bigram_capacity_redistributes_only_four_gram_table_rows() -> crate::AppResult {
+    for budget in [None, Some(500_000_000), Some(2_000_000_000)] {
+        let options = MultistreamOptions {
+            requested_values: budget,
+            second_layer: Some(8),
+            four_grams: true,
+            ..MultistreamOptions::default()
+        };
+        let match_bigram = MultistreamOptions {
+            retain_bigram_capacity: true,
+            ..options
+        };
+        let ordinary = Config::multistream_with_table_budget(budget)?;
+        let mut unique_primes = std::collections::HashSet::new();
+        for ((weighted, uniform), original) in match_bigram
+            .configs()?
+            .iter()
+            .zip(options.configs()?)
+            .zip(ordinary)
+        {
+            assert_eq!(weighted.layer, uniform.layer);
+            assert_eq!(weighted.memory(), uniform.memory());
+            assert_eq!(weighted.convolution_dilation, uniform.convolution_dilation);
+            assert_eq!(weighted.multipliers, uniform.multipliers);
+            assert_eq!(weighted.table_len(), uniform.table_len());
+            assert_eq!(weighted.trainable_parameters(), uniform.trainable_parameters());
+            assert_eq!(weighted.primes[..HEADS], original.primes[..HEADS]);
+            assert!(
+                weighted
+                    .primes
+                    .iter()
+                    .all(|&prime| unique_primes.insert(prime))
+            );
+            let trigrams: u32 = weighted.primes[HEADS..2 * HEADS].iter().sum();
+            let four_grams: u32 = weighted.primes[2 * HEADS..].iter().sum();
+            assert_eq!(trigrams, 2 * ((trigrams + four_grams) / 3));
+            let descriptor = weighted.descriptor();
+            assert_eq!(Config::parse(&descriptor, false)?.descriptor(), descriptor);
+        }
+    }
+    Ok(())
 }
 
 #[test]

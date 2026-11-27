@@ -6,6 +6,7 @@ use crate::AppResult;
 pub(crate) struct MultistreamOptions {
     pub requested_values: Option<usize>,
     pub four_grams: bool,
+    pub retain_bigram_capacity: bool,
     pub second_layer: Option<usize>,
 }
 
@@ -21,6 +22,13 @@ impl MultistreamOptions {
         }
         let mut configs =
             Config::multistream_with_ngram_budget(self.requested_values, self.four_grams)?;
+        if self.retain_bigram_capacity {
+            if !self.four_grams {
+                return Err("retaining the bigram capacity requires four-gram Engram".into());
+            }
+            let original = Config::multistream_with_table_budget(self.requested_values)?;
+            retain_bigram_capacity(&mut configs, &original)?;
+        }
         // Keep the existing table geometry and hash coefficients for a
         // position-only comparison.
         configs[1].layer = second_layer;
@@ -81,7 +89,7 @@ impl Config {
         }
 
         let target_rows = configs.iter().map(Self::table_len).sum::<usize>() / HEAD_DIM;
-        let primes = four_gram_primes(target_rows)?;
+        let primes = distinct_prime_heads(target_rows, LAYERS.len() * 3 * HEADS, &[])?;
         for (config, heads) in configs.iter_mut().zip(primes.chunks_exact(3 * HEADS)) {
             config.version = 5;
             config.primes = heads.to_vec();
@@ -95,18 +103,48 @@ impl Config {
     }
 }
 
-fn four_gram_primes(target_rows: usize) -> AppResult<Vec<u32>> {
+fn retain_bigram_capacity(
+    configs: &mut [Config; LAYERS.len()],
+    original: &[Config; LAYERS.len()],
+) -> AppResult {
+    let mut used = original
+        .iter()
+        .flat_map(|config| config.primes[..HEADS].iter().copied())
+        .collect::<Vec<_>>();
+    for (config, old) in configs.iter_mut().zip(original) {
+        let rows = config.table_len() / HEAD_DIM;
+        let bigrams = &old.primes[..HEADS];
+        let bigram_rows = bigrams.iter().map(|&prime| prime as usize).sum::<usize>();
+        let remainder = rows - bigram_rows;
+        // Give trigrams two thirds of the remaining rows, rounded down to
+        // an even count so both groups can be filled by eight odd primes.
+        let trigram_rows = 2 * (remainder / 3);
+        let trigrams = distinct_prime_heads(trigram_rows, HEADS, &used)?;
+        used.extend_from_slice(&trigrams);
+        let four_grams = distinct_prime_heads(remainder - trigram_rows, HEADS, &used)?;
+        used.extend_from_slice(&four_grams);
+        config.primes = bigrams
+            .iter()
+            .copied()
+            .chain(trigrams)
+            .chain(four_grams)
+            .collect();
+    }
+    Ok(())
+}
+
+fn distinct_prime_heads(target_rows: usize, heads: usize, excluded: &[u32]) -> AppResult<Vec<u32>> {
     const MAX_PRIME: u32 = 1_000_000;
-    let heads = LAYERS.len() * 3 * HEADS;
+    let available = |p| !excluded.contains(&p) && is_prime(p);
     let center = (target_rows / heads) as u32;
     // Find nearby distinct primes on both sides of the mean. Reserve two
     // heads to match the existing table size after prime rounding.
     let per_side = heads / 2 - 1;
     let mut primes = (128..center)
         .rev()
-        .filter(|&p| is_prime(p))
+        .filter(|&p| available(p))
         .take(per_side)
-        .chain((center..=MAX_PRIME).filter(|&p| is_prime(p)).take(per_side))
+        .chain((center..=MAX_PRIME).filter(|&p| available(p)).take(per_side))
         .collect::<Vec<_>>();
     if primes.len() != heads - 2 {
         return Err("could not distribute the four-gram table budget across all heads".into());
@@ -117,11 +155,11 @@ fn four_gram_primes(target_rows: usize) -> AppResult<Vec<u32>> {
     let first = pair_sum.saturating_sub(MAX_PRIME).max(128);
     for low in (first..pair_sum.div_ceil(2).min(MAX_PRIME)).rev() {
         let high = pair_sum - low;
-        if is_prime(low) && is_prime(high) && !primes.contains(&low) && !primes.contains(&high) {
+        if available(low) && available(high) && !primes.contains(&low) && !primes.contains(&high) {
             primes.extend([low, high]);
             primes.sort_unstable();
             return Ok(primes);
         }
     }
-    Err("could not exactly match the three-gram table budget with distinct primes".into())
+    Err(format!("could not assign {target_rows} rows to {heads} distinct Engram prime tables").into())
 }

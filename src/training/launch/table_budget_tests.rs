@@ -64,7 +64,35 @@ fn four_gram_launch_selects_the_complete_graph_and_reports_its_shape() {
         "engram_checkpoint_graph_version=5",
         "engram_memory_width=1536",
         "engram_ngram_orders=2,3,4",
+        "engram_convolution=depthwise_kernel4_dilation4_rmsnorm_silu",
     ] {
         assert!(info.lines().any(|line| line == expected), "{expected}");
     }
+}
+
+#[test]
+fn retaining_bigram_capacity_is_selected_by_the_native_cli() -> crate::AppResult {
+    let base = [
+        "rust-kernels",
+        "--stationary-rope-engram-mhc",
+        "--value-rms-engram-mhc",
+        "--full-kda-backward",
+        "--engram-table-params",
+        "500000000",
+        "--engram-second-layer",
+        "8",
+        "--engram-retain-bigram-capacity",
+    ];
+    assert!(TrainArgs::try_parse_from(base).is_err());
+    let config = TrainArgs::try_parse_from(base.into_iter().chain(["--engram-four-grams"]))?.config();
+    assert!(config.engram_retain_bigram_capacity);
+    let info = build_run_info("fineweb", &config);
+    for line in info.lines().filter(|line| line.contains("_table_values_by_order")) {
+        println!("{line}");
+    }
+    for layer in [1, 8] {
+        assert!(info.contains(&format!("engram_block_{layer}_table_values_by_order=")));
+    }
+    assert!(info.contains("engram_table_parameters=500339072"));
+    Ok(())
 }
