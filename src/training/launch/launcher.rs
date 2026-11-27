@@ -64,6 +64,7 @@ pub(crate) fn launch_from_args() -> AppResult {
             args.evaluation_output.as_deref(),
             args.replay_provenance.as_deref(),
             args.feedback_evaluation_passes.map(usize::from),
+            args.compare_feedback_depths,
         );
     }
     let config = args.config();

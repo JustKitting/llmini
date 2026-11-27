@@ -6,6 +6,12 @@ use super::next_latent::{
 use super::{TokenBatch, TrainStats, Trainer};
 use crate::AppResult;
 
+enum PassOutput {
+    Feedback,
+    Logits,
+    FeedbackAndLogits,
+}
+
 impl Trainer {
     pub fn forward_step(&mut self, batch: &TokenBatch) -> AppResult<TrainStats> {
         self.forward_for_passes(batch, self.evaluation_passes())
@@ -35,6 +41,22 @@ impl Trainer {
         self.run_forward(batch, passes, false)
     }
 
+    pub(super) fn forward_for_depth_scoring(
+        &mut self,
+        batch: &TokenBatch,
+        depth: usize,
+        last_depth: usize,
+    ) -> AppResult<()> {
+        self.ensure_ready()?;
+        let output = if depth == last_depth {
+            PassOutput::Logits
+        } else {
+            PassOutput::FeedbackAndLogits
+        };
+        self.forward_pass(batch, depth > 1, output, false)?;
+        Ok(())
+    }
+
     fn run_forward(
         &mut self,
         batch: &TokenBatch,
@@ -56,7 +78,12 @@ impl Trainer {
         }
         let mut stats = TrainStats::default();
         for pass in 0..passes {
-            stats = self.forward_pass(batch, pass > 0, pass + 1 == passes, prepare_backward)?;
+            let output = if pass + 1 == passes {
+                PassOutput::Logits
+            } else {
+                PassOutput::Feedback
+            };
+            stats = self.forward_pass(batch, pass > 0, output, prepare_backward)?;
         }
         stats.feedback_passes = passes;
         Ok(stats)
@@ -66,9 +93,11 @@ impl Trainer {
         &mut self,
         batch: &TokenBatch,
         apply_feedback: bool,
-        readout: bool,
+        output: PassOutput,
         prepare_backward: bool,
     ) -> AppResult<TrainStats> {
+        let readout = !matches!(output, PassOutput::Feedback);
+        let save_feedback = !matches!(output, PassOutput::Logits);
         let stream = self.runtime.stream.as_ref();
         let buffers = &mut self.buffers;
         let uploaded = &self.uploaded;
@@ -176,7 +205,7 @@ impl Trainer {
                     e.forward_at(index, runtime, w, &batch.tokens, hidden)?;
                 }
             }
-            if index == gpt2_nvfp4::GPT2_N_LAYER && !readout {
+            if index == gpt2_nvfp4::GPT2_N_LAYER && save_feedback {
                 if let Some(f) = feedback.as_mut() {
                     f.prepare_input(runtime, hidden)?;
                 }

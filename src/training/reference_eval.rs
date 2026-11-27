@@ -20,6 +20,7 @@ pub(in crate::training) fn run(
     output: Option<&Path>,
     replay_record: Option<&Path>,
     requested_feedback_passes: Option<usize>,
+    compare_feedback_depths: bool,
 ) -> AppResult {
     // Parse and identify every input before creating a CUDA context.
     if !checkpoint.is_file() {
@@ -28,10 +29,13 @@ pub(in crate::training) fn run(
     let windows = input::load(documents)?;
     let checkpoint_sha = reference::sha256(checkpoint)?;
     let output = output.map(Path::to_path_buf).unwrap_or_else(|| {
-        let filename = requested_feedback_passes.map_or_else(
-            || "reference_validation.json".to_owned(),
-            |passes| format!("reference_validation_p{passes}.json"),
-        );
+        let filename = if compare_feedback_depths {
+            "reference_validation_depths.json".to_owned()
+        } else if let Some(passes) = requested_feedback_passes {
+            format!("reference_validation_p{passes}.json")
+        } else {
+            "reference_validation.json".to_owned()
+        };
         checkpoint
             .parent()
             .unwrap_or(Path::new("."))
@@ -52,8 +56,10 @@ pub(in crate::training) fn run(
     }
     let started = Instant::now();
     let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
-    if requested_feedback_passes.is_some() && trainer.latent_feedback.is_none() {
-        return Err("--feedback-evaluation-passes requires a latent-feedback checkpoint".into());
+    if (requested_feedback_passes.is_some() || compare_feedback_depths)
+        && trainer.latent_feedback.is_none()
+    {
+        return Err("feedback-depth evaluation requires a latent-feedback checkpoint".into());
     }
     let default_passes = trainer.evaluation_passes();
     let passes = requested_feedback_passes.unwrap_or(default_passes);
@@ -110,7 +116,7 @@ pub(in crate::training) fn run(
     let causality = causality::verify(&mut trainer, &windows, passes)?;
     let seen_data_replay = seen::score(&mut trainer, checkpoint, passes)?;
 
-    let mut nats = 0_f64;
+    let mut depth_nats = vec![0_f64; if compare_feedback_depths { passes } else { 1 }];
     let mut targets = 0_usize;
     let mut batches = 0;
     let scoring_started = Instant::now();
@@ -121,21 +127,29 @@ pub(in crate::training) fn run(
             .collect::<Vec<_>>();
         flat.resize(GPT2_BATCH_SIZE * (GPT2_SEQ_LEN + 1), 0);
         let batch = trainer.batch_from_windows(&flat, GPT2_BATCH_SIZE)?;
-        let losses = trainer.eval_token_losses_for_passes(&batch, passes)?;
-        for (sequence, window) in group.iter().enumerate() {
-            for &loss in
-                &losses[sequence * GPT2_SEQ_LEN + window.lo..sequence * GPT2_SEQ_LEN + window.hi]
-            {
-                if !loss.is_finite() {
-                    return Err(format!(
-                        "nonfinite reference target after {targets} scored targets"
-                    )
-                    .into());
+        let losses = if compare_feedback_depths {
+            trainer.eval_token_losses_by_feedback_depth(&batch)?
+        } else {
+            vec![trainer.eval_token_losses_for_passes(&batch, passes)?]
+        };
+        for (depth, (losses, total)) in losses.iter().zip(&mut depth_nats).enumerate() {
+            let mut scored = targets;
+            for (sequence, window) in group.iter().enumerate() {
+                let first = sequence * GPT2_SEQ_LEN;
+                for &loss in &losses[first + window.lo..first + window.hi] {
+                    if !loss.is_finite() {
+                        let pass = if compare_feedback_depths { depth + 1 } else { passes };
+                        return Err(format!(
+                            "nonfinite reference target at P{pass} after {scored} scored targets"
+                        )
+                        .into());
+                    }
+                    *total += f64::from(loss);
+                    scored += 1;
                 }
-                nats += f64::from(loss);
-                targets += 1;
             }
         }
+        targets += group.iter().map(|window| window.hi - window.lo).sum::<usize>();
         batches += 1;
         if batches % 100 == 0 {
             println!(
@@ -149,11 +163,12 @@ pub(in crate::training) fn run(
     if targets != reference::TARGETS || trainer.buffers.optimizer_state.step != 0 {
         return Err("reference evaluation changed optimizer state or target accounting".into());
     }
+    let nats = depth_nats[depth_nats.len() - 1];
     let bpb = nats / reference::RAW_BYTES as f64 / std::f64::consts::LN_2;
     let reference_bpb = 3.28 * reference::SOURCE_TARGETS as f64
         / reference::RAW_BYTES as f64
         / std::f64::consts::LN_2;
-    let result = serde_json::json!({
+    let mut result = serde_json::json!({
         "status": "completed",
         "all_scored_losses_finite": true,
         "optimizer_updates": 0,
@@ -195,6 +210,20 @@ pub(in crate::training) fn run(
         "bpb_relative_to_calculated_target": bpb / reference_bpb - 1.0,
         "comparison_limits": "Same raw benchmark text; document resets, context/window conventions, architecture, precision and training budgets differ. Reference BPB is calculated from CE 3.28, not a newly measured reference-model result.",
     });
+    if compare_feedback_depths {
+        result["feedback_depth_comparison"] = serde_json::json!(
+            depth_nats
+                .iter()
+                .enumerate()
+                .map(|(depth, &nats)| serde_json::json!({
+                    "passes": depth + 1,
+                    "loss_sum_nats": nats,
+                    "mean_token_ce": nats / targets as f64,
+                    "bits_per_byte": nats / reference::RAW_BYTES as f64 / std::f64::consts::LN_2,
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
     }

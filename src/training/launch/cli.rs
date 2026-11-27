@@ -95,6 +95,10 @@ pub(super) struct TrainArgs {
     #[arg(long, requires = "validation_documents", conflicts_with = "validation_answers")]
     pub(super) feedback_evaluation_passes: Option<NonZeroUsize>,
 
+    /// Score every feedback depth through the checkpoint's default on the same reserved text.
+    #[arg(long, requires = "validation_documents", conflicts_with_all = ["feedback_evaluation_passes", "validation_answers"])]
+    pub(super) compare_feedback_depths: bool,
+
     /// JSON destination beside the checkpoint, with the explicit pass count in the default filename.
     #[arg(long, requires = "evaluate_model")]
     pub(super) evaluation_output: Option<PathBuf>,
@@ -252,6 +256,18 @@ mod feedback_holdout_cli_tests {
         ];
         let default = TrainArgs::try_parse_from(documents).unwrap();
         assert_eq!(default.feedback_evaluation_passes, None);
+        assert!(!default.compare_feedback_depths);
+        let all = TrainArgs::try_parse_from(
+            documents.into_iter().chain(["--compare-feedback-depths"]),
+        )
+        .unwrap();
+        assert!(all.compare_feedback_depths);
+        assert!(TrainArgs::try_parse_from(
+            documents.into_iter().chain([
+                "--compare-feedback-depths", "--feedback-evaluation-passes", "2",
+            ]),
+        )
+        .is_err());
         for (flag_value, passes) in [("2", 2), ("4", 4)] {
             let args = TrainArgs::try_parse_from(
                 documents.into_iter().chain(["--feedback-evaluation-passes", flag_value]),

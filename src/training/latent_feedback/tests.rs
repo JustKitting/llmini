@@ -71,6 +71,9 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
     println!("feedback_test_stage=two_pass");
     let four = t.eval_token_losses_for_passes(&b, 4)?;
     println!("feedback_test_stage=four_pass");
+    let three = t.eval_token_losses_for_passes(&b, 3)?;
+    let by_depth = t.eval_token_losses_by_feedback_depth(&b)?;
+    assert_eq!(by_depth.as_slice(), &[one.clone(), two.clone(), three, four.clone()]);
     assert_eq!(
         t.latent_feedback.as_ref().unwrap().integrity_metadata(),
         feedback_state,

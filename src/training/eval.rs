@@ -26,6 +26,19 @@ impl Trainer {
         self.collect_token_losses(batch)
     }
 
+    pub(super) fn eval_token_losses_by_feedback_depth(
+        &mut self,
+        batch: &TokenBatch,
+    ) -> AppResult<Vec<Vec<f32>>> {
+        let passes = self.evaluation_passes();
+        let mut losses = Vec::with_capacity(passes);
+        for depth in 1..=passes {
+            self.forward_for_depth_scoring(batch, depth, passes)?;
+            losses.push(self.collect_token_losses(batch)?);
+        }
+        Ok(losses)
+    }
+
     fn collect_token_losses(&mut self, batch: &TokenBatch) -> AppResult<Vec<f32>> {
         let stream = self.runtime.stream.as_ref();
         self.runtime.loss.cross_entropy(CrossEntropyArgs {
