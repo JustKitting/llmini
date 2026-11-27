@@ -22,6 +22,7 @@ pub(super) fn cta_matmul_f32_windowed_lower_body(
     b_tile: &mut super::CtaBTile,
     dims: super::cta_tile::CtaMatmulDims,
     window: u32,
+    packed: u32,
 ) {
     let tile_col = cuda_device::thread::blockIdx_x();
     let tile_row = cuda_device::thread::blockIdx_y();
@@ -44,16 +45,22 @@ pub(super) fn cta_matmul_f32_windowed_lower_body(
             );
         }
     });
+    let mut output_tile = tile;
+    let mut output_dims = dims;
+    if packed != 0 {
+        output_tile.col_base -= super::score_band::windowed_score_first_key(tile.row_base, window);
+        output_dims.n = super::score_band::windowed_score_columns(dims.n, window);
+    }
     if aligned {
         cta_store2!(
             super::cta_store::store_aligned,
-            tile,
+            output_tile,
             &mut out,
-            dims,
+            output_dims,
             acc0,
             acc1
         );
     } else {
-        cta_store2!(super::cta_store::store, tile, &mut out, dims, acc0, acc1);
+        cta_store2!(super::cta_store::store, output_tile, &mut out, output_dims, acc0, acc1);
     }
 }

@@ -213,11 +213,31 @@ impl F16TcMatmulModule {
         &self,
         args: F16TcMatmulF32WindowArgs<'_, '_>,
     ) -> Result<(), DriverError> {
+        self.windowed_score_matmul(args, false)
+    }
+
+    pub fn batched_matmul_f32_input_windowed_lower_packed(
+        &self,
+        args: F16TcMatmulF32WindowArgs<'_, '_>,
+    ) -> Result<(), DriverError> {
+        self.windowed_score_matmul(args, true)
+    }
+
+    fn windowed_score_matmul(
+        &self,
+        args: F16TcMatmulF32WindowArgs<'_, '_>,
+        packed: bool,
+    ) -> Result<(), DriverError> {
         assert_eq!(args.m, args.n);
         super::launcher::assert_window(args.window, args.m);
+        let columns = if packed {
+            super::windowed_score_columns(args.n, args.window)
+        } else {
+            args.n
+        };
         assert!(args.a.len() >= elements(args.batch_count, args.m, args.k));
         assert!(args.b_t.len() >= elements(args.batch_count, args.n, args.k));
-        assert!(args.out.len() >= elements(args.batch_count, args.m, args.n));
+        assert!(args.out.len() >= elements(args.batch_count, args.m, columns));
         self.module.f16_cta_tc_matmul_f32_windowed_lower_kernel(
             args.stream,
             cta_config(args.m, args.n, args.batch_count),
@@ -229,6 +249,7 @@ impl F16TcMatmulModule {
             args.n,
             args.k,
             args.window,
+            u32::from(packed),
         )
     }
 

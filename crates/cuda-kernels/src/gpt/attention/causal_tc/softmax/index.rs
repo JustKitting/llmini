@@ -9,7 +9,7 @@ pub(super) fn score(
     key: u32,
     params: &CausalAttentionParams,
 ) -> f32 {
-    scores[score_index(batch, head, query, key, params)] * params.scale
+    scores[params.qk_score_index(batch, head, query, key)] * params.scale
 }
 
 #[inline(always)]

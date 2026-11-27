@@ -37,6 +37,89 @@ fn canonical_qk_scale_storage(
 
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
+fn packed_qk_scores_preserve_attention_outputs_and_saved_probs() -> Result<(), Box<dyn Error>> {
+    const BATCH: usize = 2;
+    const SEQUENCE: usize = 256;
+    const HEADS: usize = 2;
+    const HEAD_DIM: usize = 64;
+    const WIDTH: usize = HEADS * HEAD_DIM;
+    const WINDOW: usize = 128;
+    const ROWS: usize = BATCH * SEQUENCE;
+    const QKV: usize = 3 * WIDTH;
+    const BATCH_HEADS: usize = BATCH * HEADS;
+
+    let (_, stream, ptx) = common::cuda_test_context()?;
+    let attention = AttentionModule::from_module(ptx.clone())?;
+    let tc = F16TcMatmulModule::from_module(ptx)?;
+    let qkv_values = selective_qkv(ROWS, HEADS, HEAD_DIM);
+    let qkv = DeviceBuffer::from_host(&stream, &qkv_values)?;
+    let (qk_scale_bytes, qk_scale_scales) = canonical_qk_scale_storage(&stream, 0x22_u8)?;
+    let qk_scale_global = DeviceBuffer::from_host(&stream, &[1.0_f32])?;
+    let qk_scale =
+        Nvfp4DeviceTensor::new(&qk_scale_bytes, &qk_scale_scales, &qk_scale_global);
+    let (qkv_half, _) = f16::saved_f16(&stream, &tc, &qkv_values)?;
+    let mut tape_values = qkv_half.to_host_vec(&stream)?;
+    tape_values.resize(ROWS * (QKV + WINDOW), 0);
+
+    for selective in [false, true] {
+        let launch = |columns| -> Result<_, Box<dyn Error>> {
+            let mut scores =
+                DeviceBuffer::<f32>::zeroed(&stream, BATCH_HEADS * SEQUENCE * columns)?;
+            let mut workspace =
+                TcForwardScratchBuffers::new(&stream, BATCH_HEADS, SEQUENCE, HEAD_DIM)?;
+            let mut scratch = workspace.args();
+            scratch.scores = &mut scores;
+            let mut out = DeviceBuffer::<f32>::zeroed(&stream, ROWS * WIDTH)?;
+            let mut qkv_tape = DeviceBuffer::from_host(&stream, &tape_values)?;
+            let mut probs =
+                DeviceBuffer::<u16>::zeroed(&stream, BATCH_HEADS * SEQUENCE * SEQUENCE)?;
+            let mut lse = DeviceBuffer::<f32>::zeroed(&stream, BATCH_HEADS * SEQUENCE)?;
+            attention.causal_attention_tc(CausalAttentionTcArgs {
+                stream: &stream,
+                tc_module: &tc,
+                qkv: &qkv,
+                qk_scale,
+                out: &mut out,
+                qkv_f16: Some(&mut qkv_tape),
+                attention_out_f16: None,
+                forward_probs_f16: Some(&mut probs),
+                kda_v_new: None,
+                kda_akk_inv: None,
+                kda_w: None,
+                kda_aqk: None,
+                log_sum_exp: &mut lse,
+                scratch,
+                row_count: (ROWS - 5) as u32,
+                seq_len: SEQUENCE as u32,
+                batch_size: BATCH as u32,
+                embedding_dim: WIDTH as u32,
+                qkv_dim: QKV as u32,
+                head_count: HEADS as u32,
+                head_dim: HEAD_DIM as u32,
+                attention_window: WINDOW as u32,
+                partial_key_offset: true,
+                selective_attention: selective,
+                stable_mask_gamma: 0.7,
+            })?;
+            Ok((
+                out.to_host_vec(&stream)?,
+                probs.to_host_vec(&stream)?,
+                lse.to_host_vec(&stream)?,
+                qkv_tape.to_host_vec(&stream)?,
+            ))
+        };
+        let packed_columns = rust_kernels_cuda::f16_tc_matmul::windowed_score_columns(
+            SEQUENCE as u32, WINDOW as u32,
+        ) as usize;
+        let dense = launch(SEQUENCE)?;
+        let packed = launch(packed_columns)?;
+        assert_eq!(packed, dense, "selective={selective}");
+    }
+    Ok(())
+}
+
+#[ignore = "requires generated sm_120a PTX"]
+#[test]
 fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths()
 -> Result<(), Box<dyn Error>> {
     const SEQ: usize = 64;

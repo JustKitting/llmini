@@ -34,7 +34,10 @@ mod launcher_add;
 mod launcher_f32;
 mod pad;
 mod prepare;
+pub(crate) mod score_band;
 pub(crate) mod sparse_tile;
+
+pub use score_band::windowed_score_columns;
 
 type CtaATile = cuda_device::SharedArray<u16, { cta_tile::CTA_A_ELEMS }>;
 type CtaBTile = cuda_device::SharedArray<u16, { cta_tile::CTA_B_ELEMS }>;

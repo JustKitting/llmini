@@ -441,10 +441,11 @@ pub(super) mod module {
         n: u32,
         k: u32,
         window: u32,
+        packed: u32,
     ) {
         call_with_tiles!(
             cta_matmul_f32_windowed_lower_body; a, b_t, out;
-            batch_count, m, n, k, window
+            batch_count, m, n, k, window, packed
         );
     }
 

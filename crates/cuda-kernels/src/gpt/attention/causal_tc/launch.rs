@@ -15,9 +15,14 @@ impl AttentionModule {
         &self,
         args: CausalAttentionTcArgs<'_, '_, '_>,
     ) -> Result<(), DriverError> {
-        let params = args.params();
+        let mut params = args.params();
         let batch_head = args.batch_size * args.head_count;
         let scratch = args.scratch;
+        let dense_score_elements =
+            batch_head as usize * args.seq_len as usize * args.seq_len as usize;
+        params.packed_scores = u32::from(
+            params.attention_window < args.seq_len && scratch.scores.len() < dense_score_elements,
+        );
         let probs_half = args.forward_probs_f16.unwrap_or(scratch.probs_half);
         let selection_mask_tape = args.qkv_f16;
 
@@ -66,18 +71,22 @@ impl AttentionModule {
                     k: args.head_dim,
                 })?;
         } else {
-            args.tc_module
-                .batched_matmul_f32_input_windowed_lower(F16TcMatmulF32WindowArgs {
-                    stream: args.stream,
-                    a: &*scratch.q,
-                    b_t: &*scratch.k,
-                    out: &mut *scratch.scores,
-                    batch_count: batch_head,
-                    m: args.seq_len,
-                    n: args.seq_len,
-                    k: args.head_dim,
-                    window: params.attention_window,
-                })?;
+            let scores = F16TcMatmulF32WindowArgs {
+                stream: args.stream,
+                a: &*scratch.q,
+                b_t: &*scratch.k,
+                out: &mut *scratch.scores,
+                batch_count: batch_head,
+                m: args.seq_len,
+                n: args.seq_len,
+                k: args.head_dim,
+                window: params.attention_window,
+            };
+            if params.packed_scores == 0 {
+                args.tc_module.batched_matmul_f32_input_windowed_lower(scores)?;
+            } else {
+                args.tc_module.batched_matmul_f32_input_windowed_lower_packed(scores)?;
+            }
         }
         if args.selective_attention {
             let packed_mask_elements = args.batch_size * args.seq_len * args.attention_window;

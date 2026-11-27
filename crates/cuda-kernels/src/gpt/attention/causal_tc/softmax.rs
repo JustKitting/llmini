@@ -246,7 +246,7 @@ fn masked_score<const SELECTIVE: bool>(
         let packed_index = ((ctx.batch * ctx.params.seq_len + ctx.query)
             * ctx.params.attention_window
             + distance) as usize;
-        (scores[score_index(ctx.batch, ctx.head, ctx.query, key, ctx.params)]
+        (scores[ctx.params.qk_score_index(ctx.batch, ctx.head, ctx.query, key)]
             - mask_values[packed_index])
             * ctx.params.scale
     } else {

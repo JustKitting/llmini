@@ -85,7 +85,7 @@ fn selective_attention_mask_impl<const SAVE_MASK: bool>(
             && load_query - key < params.attention_window
             && load_row < params.row_count;
         score_tile[tid as usize] = if load_visible {
-            scores[score_index(batch, 0, load_query, key, &params)]
+            scores[params.qk_score_index(batch, 0, load_query, key)]
         } else {
             0.0
         };
@@ -159,7 +159,7 @@ pub(super) fn apply_selective_attention_mask_body(
     let mask = mask_values[index as usize];
     let mut head = 0;
     while head < params.head_count {
-        let index = score_index(batch, head, query, key, &params);
+        let index = params.qk_score_index(batch, head, query, key);
         unsafe {
             let score = *scores.as_mut_ptr().add(index);
             *scores.get_unchecked_mut(index) = score - mask;
@@ -176,18 +176,4 @@ fn packed_mask_index(
     params: &CausalAttentionParams,
 ) -> usize {
     ((batch * params.seq_len + query) * params.attention_window + distance) as usize
-}
-
-#[inline(always)]
-fn score_index(
-    batch: u32,
-    head: u32,
-    query: u32,
-    key: u32,
-    params: &CausalAttentionParams,
-) -> usize {
-    (((batch as usize * params.head_count as usize + head as usize) * params.seq_len as usize
-        + query as usize)
-        * params.seq_len as usize)
-        + key as usize
 }
