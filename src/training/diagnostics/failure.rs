@@ -216,7 +216,15 @@ impl Trainer {
             dump.muon("latent_feedback.fusion", &f.state)?;
             dump.f32("latent_feedback.fusion.gradient", &f.grad)?;
             dump.f32("forward.latent_feedback.top", &self.buffers.residual)?;
-            dump.f32("forward.latent_feedback.input", &f.input)?;
+            if let Some(input) = &f.input {
+                dump.f32("forward.latent_feedback.input", input)?;
+            } else {
+                dump.f32("forward.latent_feedback.input_row_amax", &f.row_amax)?;
+                dump.f32(
+                    "forward.latent_feedback.input_global_scales",
+                    f.input_q.rowwise().global_scales,
+                )?;
+            }
             dump.f32("forward.latent_feedback.projected", &f.projected)?;
         }
         if let Some(mhc) = &self.mhc {

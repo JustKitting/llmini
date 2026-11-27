@@ -1,19 +1,57 @@
 //! Exact trained native checkpoint reproducer, declared before a repair.
 use super::*;
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_N_EMBD, GPT2_SEQ_LEN};
-fn prefix(t: &Trainer, b: &cuda_core::DeviceBuffer<f32>, n: usize) -> AppResult<Vec<f32>> {
-    let mut v = vec![0.; n];
+use rust_kernels_cuda::nvfp4::csf;
+
+fn prefix<T: Default + Copy>(
+    t: &Trainer,
+    b: &cuda_core::DeviceBuffer<T>,
+    n: usize,
+) -> AppResult<Vec<T>> {
+    let mut v = vec![T::default(); n];
     unsafe {
         cuda_core::memory::memcpy_dtoh_async(
             v.as_mut_ptr(),
             b.cu_deviceptr(),
-            n * 4,
+            n * size_of::<T>(),
             t.runtime.stream.cu_stream(),
         )?;
     }
     t.runtime.stream.synchronize()?;
     Ok(v)
 }
+
+#[derive(PartialEq)]
+struct FeedbackPrefix {
+    payload: Vec<u8>,
+    scales: Vec<u8>,
+    global_scale_bits: Vec<u32>,
+}
+
+fn feedback_prefix(t: &Trainer, rows: usize) -> AppResult<FeedbackPrefix> {
+    let q = t.latent_feedback.as_ref().unwrap().input_q.rowwise();
+    let width = GPT2_N_EMBD;
+    let padded_width = width.next_multiple_of(128);
+    let mut packed_scales = vec![0; csf::HEADER_BYTES];
+    packed_scales[..4].copy_from_slice(&(padded_width as u32).to_le_bytes());
+    packed_scales[4..8].copy_from_slice(&(rows as u32).to_le_bytes());
+    packed_scales[8] = (padded_width / 16).trailing_zeros() as u8;
+    packed_scales[9] = 7;
+    packed_scales.extend(prefix(t, q.scales, csf::rowwise_encoded_len(rows, width))?);
+    let scales = (0..rows)
+        .flat_map(|row| (0..width / 16).map(move |group| row * (padded_width / 16) + group))
+        .map(|index| csf::scale_at(&packed_scales, index))
+        .collect();
+    Ok(FeedbackPrefix {
+        payload: prefix(t, q.bytes, rows * width / 2)?,
+        scales,
+        global_scale_bits: prefix(t, q.global_scales, rows)?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect(),
+    })
+}
+
 fn diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
@@ -43,7 +81,7 @@ fn native_trained_latent_feedback_causality_replay() -> AppResult {
             let a = t.eval_token_losses_for_passes(&b, passes)?;
             let f = t.latent_feedback.as_ref().unwrap();
             let top = prefix(&t, &t.buffers.residual, cut * GPT2_N_EMBD)?;
-            let norm = prefix(&t, &f.input, cut * GPT2_N_EMBD)?;
+            let input = feedback_prefix(&t, cut)?;
             let projected = prefix(&t, &f.projected, cut * GPT2_N_EMBD)?;
             let mut changed = flat.clone();
             for window in changed.chunks_exact_mut(GPT2_SEQ_LEN + 1) {
@@ -69,9 +107,9 @@ fn native_trained_latent_feedback_causality_replay() -> AppResult {
             }
             maximum = maximum.max(loss_max);
             println!(
-                "trained_causality passes={passes} cut={cut} loss_max={loss_max} top_prefix_diff={} feedback_input_prefix_diff={} feedback_projection_prefix_diff={} first={first:?}",
+                "trained_causality passes={passes} cut={cut} loss_max={loss_max} top_prefix_diff={} feedback_input_prefix_changed={} feedback_projection_prefix_diff={} first={first:?}",
                 diff(&top, &prefix(&t, &t.buffers.residual, cut * GPT2_N_EMBD)?),
-                diff(&norm, &prefix(&t, &f.input, cut * GPT2_N_EMBD)?),
+                input != feedback_prefix(&t, cut)?,
                 diff(&projected, &prefix(&t, &f.projected, cut * GPT2_N_EMBD)?)
             );
         }

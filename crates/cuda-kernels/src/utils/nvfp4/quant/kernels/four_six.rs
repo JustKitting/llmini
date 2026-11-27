@@ -286,9 +286,15 @@ pub(crate) mod module {
         scale_override: f32,
     ) {
         static mut ROW_AMAX: SharedArray<f32, ROWWISE_WARPS_PER_BLOCK> = SharedArray::UNINIT;
+        let row_base = thread::blockIdx_x() as usize * 2048;
         unsafe {
             rowwise_derived_amax_cached_body::<2048, 2>(
-                x,
+                |column| {
+                    let base = row_base + column;
+                    let (x0, x1) = load_f32x2_global(x.as_ptr(), base);
+                    let (x2, x3) = load_f32x2_global(x.as_ptr(), base + 2);
+                    [x0, x1, x2, x3]
+                },
                 amax,
                 out_fp4,
                 out_scales,
@@ -634,7 +640,7 @@ pub(crate) mod module {
             scales,
             global,
             row_count,
-            crate::nvfp4_quant::four_six::SCALE_OVERRIDE,
+            crate::nvfp4_quant::SCALE_OVERRIDE,
             inverse,
             storage,
         );
@@ -642,8 +648,11 @@ pub(crate) mod module {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn rowwise_derived_amax_cached_body<const ROW_LEN: usize, const GROUPS_PER_THREAD: usize>(
-        x: &[f32],
+    pub(crate) fn rowwise_derived_amax_cached_body<
+        const ROW_LEN: usize,
+        const GROUPS_PER_THREAD: usize,
+    >(
+        mut read_group: impl FnMut(usize) -> [f32; 4],
         mut amax: DisjointSlice<f32>,
         mut out_fp4: DisjointSlice<u8>,
         mut out_scales: DisjointSlice<u8>,
@@ -669,10 +678,8 @@ pub(crate) mod module {
         let mut cache_index = 0usize;
         while cache_index < GROUPS_PER_THREAD {
             let group_in_row = group_start + cache_index as u32 * ROWWISE_GROUPS_PER_BLOCK;
-            let base =
-                row as usize * ROW_LEN + group_in_row as usize * GROUP_SIZE + 4 * lane_in_group;
-            let (value_0, value_1) = load_f32x2_global(x.as_ptr(), base);
-            let (value_2, value_3) = load_f32x2_global(x.as_ptr(), base + 2);
+            let column = group_in_row as usize * GROUP_SIZE + 4 * lane_in_group;
+            let [value_0, value_1, value_2, value_3] = read_group(column);
             cached_0[cache_index] = value_0;
             cached_1[cache_index] = value_1;
             cached_2[cache_index] = value_2;

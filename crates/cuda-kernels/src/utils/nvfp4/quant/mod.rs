@@ -25,6 +25,8 @@ pub use args::{
 pub use config::ACTIVATION_MAE_FOUR_SIX;
 pub use launcher::Nvfp4QuantModule;
 
+pub(crate) const SCALE_OVERRIDE: f32 = 1.0;
+
 pub const NVFP4_TENSOR_AMAX_VALUES_PER_BLOCK: usize =
     kernels::row_amax::TENSOR_AMAX_VALUES_PER_BLOCK as usize;
 

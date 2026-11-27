@@ -23,11 +23,11 @@ use rust_kernels_cuda::{
 pub(in crate::training) struct Feedback {
     pub state: MuonState,
     pub grad: DeviceBuffer<f32>,
-    pub input: DeviceBuffer<f32>,
+    pub input: Option<DeviceBuffer<f32>>,
     pub input_q: RowwiseNvfp4Buffers,
     pub projected: DeviceBuffer<f32>,
     fusion_error: DeviceBuffer<f32>,
-    row_amax: DeviceBuffer<f32>,
+    pub row_amax: DeviceBuffer<f32>,
     tma: TmaNvfp4DeviceScaleDescriptors,
     linear: LinearScratch,
     pub module: rust_kernels_cuda::latent_feedback::kernels::LoadedModule,
@@ -75,7 +75,9 @@ impl Feedback {
                 d,
             )?,
             grad: DeviceBuffer::zeroed(s, d * d)?,
-            input: DeviceBuffer::zeroed(s, total)?,
+            input: (d != 2048)
+                .then(|| DeviceBuffer::zeroed(s, total))
+                .transpose()?,
             input_q: RowwiseNvfp4Buffers::gpt2_rows(s, total)?,
             projected: DeviceBuffer::zeroed(s, total)?,
             fusion_error: DeviceBuffer::zeroed(s, total)?,
@@ -153,18 +155,35 @@ impl Feedback {
         h: &HiddenStateDevice<'_>,
     ) -> Result<(), DriverError> {
         let n = h.row_count;
+        let s = r.stream.as_ref();
+        let config = LaunchConfig {
+            grid_dim: (n, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
         // Normalize the preceding pass's residual while it is still live.
-        self.module.latent_feedback_shifted_rms_kernel(
-            r.stream.as_ref(),
-            LaunchConfig {
-                grid_dim: (n, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            },
+        if let Some(input) = &mut self.input {
+            return self.module.latent_feedback_shifted_rms_kernel(
+                s,
+                config,
+                h.residual,
+                input,
+                n,
+                GPT2_N_EMBD as u32,
+                h.seq_len,
+                EPSILON,
+            );
+        }
+        let packed = self.input_q.scratch();
+        self.module.latent_feedback_shifted_rms_pack_2048_kernel(
+            s,
+            config,
             h.residual,
-            &mut self.input,
+            &mut self.row_amax,
+            packed.bytes,
+            packed.scales,
+            packed.global_scales,
             n,
-            GPT2_N_EMBD as u32,
             h.seq_len,
             EPSILON,
         )
@@ -179,14 +198,16 @@ impl Feedback {
         let s = r.stream.as_ref();
         let n = h.row_count;
         let d = GPT2_N_EMBD as u32;
-        self.input_q.scratch().quantize_row_amax(
-            &r.quant,
-            s,
-            &self.input,
-            &mut self.row_amax,
-            n,
-            d,
-        )?;
+        if let Some(input) = &self.input {
+            self.input_q.scratch().quantize_row_amax(
+                &r.quant,
+                s,
+                input,
+                &mut self.row_amax,
+                n,
+                d,
+            )?;
+        }
         let input = self.input_q.rowwise();
         r.tma_gemm.prepare_tma_nvfp4_csf_weight_into(
             s,

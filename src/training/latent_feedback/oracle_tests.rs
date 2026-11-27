@@ -4,7 +4,7 @@ use crate::{
     training::{Trainer, runtime::Runtime},
 };
 use cuda_core::{DeviceBuffer, LaunchConfig};
-use gpt2_nvfp4::{GPT2_N_EMBD, GPT2_SEQ_LEN};
+use gpt2_nvfp4::{GPT2_N_EMBD, GPT2_SEQ_LEN, RowwiseNvfp4Buffers};
 
 #[test]
 #[ignore = "CUDA real-width causal RMS oracle; no optimizer updates"]
@@ -15,25 +15,22 @@ fn native_feedback_shifted_rms_matches_independent_oracle() -> AppResult {
     let seq = 4;
     let n = 12;
     let top = (0..n * d)
-        .map(|i| ((i * 13 % 97) as f32 - 48.0) * 0.03125)
+        .map(|i| {
+            let magnitude = [0.03125, 0.0000009536743, 16.0, 0.0, 2.0][(i / d) % 5];
+            ((i * 13 % 97) as f32 - 48.0) * magnitude
+        })
         .collect::<Vec<_>>();
     let input = DeviceBuffer::from_host(s, &top)?;
     let mut out = DeviceBuffer::zeroed(s, n * d)?;
-    r.latent_feedback_module()?
-        .latent_feedback_shifted_rms_kernel(
-            s,
-            LaunchConfig {
-                grid_dim: (n as u32, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            },
-            &input,
-            &mut out,
-            n as u32,
-            d as u32,
-            seq as u32,
-            EPSILON,
-        )?;
+    let module = r.latent_feedback_module()?;
+    let launch = LaunchConfig {
+        grid_dim: (n as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    module.latent_feedback_shifted_rms_kernel(
+        s, launch, &input, &mut out, n as u32, d as u32, seq as u32, EPSILON,
+    )?;
     let got = out.to_host_vec(s)?;
     for row in 0..n {
         let inverse = if row % seq == 0 {
@@ -53,6 +50,49 @@ fn native_feedback_shifted_rms_matches_independent_oracle() -> AppResult {
                 f64::from(top[(row - 1) * d + j]) * inverse
             };
             assert!((f64::from(got[row * d + j]) - expected).abs() < 2e-6);
+        }
+    }
+    if d == 2048 {
+        let mut reference = RowwiseNvfp4Buffers::new(s, n * d, n)?;
+        let mut reference_amax = DeviceBuffer::zeroed(s, n)?;
+        reference.scratch().quantize_row_amax(
+            &r.quant,
+            s,
+            &out,
+            &mut reference_amax,
+            n as u32,
+            d as u32,
+        )?;
+        let mut fused = RowwiseNvfp4Buffers::new(s, n * d, n)?;
+        let mut fused_amax = DeviceBuffer::zeroed(s, n)?;
+        let scratch = fused.scratch();
+        module.latent_feedback_shifted_rms_pack_2048_kernel(
+            s,
+            launch,
+            &input,
+            &mut fused_amax,
+            scratch.bytes,
+            scratch.scales,
+            scratch.global_scales,
+            n as u32,
+            seq as u32,
+            EPSILON,
+        )?;
+        let (reference, fused) = (reference.rowwise(), fused.rowwise());
+        assert_eq!(fused.bytes.to_host_vec(s)?, reference.bytes.to_host_vec(s)?);
+        assert_eq!(
+            fused.scales.to_host_vec(s)?,
+            reference.scales.to_host_vec(s)?
+        );
+        for (before, after) in [
+            (&reference_amax, &fused_amax),
+            (reference.global_scales, fused.global_scales),
+        ] {
+            let before = before.to_host_vec(s)?;
+            let after = after.to_host_vec(s)?;
+            for (row, (before, after)) in before.into_iter().zip(after).enumerate() {
+                assert_eq!(before.to_bits(), after.to_bits(), "row {row}");
+            }
         }
     }
     Ok(())
