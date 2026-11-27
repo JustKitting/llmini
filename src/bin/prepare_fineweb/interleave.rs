@@ -13,6 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::AppResult;
 
+#[path = "duplicates.rs"]
+pub(super) mod duplicates;
 #[path = "repetition.rs"]
 pub(super) mod repetition;
 

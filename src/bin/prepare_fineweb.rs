@@ -71,6 +71,18 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Count repeated model inputs in the exact training prefix.
+    AuditDuplicates {
+        /// Ordered manifest of contiguous training shards.
+        #[arg(long)]
+        source: PathBuf,
+        /// Number of complete training batches to audit.
+        #[arg(long)]
+        steps: NonZeroUsize,
+        /// Write the counts and exact window digest to a new JSON file.
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> AppResult {
@@ -81,6 +93,9 @@ fn main() -> AppResult {
         }
         Some(Command::ReplaceRepeatedWindows { source, steps, output }) => {
             return interleave::repetition::prepare(&source, &output, steps.get());
+        }
+        Some(Command::AuditDuplicates { source, steps, output }) => {
+            return interleave::duplicates::audit(&source, steps.get(), &output);
         }
         None => {}
     }
