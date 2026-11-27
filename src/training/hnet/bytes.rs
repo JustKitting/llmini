@@ -66,6 +66,37 @@ impl<R: Read> ByteDocuments<R> {
         self.read_batch(batch, stride, stride)
     }
 
+    pub fn next_training_batch(
+        &mut self,
+        batch: u32,
+        stride: u32,
+        alignment: u32,
+    ) -> io::Result<Option<ByteBatch>> {
+        let mut result = self.next_batch(batch, stride)?;
+        if let (Some(_), Some(batch)) = (self.packed_max_inputs, &mut result) {
+            let active_stride = batch
+                .lengths
+                .iter()
+                .copied()
+                .max()
+                .and_then(|length| length.checked_next_multiple_of(alignment))
+                .filter(|&active| active <= stride)
+                .ok_or_else(|| invalid_data("packed H-Net batch has an invalid aligned stride"))?;
+            if active_stride < stride {
+                let active = active_stride as usize;
+                for values in [&mut batch.inputs, &mut batch.targets] {
+                    for row in 1..batch.lengths.len() {
+                        let start = row * stride as usize;
+                        values.copy_within(start..start + active, row * active);
+                    }
+                    values.truncate(batch.lengths.len() * active);
+                }
+                batch.stride = active_stride;
+            }
+        }
+        Ok(result)
+    }
+
     pub fn training_stride(&self, document_stride: u32, alignment: u32) -> io::Result<u32> {
         match self.packed_max_inputs {
             Some(maximum) => maximum
@@ -292,6 +323,45 @@ fn read_u32(input: &mut impl Read) -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_training_trims_only_trailing_padding_from_each_row() -> io::Result<()> {
+        let mut framed = hnet_packed_data::MAGIC.to_vec();
+        framed.extend(4_u32.to_le_bytes());
+        framed.extend(8_u32.to_le_bytes());
+        for (symbols, prefix) in [
+            (&[BYTE_BOS, 1, 2, 3, BYTE_EOS][..], 2_u32),
+            (&[30, 31, 32][..], 1),
+            (&[BYTE_BOS, 4, 5, 6, 7, 8, 9, 10, BYTE_EOS][..], 1),
+            (&[40, 41, 42, 43, 44, 45][..], 3),
+        ] {
+            framed.extend((symbols.len() as u32).to_le_bytes());
+            framed.extend(prefix.to_le_bytes());
+            for &symbol in symbols {
+                framed.extend((symbol as u16).to_le_bytes());
+            }
+        }
+        let mut fixed = ByteDocuments::new(framed.as_slice())?;
+        let mut compact = ByteDocuments::new(framed.as_slice())?;
+        for stride in [4, 8] {
+            let full = fixed.next_batch(2, 8)?.unwrap();
+            let short = compact.next_training_batch(2, 8, 2)?.unwrap();
+            assert_eq!(short.stride, stride);
+            assert_eq!(short.lengths, full.lengths);
+            assert_eq!(short.scored_targets, full.scored_targets);
+            assert_eq!(short.raw_bytes, full.raw_bytes);
+            for (full, short) in [(&full.inputs, &short.inputs), (&full.targets, &short.targets)] {
+                assert_eq!(short.len(), 2 * stride as usize);
+                for (padded, retained) in
+                    full.chunks_exact(8).zip(short.chunks_exact(stride as usize))
+                {
+                    assert_eq!(&padded[..stride as usize], retained);
+                }
+            }
+        }
+        assert!(compact.next_training_batch(2, 8, 2)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn hnet_byte_batches_score_every_byte_and_keep_document_boundaries() -> io::Result<()> {

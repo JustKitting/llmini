@@ -48,6 +48,10 @@ pub(super) struct StageProjectionScratch {
 }
 
 impl StageProjectionScratch {
+    pub(super) fn set_rows(&mut self, rows: u32) {
+        self.rows = rows;
+    }
+
     pub fn new(runtime: &Runtime, shape: StageShape) -> AppResult<Self> {
         let rows = shape
             .batch

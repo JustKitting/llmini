@@ -85,6 +85,7 @@ pub(super) struct HnetScores {
 }
 
 pub(super) struct HierarchyScratch {
+    capacity_stride: u32,
     shape: StageShape,
     stage: HnetStage,
     stage_projection: StageProjectionScratch,
@@ -103,8 +104,23 @@ struct ByteReadoutScratch {
 }
 
 impl HierarchyScratch {
-    pub(super) fn batch_shape(&self) -> (u32, u32) {
-        (self.shape.batch, self.shape.outer_stride)
+    pub(super) fn capacity_shape(&self) -> (u32, u32) {
+        (self.shape.batch, self.capacity_stride)
+    }
+
+    // Keep the CUDA allocations at capacity and change only the active launch dimensions.
+    fn select_stride(&mut self, stride: u32) -> AppResult<StageShape> {
+        let alignment = GPT2_MLP_ROUTE_TILE as u32;
+        if stride == 0
+            || stride > self.capacity_stride
+            || (stride != self.capacity_stride && !stride.is_multiple_of(alignment))
+        {
+            return Err("H-Net byte stride exceeds scratch capacity or is unaligned".into());
+        }
+        self.shape.outer_stride = stride;
+        self.outer.set_stride(stride);
+        self.stage_projection.set_rows(self.shape.batch * stride);
+        Ok(self.shape)
     }
 
     #[cfg(test)]
@@ -139,6 +155,7 @@ impl HierarchyScratch {
             .ok_or("H-Net byte logits overflow")? as usize;
         let stream = &runtime.stream;
         Ok(Self {
+            capacity_stride: stride,
             shape,
             stage: runtime.hnet_stage_module()?,
             stage_projection: StageProjectionScratch::new(runtime, shape)?,
@@ -168,9 +185,10 @@ impl ByteReadoutScratch {
         decoded: &DeviceBuffer<f32>,
         batch: &HierarchyBatch<'_>,
         weights: &UploadedNvfp4,
-        width: u32,
+        shape: StageShape,
     ) -> AppResult<(DeviceBuffer<f32>, RowwiseNvfp4Buffers)> {
-        let rows = self.row_amax.len() as u32;
+        let rows = shape.batch * shape.outer_stride;
+        let width = shape.features;
         if weights.scale_k != width || weights.scale_rows != BYTE_LOGIT_STRIDE {
             return Err("H-Net byte readout has the wrong dimensions".into());
         }
@@ -214,12 +232,13 @@ impl ByteReadoutScratch {
         decoded: &DeviceBuffer<f32>,
         batch: &HierarchyBatch<'_>,
         weights: &UploadedNvfp4,
-        width: u32,
+        shape: StageShape,
         rng: &mut Gpt2Rng,
     ) -> AppResult<(DeviceBuffer<f32>, DeviceBuffer<f32>, DeviceBuffer<f32>)> {
-        let (losses, saved) = self.score(runtime, decoded, batch, weights, width)?;
+        let (losses, saved) = self.score(runtime, decoded, batch, weights, shape)?;
         let stream = &runtime.stream;
-        let rows = self.row_amax.len() as u32;
+        let rows = shape.batch * shape.outer_stride;
+        let width = shape.features;
         let mut d_weight = DeviceBuffer::zeroed(stream, (width * BYTE_LOGIT_STRIDE) as usize)?;
         let mut d_decoder = DeviceBuffer::zeroed(stream, decoded.len())?;
         runtime.linear.backward_ms_eden(LinearBackwardMsEdenArgs {
@@ -254,7 +273,7 @@ impl Trainer {
         ratio: RatioObjective,
         rng: &mut Gpt2Rng,
     ) -> AppResult<(HierarchyAdjoints, DeviceBuffer<f32>)> {
-        let shape = scratch.shape;
+        let shape = scratch.select_stride(batch.stride)?;
         let rows = shape.batch * shape.outer_stride;
         let stream = self.runtime.stream.clone();
         let embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)
@@ -283,7 +302,7 @@ impl Trainer {
         weights: HierarchyWeights<'_>,
         ratio: RatioObjective,
     ) -> AppResult<HnetScores> {
-        let shape = scratch.shape;
+        let shape = scratch.select_stride(batch.stride)?;
         let embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)?;
         let (encoder_output, _) = forward_stack(
             &self.runtime,
@@ -349,7 +368,7 @@ impl Trainer {
             &decoded,
             &embedded.view(),
             weights.byte_readout,
-            shape.features,
+            shape,
         )?;
         Ok(HnetScores {
             losses: losses.to_host_vec(&stream)?,
@@ -447,7 +466,7 @@ impl Trainer {
             &decoded,
             &batch,
             weights.byte_readout,
-            scratch.shape.features,
+            scratch.shape,
             rng,
         )
         .map_err(|error| format!("byte readout backward: {error}"))?;

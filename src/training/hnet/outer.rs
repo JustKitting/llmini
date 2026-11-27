@@ -73,6 +73,11 @@ pub(super) struct OuterBlockGradients<'a> {
 }
 
 impl OuterScratch {
+    pub(super) fn set_stride(&mut self, stride: u32) {
+        self.shape.sequence = stride;
+        self.shape.rows = self.shape.batch * stride;
+    }
+
     #[cfg(test)]
     pub(super) fn assert_qkv_pack_matches_rescan(
         &self,

@@ -63,8 +63,9 @@ pub(in crate::training) fn run(
     let mut documents = open(training)?;
     open(holdout)?.require_document_layout()?;
     let batch_size = GPT2_BATCH_SIZE as u32;
-    let stride = documents.training_stride(GPT2_SEQ_LEN as u32, GPT2_MLP_ROUTE_TILE as u32)?;
-    let mut pending = documents.next_batch(batch_size, stride)?;
+    let alignment = GPT2_MLP_ROUTE_TILE as u32;
+    let stride = documents.training_stride(GPT2_SEQ_LEN as u32, alignment)?;
+    let mut pending = documents.next_training_batch(batch_size, stride, alignment)?;
     if pending.is_none() {
         return Err("the H-Net training file has no byte targets".into());
     }
@@ -107,12 +108,12 @@ pub(in crate::training) fn run(
         // Each reopening preserves the complete document boundaries at the epoch edge.
         let batch = if let Some(batch) = pending.take() {
             batch
-        } else if let Some(batch) = documents.next_batch(batch_size, stride)? {
+        } else if let Some(batch) = documents.next_training_batch(batch_size, stride, alignment)? {
             batch
         } else {
             documents = open(training)?;
             documents
-                .next_batch(batch_size, stride)?
+                .next_training_batch(batch_size, stride, alignment)?
                 .ok_or("H-Net training file stopped supplying targets")?
         };
         let step = trainer
@@ -134,8 +135,9 @@ pub(in crate::training) fn run(
             || nonfinite
         {
             println!(
-                "hnet_step attempt={attempts} optimizer_step={} routed_stride={} outer_inputs={outer_inputs} routed_chunks={routed_chunks} byte_ce={:.8} ratio_loss={:.8} grad_norm={:.6} skipped={} skip_loss_spike={} skip_grad_norm_spike={} skip_non_finite={} step_ms={:.3} trained_bytes={trained_bytes}",
+                "hnet_step attempt={attempts} optimizer_step={} outer_stride={} routed_stride={} outer_inputs={outer_inputs} routed_chunks={routed_chunks} byte_ce={:.8} ratio_loss={:.8} grad_norm={:.6} skipped={} skip_loss_spike={} skip_grad_norm_spike={} skip_non_finite={} step_ms={:.3} trained_bytes={trained_bytes}",
                 trainer.buffers.optimizer_state.step,
+                batch.stride,
                 step.backbone_rows / batch_size,
                 step.byte_ce,
                 step.ratio_loss,
@@ -267,7 +269,7 @@ fn score_averaged(
     let mut routing = RoutingCounts::default();
     let mut digest = Sha256::new();
     let mut raw = Vec::new();
-    let (batch_size, context) = scratch.batch_shape();
+    let (batch_size, context) = scratch.capacity_shape();
     let continuation_stride =
         (context as usize * reference_validation::STRIDE / reference_validation::CONTEXT) as u32;
     while let Some(batch) = documents.next_holdout_batch(batch_size, context, continuation_stride)? {

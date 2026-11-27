@@ -242,7 +242,8 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
     let byte_readout = packed_matrix(stream, BYTE_LOGIT_STRIDE as usize, WIDTH, &mut rng)?;
     let byte_embedding = packed_matrix(stream, (BYTE_BOS + 1) as usize, WIDTH, &mut rng)?;
     let padding = DeviceBuffer::zeroed(stream, GPT2_N_EMBD - WIDTH)?;
-    let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, STRIDE as u32, WIDTH as u32)?;
+    let full_stride = 2 * STRIDE;
+    let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, full_stride as u32, WIDTH as u32)?;
     let mut framed = MAGIC.to_vec();
     framed.extend(2_u32.to_le_bytes());
     for length in lengths {
@@ -254,6 +255,43 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
     let mut source = ByteDocuments::new(framed.as_slice())?;
     let batch = source.next_batch(2, STRIDE as u32)?.unwrap();
     assert_eq!(batch.lengths, lengths);
+    let full = ByteDocuments::new(framed.as_slice())?
+        .next_batch(2, full_stride as u32)?
+        .unwrap();
+    let backbone_norm = unit_norm_scale(stream, GPT2_N_EMBD)?;
+    let weights = || HierarchyWeights {
+        encoder: &encoder,
+        decoder: &decoder,
+        encoder_norm: &norm_scale,
+        backbone_norm: &backbone_norm,
+        decoder_norm: &norm_scale,
+        stage: StageWeights {
+            query: &query,
+            key: &key,
+            residual: &residual,
+            residual_bias: &norm_bias,
+        },
+        width_padding: Some(&padding),
+        byte_readout: &byte_readout,
+    };
+    let ratio = RatioObjective {
+        target: 4.0,
+        weight: 0.03,
+    };
+    let padded = trainer.score_hnet_bytes(&mut scratch, &full, &byte_embedding, weights(), ratio)?;
+    let compact = trainer.score_hnet_bytes(&mut scratch, &batch, &byte_embedding, weights(), ratio)?;
+    assert_eq!(compact.routed_chunks, padded.routed_chunks);
+    assert_eq!(compact.backbone_rows, padded.backbone_rows);
+    for ((full, short), length) in padded
+        .losses
+        .chunks_exact(full_stride)
+        .zip(compact.losses.chunks_exact(STRIDE))
+        .zip(lengths)
+    {
+        for (&full, &short) in full.iter().zip(short).take(length as usize) {
+            assert!((full - short).abs() < 1e-5);
+        }
+    }
     let mut encoder_adjoints =
         TestBlockGradients::poisoned(stream, encoder_mixer.scale_rows as usize, WIDTH)?;
     let mut decoder_adjoints =
@@ -264,29 +302,12 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
         &mut scratch,
         &batch,
         &byte_embedding,
-        HierarchyWeights {
-            encoder: &encoder,
-            decoder: &decoder,
-            encoder_norm: &norm_scale,
-            backbone_norm: &unit_norm_scale(stream, GPT2_N_EMBD)?,
-            decoder_norm: &norm_scale,
-            stage: StageWeights {
-                query: &query,
-                key: &key,
-                residual: &residual,
-                residual_bias: &norm_bias,
-            },
-            width_padding: Some(&padding),
-            byte_readout: &byte_readout,
-        },
+        weights(),
         OuterGradients {
             encoder: vec![encoder_adjoints.view()],
             decoder: vec![decoder_adjoints.view()],
         },
-        RatioObjective {
-            target: 4.0,
-            weight: 0.03,
-        },
+        ratio,
         &mut rng,
     )?;
     scratch.assert_byte_pack_matches_rescan(&trainer.runtime, byte_seeds)?;
@@ -337,6 +358,10 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
         assert!(values.iter().all(|value| value.is_finite()));
         assert!(values.iter().any(|value| *value != 0.0));
     }
+    assert_eq!(
+        trainer.score_hnet_bytes(&mut scratch, &full, &byte_embedding, weights(), ratio)?,
+        padded
+    );
     Ok(())
 }
 
