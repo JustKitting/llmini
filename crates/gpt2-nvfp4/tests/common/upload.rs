@@ -107,12 +107,20 @@ pub fn upload_nvfp4<S: Nvfp4Shape>(
     stream: &CudaStream,
     tensor: &Nvfp4Tensor<S>,
 ) -> TestResult<UploadedNvfp4> {
-    upload_nvfp4_parts(
-        stream,
-        tensor.bytes.as_ref(),
+    upload_nvfp4_width(stream, tensor, S::COLS.max(128).next_power_of_two())
+}
+
+pub fn upload_nvfp4_width<S: Nvfp4Shape>(
+    stream: &CudaStream,
+    tensor: &Nvfp4Tensor<S>,
+    width: usize,
+) -> TestResult<UploadedNvfp4> {
+    let scales = rust_kernels_cuda::nvfp4::csf::encode_host(
         tensor.scales.as_ref(),
-        tensor.global_scale,
-    )
+        (S::ROWS * S::COLS).div_ceil(width),
+        width,
+    );
+    upload_nvfp4_parts(stream, tensor.bytes.as_ref(), &scales, tensor.global_scale)
 }
 
 pub fn upload_nvfp4_bytes<S: Nvfp4Shape>(
@@ -121,6 +129,20 @@ pub fn upload_nvfp4_bytes<S: Nvfp4Shape>(
 ) -> TestResult<UploadedNvfp4> {
     assert_eq!(bytes.len(), S::BYTE_LEN);
     upload_nvfp4_parts(stream, &bytes, &vec![E4M3_ONE; S::SCALE_LEN], 1.0)
+}
+
+pub fn upload_csf_nvfp4_bytes<S: Nvfp4Shape>(
+    stream: &CudaStream,
+    bytes: &[u8],
+    width: usize,
+) -> TestResult<UploadedNvfp4> {
+    assert_eq!(bytes.len(), S::BYTE_LEN);
+    let scales = rust_kernels_cuda::nvfp4::csf::encode_host(
+        &vec![E4M3_ONE; S::SCALE_LEN],
+        (S::ROWS * S::COLS).div_ceil(width),
+        width,
+    );
+    upload_nvfp4_parts(stream, bytes, &scales, 1.0)
 }
 
 fn upload_nvfp4_parts(

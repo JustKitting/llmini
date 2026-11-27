@@ -1,29 +1,36 @@
 use gpt2_nvfp4::{GPT2_CONTEXT_LEN, GPT2_MLP, GPT2_N_EMBD};
+use rust_kernels_cuda::{activation::RELU2_INITIAL_MEAN, nvfp4::nvfp4_rowwise_value};
 
-const TOLERANCE: f32 = 0.0;
+const TOLERANCE: f32 = 2.0e-6;
 
 pub fn assert_relu2_samples(activation: &[f32]) {
     for row in [0, 1, 17, GPT2_CONTEXT_LEN - 1] {
         assert_positive_relu2(activation, row, 0);
         assert_positive_relu2(activation, row, 37);
         assert_positive_relu2(activation, row, GPT2_N_EMBD + 11);
-        assert_zero_relu2(activation, row, GPT2_N_EMBD / 2);
-        assert_zero_relu2(activation, row, GPT2_N_EMBD + GPT2_N_EMBD / 2 + 5);
+        assert_centered_zero(activation, row, GPT2_N_EMBD / 2);
+        assert_centered_zero(activation, row, GPT2_N_EMBD + GPT2_N_EMBD / 2 + 5);
     }
 }
 
-pub fn assert_down_projection_residual_add(residual_before: &[f32], residual_after: &[f32]) {
+pub fn assert_down_projection_residual_add(
+    residual_before: &[f32],
+    residual_after: &[f32],
+    bytes: &[u8],
+    scales: &[u8],
+    globals: &[f32],
+) {
     for row in [0, 1, 17, GPT2_CONTEXT_LEN - 1] {
-        assert_residual_delta(residual_before, residual_after, row, 0, 0.25);
-        assert_residual_delta(residual_before, residual_after, row, 37, 0.25);
-        assert_residual_delta(residual_before, residual_after, row, GPT2_N_EMBD / 2, 0.0);
-        assert_residual_delta(residual_before, residual_after, row, GPT2_N_EMBD - 1, 0.0);
+        for col in [0, 37, GPT2_N_EMBD / 2, GPT2_N_EMBD - 1] {
+            let expected = nvfp4_rowwise_value(bytes, scales, globals, GPT2_MLP, row, col);
+            assert_residual_delta(residual_before, residual_after, row, col, expected);
+        }
     }
 }
 
 fn assert_positive_relu2(activation: &[f32], row: usize, col: usize) {
     let actual = activation[row * GPT2_MLP + col];
-    let expected = 0.25_f32;
+    let expected = 0.25_f32 - RELU2_INITIAL_MEAN;
     let error = (actual - expected).abs();
     assert!(
         error <= TOLERANCE,
@@ -31,9 +38,12 @@ fn assert_positive_relu2(activation: &[f32], row: usize, col: usize) {
     );
 }
 
-fn assert_zero_relu2(activation: &[f32], row: usize, col: usize) {
+fn assert_centered_zero(activation: &[f32], row: usize, col: usize) {
     let actual = activation[row * GPT2_MLP + col];
-    assert_eq!(actual, 0.0, "row={row} col={col} actual={actual:.8e}");
+    assert_eq!(
+        actual, -RELU2_INITIAL_MEAN,
+        "row={row} col={col} actual={actual:.8e}"
+    );
 }
 
 fn assert_residual_delta(

@@ -1,10 +1,11 @@
 use cuda_core::CudaStream;
 use gpt2_nvfp4::{
-    HiddenVectorShape, MlpDownWeightShape, MlpProjectionTensors, MlpUpWeightShape, MlpVectorShape,
+    GPT2_MLP, GPT2_N_EMBD, HiddenVectorShape, MlpDownWeightShape, MlpProjectionTensors,
+    MlpUpWeightShape, MlpVectorShape, Nvfp4Shape,
 };
 
 use crate::common::upload::{
-    TestResult, UploadedNvfp4, mlp_projection_tensors, upload_nvfp4_bytes, upload_zero_nvfp4,
+    TestResult, UploadedNvfp4, mlp_projection_tensors, upload_csf_nvfp4_bytes,
 };
 use crate::data::{mlp_down_identity_weight_bytes, mlp_up_repeat_weight_bytes};
 
@@ -18,16 +19,26 @@ pub struct WeightBuffers {
 impl WeightBuffers {
     pub fn new(stream: &CudaStream) -> TestResult<Self> {
         Ok(Self {
-            up_weight: upload_nvfp4_bytes::<MlpUpWeightShape>(
+            up_weight: upload_csf_nvfp4_bytes::<MlpUpWeightShape>(
                 stream,
-                mlp_up_repeat_weight_bytes(),
+                &mlp_up_repeat_weight_bytes(),
+                GPT2_N_EMBD,
             )?,
-            up_bias: upload_zero_nvfp4::<MlpVectorShape>(stream)?,
-            down_weight: upload_nvfp4_bytes::<MlpDownWeightShape>(
+            up_bias: upload_csf_nvfp4_bytes::<MlpVectorShape>(
                 stream,
-                mlp_down_identity_weight_bytes(),
+                &vec![0; MlpVectorShape::BYTE_LEN],
+                GPT2_MLP.next_power_of_two(),
             )?,
-            down_bias: upload_zero_nvfp4::<HiddenVectorShape>(stream)?,
+            down_weight: upload_csf_nvfp4_bytes::<MlpDownWeightShape>(
+                stream,
+                &mlp_down_identity_weight_bytes(),
+                GPT2_MLP,
+            )?,
+            down_bias: upload_csf_nvfp4_bytes::<HiddenVectorShape>(
+                stream,
+                &vec![0; HiddenVectorShape::BYTE_LEN],
+                GPT2_N_EMBD,
+            )?,
         })
     }
 

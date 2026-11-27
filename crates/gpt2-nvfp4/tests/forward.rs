@@ -1,14 +1,18 @@
 use cuda_core::DeviceBuffer;
 use gpt2_nvfp4::{
-    GPT2_BATCH_SIZE, GPT2_SEQ_LEN, GPT2_TOKEN_ROWS, Gpt2, Gpt2ForwardArgs, TokenEmbeddingArgs,
+    CanonTensors, GPT2_BATCH_SIZE, GPT2_SEQ_LEN, GPT2_TOKEN_ROWS, Gpt2, Gpt2ForwardArgs,
+    TokenEmbeddingArgs,
 };
 use rust_kernels_cuda::attention::AttentionModule;
+use rust_kernels_cuda::canon::CanonModule;
 use rust_kernels_cuda::embedding::EmbeddingModule;
 use rust_kernels_cuda::f16_tc_matmul::F16TcMatmulModule;
 use rust_kernels_cuda::layer_norm::LayerNormModule;
 use rust_kernels_cuda::lm_head::LmHeadModule;
 use rust_kernels_cuda::mlp::MlpModule;
 use rust_kernels_cuda::nvfp4_quant::Nvfp4QuantModule;
+use rust_kernels_cuda::nvfp4_tma_matmul::{launcher::Nvfp4GemmModule, pad::TmaMatrixPadModule};
+use rust_kernels_cuda::value_rms::ValueRmsModule;
 
 mod common;
 #[path = "forward/scratch.rs"]
@@ -28,6 +32,10 @@ fn gpt2_forward_runs_through_tied_lm_head() -> TestResult {
     let quant_module = Nvfp4QuantModule::from_module(module.clone())?;
     let layer_norm_module = LayerNormModule::from_module(module.clone())?;
     let mlp_module = MlpModule::from_module(module.clone())?;
+    let tma_module = Nvfp4GemmModule::from_module(module.clone())?;
+    let tma_pad = TmaMatrixPadModule::from_module(module.clone())?;
+    let canon_module = CanonModule::from_module(module.clone())?;
+    let value_rms = ValueRmsModule::from_module(module.clone())?;
     let lm_head_module = LmHeadModule::from_module(module)?;
 
     let mut model = Gpt2::new();
@@ -49,6 +57,10 @@ fn gpt2_forward_runs_through_tied_lm_head() -> TestResult {
     let mut scratch = ForwardScratch::new(&stream)?;
 
     model.forward(Gpt2ForwardArgs {
+        value_rms: &value_rms,
+        value_projection_observer: None,
+        mlp_paired: &mut scratch.mlp_paired,
+        mlp_projection_observer: None,
         embeddings: TokenEmbeddingArgs {
             module: &embedding_module,
             stream: &stream,
@@ -64,23 +76,36 @@ fn gpt2_forward_runs_through_tied_lm_head() -> TestResult {
             inv_std: &mut scratch.inv_std,
         },
         attention_module: &attention_module,
+        canon_module: &canon_module,
         attention_tc_module: &attention_tc_module,
         quant_module: &quant_module,
         layer_norm_module: &layer_norm_module,
         mlp_module: &mlp_module,
         lm_head_module: &lm_head_module,
+        tma_module: &tma_module,
+        tma_pad: &tma_pad,
+        tma_descriptors: &mut scratch.tma_descriptors,
+        tma_weight_bytes_padded: &mut scratch.tma_weight_bytes_padded,
         hidden_nvfp4: scratch.hidden_nvfp4.scratch(),
-        attention_tc_scratch: scratch.attention_tc.args(),
+        attention_tc_scratch: scratch.attention_tc.forward_tc(),
         mlp_activation_nvfp4: scratch.mlp_activation_nvfp4.scratch(),
         attention: std::array::from_fn(|i| blocks[i].attention_tensors()),
         block_ln_1: std::array::from_fn(|i| blocks[i].ln_1.tensors()),
+        block_canon_a: std::array::from_fn(|i| CanonTensors {
+            weight: &blocks[i].canon_a,
+        }),
         block_ln_2: std::array::from_fn(|i| blocks[i].ln_2.tensors()),
+        block_canon_c: std::array::from_fn(|i| CanonTensors {
+            weight: &blocks[i].canon_c,
+        }),
         mlp: std::array::from_fn(|i| blocks[i].mlp_tensors()),
         ln_f: ln_f.tensors(),
         attention_qkv: &mut scratch.qkv,
+        attention_value_residual: &mut scratch.value_residual,
         attention_log_sum_exp: &mut scratch.attention_log_sum_exp,
-        mlp_pre_activation: &mut scratch.mlp_pre_activation,
         mlp_activation: &mut scratch.mlp_activation,
+        mlp_route_scores: &mut scratch.mlp_route_scores,
+        mlp_route_masks: &mut scratch.mlp_route_masks,
         logits: &mut scratch.logits,
         tape: None,
     })?;
