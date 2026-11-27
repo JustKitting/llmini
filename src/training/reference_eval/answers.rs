@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path, time::Instant};
 
-use super::super::{TokenDataLoader, Trainer, data::VALIDATION_WINDOWS};
+use super::super::{TokenDataLoader, Trainer, data::VALIDATION_WINDOWS, training_endpoint};
 use super::input::Window;
 
 #[derive(Deserialize)]
@@ -157,6 +157,7 @@ pub(in crate::training) fn run(
     }
     let result = json!({
         "status":"completed", "checkpoint":checkpoint, "checkpoint_sha256":checkpoint_sha,
+        "training":training_endpoint::for_checkpoint(checkpoint, &checkpoint_sha),
         "answer_file":answers, "answer_file_sha256":format!("{:x}", Sha256::digest(data.as_bytes())),
         "tokenizer":TOKENIZER_NAME, "context_tokens":GPT2_SEQ_LEN,
         "stride_tokens":reference_validation::STRIDE, "teacher_forced":true,

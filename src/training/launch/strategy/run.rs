@@ -16,7 +16,7 @@ use crate::training::launch::{
     CudaLearningComponents, TrainConfig,
     config::{load_model_path, should_eval_step, should_log_step},
 };
-use crate::training::{Trainer, debug_metrics};
+use crate::training::{Trainer, debug_metrics, training_endpoint::TrainingEndpoint};
 
 impl TrainConfig {
     pub(in crate::training) fn create_trainer(&self) -> AppResult<Trainer> {
@@ -82,6 +82,7 @@ impl CudaTrainingStrategy {
         let mut debug_logger = debug_metrics::DebugTraceLogger::new(self.run_output.path("debug"))?;
         let mut wall_clock = WallClockBudget::new(self.config.max_seconds);
         let mut completed_steps = 0usize;
+        let mut stopped_by = "data_exhausted";
         let mut train_iter = dataloader_train.iter();
 
         while let Some(item) = train_iter.next() {
@@ -183,6 +184,7 @@ impl CudaTrainingStrategy {
             }
 
             if let Some(reason) = stop_reason(interrupter, &wall_clock) {
+                stopped_by = reason;
                 println!(
                     "stopped_by_{reason}=true elapsed_s={:.3} completed_steps={completed_steps}",
                     wall_clock.elapsed_seconds(),
@@ -219,10 +221,22 @@ impl CudaTrainingStrategy {
             println!("{summary}");
         }
 
+        let stop_reason = if completed_steps == self.config.step_cap {
+            "step_cap"
+        } else {
+            stopped_by
+        };
+        let training = TrainingEndpoint {
+            requested_attempts: self.config.step_cap,
+            completed_attempts: completed_steps,
+            applied_updates: trainer.buffers.optimizer_state.step,
+            train_elapsed_s,
+            stop_reason: stop_reason.into(),
+        };
         finish_training_artifacts(
             &mut trainer,
             &self.dataset,
-            train_elapsed_s,
+            training,
             &self.run_output,
         )
     }

@@ -50,6 +50,7 @@ mod save;
 mod schedule_free;
 mod scratch;
 mod stats;
+mod training_endpoint;
 mod symexp_lin;
 mod tape;
 mod tape_block;

@@ -1,5 +1,5 @@
 //! Read-only CUDA evaluation of a native checkpoint on reserved reference text.
-use super::{TokenDataLoader, Trainer};
+use super::{TokenDataLoader, Trainer, training_endpoint};
 use crate::{AppResult, reference_validation as reference};
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN};
 use std::{fs, path::Path, time::Instant};
@@ -131,12 +131,14 @@ pub(in crate::training) fn run(
     let reference_bpb = 3.28 * reference::SOURCE_TARGETS as f64
         / reference::RAW_BYTES as f64
         / std::f64::consts::LN_2;
+    let training = training_endpoint::for_checkpoint(checkpoint, &checkpoint_sha);
     let result = serde_json::json!({
         "status": "completed",
         "all_scored_losses_finite": true,
         "optimizer_updates": 0,
         "checkpoint": checkpoint,
         "checkpoint_sha256": checkpoint_sha,
+        "training": training,
         "document_file": documents,
         "document_file_sha256": reference::DATA_SHA,
         "raw_text_sha256": reference::RAW_SHA,

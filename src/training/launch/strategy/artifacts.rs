@@ -1,17 +1,27 @@
 use super::super::config::{generate_prompt, generate_tokens, sampling_config};
 use super::super::output::{RunOutput, ensure_parent, save_model_path, write_generated_text};
 use crate::AppResult;
-use crate::training::Trainer;
+use crate::training::{
+    Trainer,
+    training_endpoint::{self, TrainingEndpoint},
+};
 
 pub(super) fn finish_training_artifacts(
     trainer: &mut Trainer,
     dataset: &str,
-    train_elapsed_s: f64,
+    training: TrainingEndpoint,
     run_output: &RunOutput,
 ) -> AppResult {
+    let train_elapsed_s = training.train_elapsed_s;
     if let Some(path) = save_model_path(run_output) {
         ensure_parent(&path)?;
         trainer.save_model(&path)?;
+        if let Err(error) = training_endpoint::write(&path, training) {
+            eprintln!(
+                "could not write the training endpoint for {}: {error}",
+                path.display()
+            );
+        }
         println!("saved_model={}", path.display());
     }
 
