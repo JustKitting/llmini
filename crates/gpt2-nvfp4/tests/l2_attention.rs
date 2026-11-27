@@ -6,6 +6,7 @@ use gpt2_nvfp4::{
 };
 use rust_kernels_cuda::attention::AttentionModule;
 use rust_kernels_cuda::f16_tc_matmul::F16TcMatmulModule;
+use rust_kernels_cuda::nvfp4::Nvfp4DecodeModule;
 use rust_kernels_cuda::nvfp4_quant::Nvfp4QuantModule;
 use rust_kernels_cuda::nvfp4_tma_matmul::{
     launcher::Nvfp4GemmModule, pad::TmaMatrixPadModule, scale_layout::sm120_scale_padded_mn_extent,
@@ -25,6 +26,7 @@ use assertions::{
 };
 use common::cuda_test_context;
 use common::forward_scratch::CausalAttentionTcScratchBuffers;
+use common::nvfp4::decode_rows_transposed;
 use common::upload::{TestResult, attention_projection_tensors, upload_csf_nvfp4_bytes};
 use data::{c_proj_identity_weight_bytes, hidden_input, qkv_identity_weight_bytes, residual_input};
 
@@ -37,6 +39,7 @@ fn attention_forward_quantizes_projects_and_applies_causal_attention() -> TestRe
     let tma_module = Nvfp4GemmModule::from_module(module.clone())?;
     let tma_pad = TmaMatrixPadModule::from_module(module.clone())?;
     let value_rms = ValueRmsModule::from_module(module.clone())?;
+    let decoder = Nvfp4DecodeModule::from_module(module.clone())?;
     let quant_module = Nvfp4QuantModule::from_module(module)?;
     let qkv_dim = AttentionDims::new(true).qkv_dim as usize;
     let elements = GPT2_CONTEXT_LEN * GPT2_N_EMBD;
@@ -129,13 +132,13 @@ fn attention_forward_quantizes_projects_and_applies_causal_attention() -> TestRe
     assert_attention_log_sum_exp(&attention_log_sum_exp);
     assert_attention_matches(&qkv, &out, qkv_dim);
     assert_output_amax(&out, &output_amax);
-    let packed = input_nvfp4.rowwise();
-    assert_c_proj_residual_add(
-        &residual,
-        &residual_out,
-        &packed.bytes.to_host_vec(&stream)?,
-        &packed.scales.to_host_vec(&stream)?,
-        &packed.global_scales.to_host_vec(&stream)?,
-    );
+    let projected_input_transposed = decode_rows_transposed(
+        &stream,
+        &decoder,
+        input_nvfp4.rowwise(),
+        GPT2_CONTEXT_LEN,
+        GPT2_N_EMBD,
+    )?;
+    assert_c_proj_residual_add(&residual, &residual_out, &projected_input_transposed);
     Ok(())
 }

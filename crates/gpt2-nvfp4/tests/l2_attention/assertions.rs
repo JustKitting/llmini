@@ -4,8 +4,6 @@ use gpt2_nvfp4::{
     GPT2_CONTEXT_LEN, GPT2_FULL_ATTENTION_WINDOW, GPT2_N_EMBD, GPT2_N_HEAD,
     attention_headwise_gate_enabled, stable_mask_gamma,
 };
-use rust_kernels_cuda::nvfp4::nvfp4_rowwise_value;
-
 use crate::common::f16::tc_f16;
 
 const HEAD_DIM: usize = GPT2_N_EMBD / GPT2_N_HEAD;
@@ -87,14 +85,12 @@ pub fn assert_output_amax(out: &[f32], output_amax: &[f32]) {
 pub fn assert_c_proj_residual_add(
     residual_before: &[f32],
     residual_after: &[f32],
-    bytes: &[u8],
-    scales: &[u8],
-    globals: &[f32],
+    projected_input_transposed: &[f32],
 ) {
     for (index, &before) in residual_before.iter().enumerate() {
         let row = index / GPT2_N_EMBD;
         let col = index % GPT2_N_EMBD;
-        let expected = before + nvfp4_rowwise_value(bytes, scales, globals, GPT2_N_EMBD, row, col);
+        let expected = before + projected_input_transposed[col * GPT2_CONTEXT_LEN + row];
         assert_scaled_close(
             format_args!("index={index}"),
             residual_after[index],
