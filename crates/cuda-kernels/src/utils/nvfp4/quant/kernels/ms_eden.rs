@@ -34,5 +34,8 @@ mod transpose_kernels;
 #[path = "ms_eden/csf.rs"]
 pub(crate) mod csf;
 
+#[path = "ms_eden/sequence_start_mask.rs"]
+pub(crate) mod sequence_start_mask;
+
 #[path = "ms_eden/input/position.rs"]
 mod input_position;

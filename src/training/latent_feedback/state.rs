@@ -16,6 +16,7 @@ use gpt2_nvfp4::{
 };
 use rust_kernels_cuda::{
     linear_backward::{LinearBackwardInputTranspose, LinearBackwardMsEdenWeightArgs},
+    nvfp4_quant::{MsEdenSequenceStartMask, MsEdenSequenceStartMaskModule},
     nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors,
     residual::ResidualGradAccumulateArgs,
 };
@@ -26,7 +27,7 @@ pub(in crate::training) struct Feedback {
     pub input: Option<DeviceBuffer<f32>>,
     pub input_q: RowwiseNvfp4Buffers,
     pub projected: DeviceBuffer<f32>,
-    fusion_error: DeviceBuffer<f32>,
+    error_mask: MsEdenSequenceStartMaskModule,
     pub row_amax: DeviceBuffer<f32>,
     tma: TmaNvfp4DeviceScaleDescriptors,
     linear: LinearScratch,
@@ -46,7 +47,7 @@ impl Feedback {
             input: _,
             input_q: _,
             projected: _,
-            fusion_error: _,
+            error_mask: _,
             row_amax: _,
             tma: _,
             linear: _,
@@ -80,7 +81,7 @@ impl Feedback {
                 .transpose()?,
             input_q: RowwiseNvfp4Buffers::gpt2_rows(s, total)?,
             projected: DeviceBuffer::zeroed(s, total)?,
-            fusion_error: DeviceBuffer::zeroed(s, total)?,
+            error_mask: r.ms_eden_sequence_start_mask_module()?,
             row_amax: DeviceBuffer::zeroed(s, GPT2_TOKEN_ROWS)?,
             tma: TmaNvfp4DeviceScaleDescriptors::new(s)?,
             linear: LinearScratch::new(s, d, d)?,
@@ -250,40 +251,22 @@ impl Feedback {
         }
         let stream = r.stream.as_ref();
         let rows = self.n as usize;
-        let row_bytes = GPT2_N_EMBD * size_of::<f32>();
-        if seq_len == 0
-            || !rows.is_multiple_of(seq_len)
-            || e.len() < rows * GPT2_N_EMBD
-            || self.fusion_error.len() < rows * GPT2_N_EMBD
-        {
+        if seq_len == 0 || !rows.is_multiple_of(seq_len) || e.len() < rows * GPT2_N_EMBD {
             return Err(DriverError(
                 cuda_core::sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE,
             ));
         }
-        // The fusion branch is absent at each sequence start. Mask its
-        // upstream errors before MS-EDEN mixes token lanes and derives amax.
-        // The direct embedding residual gradient still uses the original e.
-        unsafe {
-            cuda_core::memory::memcpy_dtod_async(
-                self.fusion_error.cu_deviceptr(),
-                e.cu_deviceptr(),
-                rows * row_bytes,
-                stream.cu_stream(),
-            )?;
-            for row in (0..rows).step_by(seq_len) {
-                cuda_core::memory::memset_d8_async(
-                    self.fusion_error.cu_deviceptr() + (row * row_bytes) as u64,
-                    0,
-                    row_bytes,
-                    stream.cu_stream(),
-                )?;
-            }
-        }
+        // Mask only the fusion contribution. The direct embedding gradient
+        // still reads e after the two MS-EDEN producers.
         r.linear
             .backward_ms_eden_weight(LinearBackwardMsEdenWeightArgs {
                 stream,
                 quant_module: &r.quant,
-                e: &self.fusion_error,
+                e,
+                error_mask: Some(MsEdenSequenceStartMask {
+                    module: &self.error_mask,
+                    sequence_len: seq_len as u32,
+                }),
                 input_t: LinearBackwardInputTranspose::RowwiseNvfp4(self.input_q.rowwise()),
                 scratch: self.linear.parts(),
                 dweight: &mut self.grad,

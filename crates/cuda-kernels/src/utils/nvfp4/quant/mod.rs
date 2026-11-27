@@ -24,6 +24,7 @@ pub use args::{
 };
 pub use config::ACTIVATION_MAE_FOUR_SIX;
 pub use launcher::Nvfp4QuantModule;
+pub use ms_eden_pair::{MsEdenSequenceStartMask, MsEdenSequenceStartMaskModule};
 
 pub(crate) const SCALE_OVERRIDE: f32 = 1.0;
 

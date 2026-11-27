@@ -36,7 +36,7 @@ impl LinearBackwardModule {
         let mut scratch = args.scratch;
         // Use the same paired pack and transpose seed for dW as the full
         // backward path, even though the other orientation is unused.
-        quantize.error_pair(args.e, &mut scratch, None, None)?;
+        quantize.error_pair(args.e, &mut scratch, None, None, args.error_mask)?;
         quantize.input_transpose(args.input_t, &mut scratch.input_t_h)?;
         let error_t = Nvfp4RowwiseDeviceTensor::new(
             &*scratch.e_t_h.bytes,
@@ -107,6 +107,7 @@ impl LinearBackwardModule {
             &mut scratch,
             args.precomputed_e_amax_chunks,
             args.dbias.as_deref_mut(),
+            None,
         )?;
 
         if !bias_fused && let Some(dbias) = args.dbias {

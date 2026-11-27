@@ -1,7 +1,7 @@
 use cuda_core::{DeviceBuffer, DriverError};
 
 use crate::linear_backward::LinearBackwardMsEdenScratch;
-use crate::nvfp4_quant::MsEdenPairDeviceScaleQuantArgs;
+use crate::nvfp4_quant::{MsEdenPairDeviceScaleQuantArgs, MsEdenSequenceStartMask};
 use crate::quartet::QUARTET_MS_EDEN_SCALE_OVERRIDE;
 
 use super::context::QuantizeContext;
@@ -13,6 +13,7 @@ impl<'a> QuantizeContext<'a> {
         scratch: &mut LinearBackwardMsEdenScratch<'_>,
         precomputed_chunk_count: Option<u32>,
         dbias: Option<&mut DeviceBuffer<f32>>,
+        mask: Option<MsEdenSequenceStartMask<'_>>,
     ) -> Result<bool, DriverError> {
         let args = MsEdenPairDeviceScaleQuantArgs {
             stream: self.stream,
@@ -44,8 +45,15 @@ impl<'a> QuantizeContext<'a> {
                 );
         }
 
-        self.module
-            .fp32_pair_to_nvfp4_quartet_backward_ms_eden_derived_device_scale_no_chunk_amax(args)?;
+        if let Some(mask) = mask {
+            self.module
+                .pack_ms_eden_pair_masked_sequence_starts(args, mask)?;
+        } else {
+            self.module
+                .fp32_pair_to_nvfp4_quartet_backward_ms_eden_derived_device_scale_no_chunk_amax(
+                    args,
+                )?;
+        }
         Ok(false)
     }
 }

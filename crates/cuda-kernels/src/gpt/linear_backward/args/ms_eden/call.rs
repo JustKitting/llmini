@@ -1,7 +1,7 @@
 use cuda_core::{CudaStream, DeviceBuffer};
 
 use crate::nvfp4::{Nvfp4DeviceTensor, Nvfp4RowwiseDeviceTensor};
-use crate::nvfp4_quant::Nvfp4QuantModule;
+use crate::nvfp4_quant::{MsEdenSequenceStartMask, Nvfp4QuantModule};
 
 use super::scratch::LinearBackwardMsEdenScratch;
 
@@ -39,6 +39,7 @@ pub struct LinearBackwardMsEdenWeightArgs<'a, 'scratch, 'out> {
     pub stream: &'a CudaStream,
     pub quant_module: &'a Nvfp4QuantModule,
     pub e: &'a DeviceBuffer<f32>,
+    pub error_mask: Option<MsEdenSequenceStartMask<'a>>,
     pub input_t: LinearBackwardInputTranspose<'a>,
     pub scratch: LinearBackwardMsEdenScratch<'scratch>,
     pub dweight: &'out mut DeviceBuffer<f32>,

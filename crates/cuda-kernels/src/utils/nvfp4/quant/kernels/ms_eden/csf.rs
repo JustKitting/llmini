@@ -327,12 +327,17 @@ fn load_quad_f32_tile(
     cb: u32,
     rows: u32,
     cols: u32,
+    sequence_len: u32,
 ) {
     let p = thread::threadIdx_x();
     let row = p / 8;
     let col = (p % 8) * 4;
     let (mut a, mut b, mut c, mut d) = (0f32, 0f32, 0f32, 0f32);
-    if rb + row < rows && cb + col + 3 < cols {
+    let absolute_row = rb + row;
+    if absolute_row < rows
+        && cb + col + 3 < cols
+        && (sequence_len == 0 || absolute_row % sequence_len != 0)
+    {
         let bits: u128;
         unsafe {
             cuda_device::ptx_asm!(
@@ -340,7 +345,7 @@ fn load_quad_f32_tile(
                      ld.global.nc.L2::128B.v4.u32 {a,b,c,d},[%1];
                      mov.b128 %0,{a,b,c,d}; }",
                 out("=q") bits,
-                in("l") x.as_ptr().add(((rb + row) * cols + cb + col) as usize) as u64,
+                in("l") x.as_ptr().add((absolute_row * cols + cb + col) as usize) as u64,
                 options(register_only),
             );
         }
@@ -840,10 +845,10 @@ pub(crate) mod module {
     #[launch_bounds(512, 3)]
     pub fn ms_eden_fp32_pair_csf_kernel(
         x: &[f32],
-        mut out: DisjointSlice<u8>,
-        mut scales: DisjointSlice<u8>,
-        mut trans_out: DisjointSlice<u8>,
-        mut trans_scales: DisjointSlice<u8>,
+        out: DisjointSlice<u8>,
+        scales: DisjointSlice<u8>,
+        trans_out: DisjointSlice<u8>,
+        trans_scales: DisjointSlice<u8>,
         mut bias: DisjointSlice<f32>,
         global: &[f32],
         rows: u32,
@@ -854,6 +859,36 @@ pub(crate) mod module {
         round_seed: u32,
         transpose_round_seed: u32,
         factor: f32,
+    ) {
+        let bias = if bias.is_empty() {
+            core::ptr::null_mut()
+        } else {
+            unsafe { bias.as_mut_ptr() }
+        };
+        fp32_pair_csf_body(
+            x, out, scales, trans_out, trans_scales, bias, global, rows, cols, k, trans_k,
+            seed, round_seed, transpose_round_seed, factor, 0,
+        );
+    }
+
+    #[inline(always)]
+    pub(crate) fn fp32_pair_csf_body(
+        x: &[f32],
+        mut out: DisjointSlice<u8>,
+        mut scales: DisjointSlice<u8>,
+        mut trans_out: DisjointSlice<u8>,
+        mut trans_scales: DisjointSlice<u8>,
+        bias: *mut f32,
+        global: &[f32],
+        rows: u32,
+        cols: u32,
+        k: u32,
+        trans_k: u32,
+        seed: u32,
+        round_seed: u32,
+        transpose_round_seed: u32,
+        factor: f32,
+        sequence_len: u32,
     ) {
         static mut TILE: SharedArray<f32, { 2 * 64 * 32 }, 16> = SharedArray::UNINIT;
         static mut S: SharedArray<u8, 2048, 4> = SharedArray::UNINIT;
@@ -873,7 +908,7 @@ pub(crate) mod module {
                 CTX[1] = inv;
             }
         }
-        load_quad_f32_tile(x, tile, 0, part * 128, ct * 128, rows, cols);
+        load_quad_f32_tile(x, tile, 0, part * 128, ct * 128, rows, cols, sequence_len);
         thread::sync_threads();
         let (safe, inv) = unsafe { (CTX[0], CTX[1]) };
         let quant_factor = factor * inv;
@@ -900,6 +935,7 @@ pub(crate) mod module {
                     ncol,
                     rows,
                     cols,
+                    sequence_len,
                 );
             }
             let first = (lane & 3) * 8;
@@ -972,18 +1008,17 @@ pub(crate) mod module {
             bias1 += unsafe { *tile.add(off + quad_tile_index(lane + 32, wid + 16)) };
             thread::sync_threads();
             if work % 2 == 1 {
-                if !bias.is_empty() {
+                if !bias.is_null() {
                     let a = warp_sum_f32(bias0);
                     let b = warp_sum_f32(bias1);
                     if lane == 0 {
                         unsafe {
                             atomic_add_f32(
-                                bias.as_mut_ptr().add((ct * 128 + cx * 32 + wid) as usize),
+                                bias.add((ct * 128 + cx * 32 + wid) as usize),
                                 a,
                             );
                             atomic_add_f32(
-                                bias.as_mut_ptr()
-                                    .add((ct * 128 + cx * 32 + wid + 16) as usize),
+                                bias.add((ct * 128 + cx * 32 + wid + 16) as usize),
                                 b,
                             );
                         }

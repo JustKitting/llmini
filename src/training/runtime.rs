@@ -168,6 +168,15 @@ impl Runtime {
     {
         rust_kernels_cuda::latent_feedback::kernels::from_module(self.cuda_module.clone())
     }
+
+    pub(in crate::training) fn ms_eden_sequence_start_mask_module(
+        &self,
+    ) -> Result<rust_kernels_cuda::nvfp4_quant::MsEdenSequenceStartMaskModule, cuda_core::DriverError>
+    {
+        rust_kernels_cuda::nvfp4_quant::MsEdenSequenceStartMaskModule::from_module(
+            self.cuda_module.clone(),
+        )
+    }
 }
 
 fn gpu_device_index() -> usize {
