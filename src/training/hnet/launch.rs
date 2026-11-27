@@ -123,8 +123,17 @@ pub(in crate::training) fn run(
         }
     }
 
-    let metrics = score_holdout(&mut trainer, &mut parameters, &mut scratch, holdout)?;
+    materialize_averaged_weights(&mut trainer, &mut parameters)?;
+    let backbone = output.join("hnet-backbone.ckpt.partial");
+    let outer = output.join("hnet-outer.ckpt.partial");
+    trainer.save_model(&backbone)?;
+    parameters.save_weights(&trainer.runtime.stream, &outer)?;
+    std::fs::rename(backbone, output.join(BACKBONE_FILE))?;
+    std::fs::rename(outer, output.join(OUTER_FILE))?;
     let updates = trainer.buffers.optimizer_state.step;
+    println!("hnet_checkpoint_saved attempt={attempts} completed_steps={updates}");
+
+    let metrics = score_averaged(&mut trainer, &mut scratch, holdout, parameters.weights())?;
     println!(
         "hnet_holdout attempt={attempts} completed_steps={updates} train_seconds={elapsed:.3} {metrics}"
     );
@@ -135,12 +144,6 @@ pub(in crate::training) fn run(
         "ratio_loss_weight": RATIO.weight, "attempts": attempts, "completed_steps": updates,
         "trained_bytes": trained_bytes, "train_seconds": elapsed, "holdout": metrics,
     });
-    let backbone = output.join("hnet-backbone.ckpt.partial");
-    let outer = output.join("hnet-outer.ckpt.partial");
-    trainer.save_model(&backbone)?;
-    parameters.save_weights(&trainer.runtime.stream, &outer)?;
-    std::fs::rename(backbone, output.join(BACKBONE_FILE))?;
-    std::fs::rename(outer, output.join(OUTER_FILE))?;
     let temporary = output.join("holdout.json.partial");
     let metrics_output = File::create_new(&temporary)?;
     serde_json::to_writer_pretty(metrics_output, &report)?;
@@ -158,9 +161,13 @@ fn score_holdout(
     scratch: &mut HierarchyScratch,
     path: &Path,
 ) -> AppResult<serde_json::Value> {
-    trainer.materialize_evaluation_weights()?;
-    parameters.materialize(&trainer.runtime, &mut trainer.buffers.optimizer, 1.0)?;
+    materialize_averaged_weights(trainer, parameters)?;
     score_averaged(trainer, scratch, path, parameters.weights())
+}
+
+fn materialize_averaged_weights(trainer: &mut Trainer, parameters: &mut Parameters) -> AppResult {
+    trainer.materialize_evaluation_weights()?;
+    parameters.materialize(&trainer.runtime, &mut trainer.buffers.optimizer, 1.0)
 }
 
 pub(in crate::training) fn evaluate(
@@ -209,6 +216,8 @@ fn score_averaged(
     weights: WeightViews<'_>,
 ) -> AppResult<serde_json::Value> {
     let mut documents = open(path)?;
+    let start = Instant::now();
+    let mut batches = 0_usize;
     let mut bytes = 0_u64;
     let mut targets = 0_u64;
     let mut nll = 0.0_f64;
@@ -234,6 +243,13 @@ fn score_averaged(
         raw.clear();
         raw.extend(batch.targets.iter().filter_map(|&id| u8::try_from(id).ok()));
         digest.update(&raw);
+        batches += 1;
+        if batches.is_multiple_of(100) {
+            println!(
+                "hnet_holdout_progress batches={batches} scored_targets={targets} raw_bytes={bytes} elapsed_s={:.3}",
+                start.elapsed().as_secs_f64()
+            );
+        }
     }
     if bytes == 0 || !nll.is_finite() {
         return Err("the H-Net holdout is empty or has a nonfinite score".into());
