@@ -8,12 +8,12 @@ use std::{
     path::Path,
 };
 
-pub(super) struct InputWindow {
+pub(in crate::training) struct InputWindow {
     pub tokens: Vec<u16>,
     pub metadata: Value,
 }
 
-pub(super) fn load(
+pub(in crate::training) fn load(
     shard: &Path,
     offset: usize,
     batch_size: usize,

@@ -6,7 +6,7 @@ use std::{fs, path::Path};
 
 #[cfg(test)]
 mod tests;
-mod window;
+pub(in crate::training) mod window;
 #[cfg(test)]
 mod window_tests;
 

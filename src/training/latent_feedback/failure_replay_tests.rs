@@ -3,6 +3,70 @@ use crate::{AppResult, training::Trainer};
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN};
 
 #[test]
+#[ignore = "requires CUDA and the captured Rational LoRM attempt 525 checkpoint"]
+fn native_rational_feedback_replays_mlp_overflow_at_525() -> AppResult {
+    use crate::training::gradient_inspection::window;
+    use std::path::Path;
+
+    let checkpoint =
+        Path::new("target/runs/20261127_104608Z_fineweb_43200s/numerical_failure_weights.ckpt");
+    crate::reference_validation::require_hash(
+        checkpoint,
+        "cc525f82f925913bd5832757d6b066b5f162b55a6ebdf3f1e7247dab53d51c0f",
+    )?;
+    assert_eq!((GPT2_BATCH_SIZE, GPT2_SEQ_LEN), (8, 2048));
+    let input = window::load(
+        Path::new("data/fineweb/shards/fineweb_mistral_v01_train_000001.bin"),
+        8585216,
+        GPT2_BATCH_SIZE,
+        GPT2_SEQ_LEN,
+    )?;
+    assert_eq!(
+        input.metadata["source_window_sha256"],
+        "481118156cb9858e112d450a2bdc01631e46fd63124407c68b842a96f5b83284"
+    );
+    let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
+    assert!(trainer.latent_feedback.is_some() && trainer.mhc.is_some() && trainer.engram.is_some());
+    let batch = trainer.batch_from_windows(&input.tokens, GPT2_BATCH_SIZE)?;
+    trainer.forward_for_passes(&batch, 2)?;
+    let saved = trainer.buffers.tape.saved(
+        &batch.tokens,
+        batch.batch_size as u32,
+        batch.seq_len as u32,
+        batch.token_count as u32,
+        &trainer.buffers.logits,
+    );
+    let stream = trainer.runtime.stream.as_ref();
+    let counts = saved
+        .blocks
+        .iter()
+        .map(|block| {
+            Ok(block
+                .mlp_up
+                .to_host_vec(stream)?
+                .into_iter()
+                .filter(|&value| value & 0x7c00 == 0x7c00)
+                .count())
+        })
+        .collect::<Result<Vec<_>, cuda_core::DriverError>>()?;
+    let block = &trainer.uploaded.blocks[8];
+    let up_scale = block.mlp_up.weight.global_scale.to_host_vec(stream)?[0];
+    let down_scale = block.mlp_down.weight.global_scale.to_host_vec(stream)?[0];
+    println!(
+        "rational_feedback_attempt=525 passes=2 mlp_up_nonfinite={counts:?} block_8_up_global_scale={up_scale:e} block_8_down_global_scale={down_scale:e}"
+    );
+    assert_eq!(counts[8], 16370);
+    assert!(
+        counts
+            .iter()
+            .enumerate()
+            .all(|(i, &count)| i == 8 || count == 0)
+    );
+    assert_eq!(trainer.buffers.optimizer_state.step, 0);
+    Ok(())
+}
+
+#[test]
 #[ignore = "native B8 replay of causal-feedback attempt15559, captured frozen weights/input, no optimizer replay"]
 fn native_feedback_failure_15559_layernorm_tape_and_backward() -> AppResult {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
