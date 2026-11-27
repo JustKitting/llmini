@@ -23,7 +23,7 @@ impl TrainConfig {
     pub(in crate::training) fn create_trainer(&self) -> AppResult<Trainer> {
         let layout = self.growth_plan()?.map_or_else(
             || LayerLayout::from(GPT2_N_LAYER),
-            |plan| LayerLayout::grown(plan.depth(0)),
+            |(plan, _)| LayerLayout::grown(plan.depth(0)),
         );
         if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && !self.engram_mhc {
             return Err(
@@ -104,10 +104,10 @@ impl CudaTrainingStrategy {
 
         while let Some(item) = train_iter.next() {
             let step = completed_steps;
-            if let Some(plan) = growth {
+            if let Some((plan, method)) = growth {
                 let depth = plan.depth(step);
                 if depth != trainer.active_depth() {
-                    trainer.select_training_depth(depth)?;
+                    trainer.select_training_depth(depth, method)?;
                     println!("depth_growth active_depth={depth} completed_attempts={step}");
                 }
             }

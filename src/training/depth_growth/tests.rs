@@ -1,6 +1,6 @@
 use cuda_core::{CudaStream, DeviceBuffer, memory};
 use gpt2_nvfp4::{
-    GPT2_BATCH_SIZE, GPT2_N_HEAD, GPT2_N_LAYER, GPT2_SEQ_LEN, depth_growth::GrowthTransition,
+    GPT2_BATCH_SIZE, GPT2_N_HEAD, GPT2_N_LAYER, GPT2_SEQ_LEN, depth_growth::{GrowthMethod, GrowthTransition},
     exclusive_self_attention_enabled,
 };
 
@@ -10,7 +10,7 @@ use crate::{AppResult, training::TokenDataLoader};
 
 fn configured_growth_trainer() -> AppResult<Trainer> {
     TrainConfig {
-        depth_growth: true,
+        depth_growth: Some(GrowthMethod::Lidas),
         seed: 0x47505432,
         latent_feedback: false,
         mhc: true,
@@ -136,12 +136,12 @@ fn native_depth_growth_copies_state_and_reduces_only_active_parameters() -> AppR
     let mut previous = 0;
     for depth in [4, 8, 12, 16] {
         let clock = optimizer_clock(&trainer);
-        let copies = GrowthTransition::new(previous, depth)
+        let copies = GrowthTransition::new(previous, depth, GrowthMethod::Lidas)
             .into_iter()
             .flat_map(GrowthTransition::copies)
             .map(|(source, destination)| Ok((destination, block_state(&trainer, source)?)))
             .collect::<AppResult<Vec<_>>>()?;
-        trainer.select_training_depth(depth)?;
+        trainer.select_training_depth(depth, GrowthMethod::Lidas)?;
         assert_eq!(trainer.layer_layout(), super::LayerLayout::grown(depth));
         assert_eq!(optimizer_clock(&trainer), clock);
         for (slot, expected) in copies {
@@ -210,7 +210,7 @@ fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
     let mut trainer = configured_growth_trainer()?;
     let windows = TokenDataLoader::fineweb_validation_tokens()?;
     let batch = trainer.batch_from_windows(&windows, crate::training::data::VALIDATION_WINDOWS)?;
-    trainer.select_training_depth(8)?;
+    trainer.select_training_depth(8, GrowthMethod::Lidas)?;
     trainer.materialize_evaluation_weights()?;
     let expected = trainer.eval_token_losses(&batch)?;
     assert!(expected.iter().all(|loss| loss.is_finite()));
@@ -221,7 +221,7 @@ fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
     let path = directory.join("model.ckpt");
     let result = (|| -> AppResult {
         trainer.save_model(&path)?;
-        trainer.select_training_depth(12)?;
+        trainer.select_training_depth(12, GrowthMethod::Lidas)?;
         assert_eq!(trainer.active_depth(), 12);
         trainer.load_model(&path)?;
         assert_eq!(trainer.layer_layout(), super::LayerLayout::grown(8));

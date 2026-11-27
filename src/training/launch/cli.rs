@@ -2,6 +2,7 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use clap::Parser;
+use gpt2_nvfp4::depth_growth::GrowthMethod;
 
 use super::config::TrainConfig;
 
@@ -74,6 +75,10 @@ pub(super) struct TrainArgs {
     #[arg(long, conflicts_with = "checkpoint_action")]
     depth_growth: bool,
 
+    /// Train with MIDAS whole-block growth and the same Prop-1 attempt budget.
+    #[arg(long, conflicts_with_all = ["checkpoint_action", "depth_growth"])]
+    midas_depth_growth: bool,
+
     /// Training-time ceiling in seconds; overrides TRAIN_MAX_SECONDS.
     #[arg(long, value_parser = positive_seconds)]
     max_seconds: Option<f64>,
@@ -141,7 +146,11 @@ pub(super) struct TrainArgs {
 impl TrainArgs {
     pub(super) fn config(&self) -> TrainConfig {
         let mut config = TrainConfig::from_env();
-        config.depth_growth = self.depth_growth;
+        config.depth_growth = if self.midas_depth_growth {
+            Some(GrowthMethod::Midas)
+        } else {
+            self.depth_growth.then_some(GrowthMethod::Lidas)
+        };
         if self.latent_feedback {
             config.latent_feedback = true;
         }
@@ -189,12 +198,21 @@ mod depth_growth_cli_tests {
     #[test]
     fn depth_growth_is_opt_in_and_excludes_checkpoint_actions() {
         let base = TrainArgs::try_parse_from(["rust-kernels"]).unwrap();
-        assert!(!base.config().depth_growth);
-        let growth = TrainArgs::try_parse_from(["rust-kernels", "--depth-growth", "--steps", "20000"]).unwrap();
-        assert!(growth.config().depth_growth);
-        assert_eq!(growth.config().step_cap, 20_000);
+        assert_eq!(base.config().depth_growth, None);
+        for (flag, method) in [
+            ("--depth-growth", GrowthMethod::Lidas),
+            ("--midas-depth-growth", GrowthMethod::Midas),
+        ] {
+            let growth =
+                TrainArgs::try_parse_from(["rust-kernels", flag, "--steps", "20000"]).unwrap();
+            assert_eq!(growth.config().depth_growth, Some(method));
+            assert_eq!(growth.config().step_cap, 20_000);
+            assert!(TrainArgs::try_parse_from([
+                "rust-kernels", flag, "--inspect-model", "model.ckpt",
+            ]).is_err());
+        }
         assert!(TrainArgs::try_parse_from([
-            "rust-kernels", "--depth-growth", "--inspect-model", "model.ckpt",
+            "rust-kernels", "--depth-growth", "--midas-depth-growth",
         ]).is_err());
     }
 }

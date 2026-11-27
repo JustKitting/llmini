@@ -471,8 +471,12 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
         gpt2_nvfp4::canon_ac_enabled(),
     );
     push_info(&mut info, "step_cap", config.step_cap);
-    if config.depth_growth {
-        push_info(&mut info, "depth_growth", "lidas_prop1_full_depth_tail_15pct");
+    if let Some(method) = config.depth_growth {
+        let policy = match method {
+            gpt2_nvfp4::depth_growth::GrowthMethod::Lidas => "lidas_prop1_full_depth_tail_15pct",
+            gpt2_nvfp4::depth_growth::GrowthMethod::Midas => "midas_prop1_full_depth_tail_15pct",
+        };
+        push_info(&mut info, "depth_growth", policy);
     }
     push_info(&mut info, "log_interval", config.log_interval);
     push_info(&mut info, "max_seconds", config.max_seconds);

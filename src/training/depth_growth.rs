@@ -1,6 +1,6 @@
 use gpt2_nvfp4::{
     GPT2_N_LAYER,
-    depth_growth::{GrowthTransition, LayerLayout},
+    depth_growth::{GrowthMethod, GrowthTransition, LayerLayout},
 };
 
 use super::{
@@ -23,7 +23,11 @@ impl Trainer {
 
     /// Growth is monotone from the initialized prefix. The same
     /// trainer keeps its applied update, running history, averaging and RNG.
-    pub(in crate::training) fn select_training_depth(&mut self, depth: usize) -> AppResult {
+    pub(in crate::training) fn select_training_depth(
+        &mut self,
+        depth: usize,
+        method: GrowthMethod,
+    ) -> AppResult {
         self.ensure_ready()?;
         let previous = self.active_depth();
         if depth == previous {
@@ -36,7 +40,7 @@ impl Trainer {
             return Err("growth depth exceeds the allocated model".into());
         }
         let transition =
-            GrowthTransition::new(previous, depth).ok_or("invalid native depth transition")?;
+            GrowthTransition::new(previous, depth, method).ok_or("invalid native depth transition")?;
 
         let stream = self.runtime.stream.as_ref();
         stream.synchronize()?;

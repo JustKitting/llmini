@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use gpt2_nvfp4::depth_growth::{GrowthMethod, GrowthPlan};
+
 use super::super::SamplingConfig;
 pub(in crate::training) use crate::training::env::{env_bool, env_nonempty};
 use crate::training::env::{env_f32, env_f64, env_u64, env_usize};
@@ -13,7 +15,7 @@ const DEFAULT_SHAKESPEARE_PROMPT: &str = "KING:";
 
 #[derive(Clone, Copy)]
 pub(in crate::training) struct TrainConfig {
-    pub(in crate::training) depth_growth: bool,
+    pub(in crate::training) depth_growth: Option<GrowthMethod>,
     pub(in crate::training) seed: u64,
     pub(in crate::training) latent_feedback: bool,
     pub(in crate::training) mhc: bool,
@@ -29,7 +31,7 @@ pub(in crate::training) struct TrainConfig {
 impl TrainConfig {
     pub(super) fn from_env() -> Self {
         Self {
-            depth_growth: false,
+            depth_growth: None,
             seed: env_u64("TRAIN_SEED").unwrap_or(DEFAULT_SEED),
             latent_feedback: env_bool("TRAIN_LATENT_FEEDBACK").unwrap_or(false),
             mhc: super::super::mhc::enabled(),
@@ -47,19 +49,16 @@ impl TrainConfig {
 
     pub(in crate::training) fn growth_plan(
         &self,
-    ) -> crate::AppResult<Option<gpt2_nvfp4::depth_growth::GrowthPlan>> {
-        if !self.depth_growth {
+    ) -> crate::AppResult<Option<(GrowthPlan, GrowthMethod)>> {
+        let Some(method) = self.depth_growth else {
             return Ok(None);
-        }
-        let plan = gpt2_nvfp4::depth_growth::GrowthPlan::new(
-            gpt2_nvfp4::GPT2_N_LAYER,
-            self.step_cap,
-        )
-        .ok_or("depth growth requires a multiple-of-four final depth and attempts at every stage")?;
+        };
+        let plan = GrowthPlan::new(gpt2_nvfp4::GPT2_N_LAYER, self.step_cap)
+            .ok_or("depth growth requires a multiple-of-four final depth and attempts at every stage")?;
         if load_model_path().is_some() {
             return Err("depth growth requires a fresh live optimizer; model-only checkpoints are not continuations".into());
         }
-        Ok(Some(plan))
+        Ok(Some((plan, method)))
     }
 }
 
