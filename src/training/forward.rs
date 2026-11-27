@@ -151,6 +151,9 @@ impl Trainer {
             logits: &mut buffers.logits,
             tape: readout.then(|| buffers.tape.tape()),
         };
+        // The tokens and Engram weights are fixed across passes of this batch.
+        // Only the contextual gates and their tape depend on the current pass.
+        let lookup_tokens = (!apply_feedback).then_some(&batch.tokens);
         let mut hook = |index: usize,
                         hidden: &mut gpt2_nvfp4::HiddenStateDevice<'_>|
          -> Result<(), cuda_core::DriverError> {
@@ -167,13 +170,13 @@ impl Trainer {
                         index,
                         runtime,
                         w,
-                        &batch.tokens,
+                        lookup_tokens,
                         &mut m.current,
                         hidden.row_count,
                         hidden.seq_len,
                     )?;
                 } else {
-                    e.forward_at(index, runtime, w, &batch.tokens, hidden)?;
+                    e.forward_at(index, runtime, w, lookup_tokens, hidden)?;
                 }
             }
             if index == gpt2_nvfp4::GPT2_N_LAYER && !readout {

@@ -75,6 +75,80 @@ fn native_engram_full_quantized_forward_matches_independent_oracle() -> AppResul
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "compares reused and recomputed Engram projections at the full native LoRM shape"]
+fn native_engram_reused_lookup_matches_recomputation() -> AppResult {
+    let r = Runtime::new()?;
+    let s = r.stream.as_ref();
+    let seq = GPT2_SEQ_LEN as u32;
+    let n = (GPT2_BATCH_SIZE * GPT2_SEQ_LEN) as u32;
+    let ids = (0..n)
+        .map(|index| {
+            if index.is_multiple_of(seq) {
+                llama2_tokenizer::BOS_TOKEN
+            } else {
+                16 + index * 137 % 30_000
+            }
+        })
+        .collect::<Vec<_>>();
+    let tokens = DeviceBuffer::from_host(s, &ids)?;
+    for config in Config::multistream_with_table_budget(Some(500_000_000))? {
+        let layer = config.layer;
+        let len = n as usize * GPT2_N_EMBD * config.streams();
+        let weights = Weights::new_with_config(&r, config)?;
+        let mut model = Engram::new(&r, &weights)?;
+        let input = (0..len)
+            .map(|i| ((i % 127) as f32 - 64.0) * 0.0078125)
+            .collect::<Vec<_>>();
+        let second_pass = DeviceBuffer::from_host(s, &input)?;
+        let mut residual = DeviceBuffer::zeroed(s, len)?;
+        model.forward_streams(&r, &weights, Some(&tokens), &mut residual, n, seq)?;
+        copy(s, &second_pass, &mut residual, len)?;
+        model.forward_streams(&r, &weights, None, &mut residual, n, seq)?;
+        let reused = residual.to_host_vec(s)?;
+        copy(s, &second_pass, &mut residual, len)?;
+        model.forward_streams(&r, &weights, Some(&tokens), &mut residual, n, seq)?;
+        let rebuilt = residual.to_host_vec(s)?;
+        assert!(
+            rebuilt
+                .iter()
+                .zip(&input)
+                .any(|(after, before)| after != before)
+        );
+        let mismatch = rebuilt
+            .iter()
+            .zip(&reused)
+            .position(|(&a, &b)| a.to_bits() != b.to_bits());
+        assert_eq!(mismatch, None, "Engram at block {layer}");
+        drop((rebuilt, reused, input));
+        println!("engram_lookup_reuse_bit_exact layer={layer} rows={n} values={len}");
+
+        let start = s.context().new_event(Some(0))?;
+        let stop = s.context().new_event(Some(0))?;
+        let mut time = |tokens| -> AppResult<f32> {
+            copy(s, &second_pass, &mut residual, len)?;
+            start.record(s)?;
+            model.forward_streams(&r, &weights, tokens, &mut residual, n, seq)?;
+            stop.record(s)?;
+            stop.synchronize()?;
+            Ok(start.elapsed_ms(&stop)?)
+        };
+        for round in 0..8 {
+            let (rebuilt_ms, reused_ms) = if round % 2 == 0 {
+                (time(Some(&tokens))?, time(None)?)
+            } else {
+                let reused_ms = time(None)?;
+                (time(Some(&tokens))?, reused_ms)
+            };
+            println!(
+                "engram_lookup layer={layer} round={round} rebuilt_ms={rebuilt_ms:.6} reused_ms={reused_ms:.6}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_layer(cfg: Config) -> AppResult {
     assert_eq!(
         (GPT2_BATCH_SIZE, GPT2_SEQ_LEN, GPT2_N_EMBD),
@@ -141,7 +215,7 @@ fn check_layer(cfg: Config) -> AppResult {
     e.forward(
         &r,
         &w,
-        &td,
+        Some(&td),
         &mut HiddenStateDevice {
             stream: s,
             batch_size: GPT2_BATCH_SIZE as u32,
