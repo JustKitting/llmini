@@ -16,7 +16,7 @@ pub(super) const RELU2_VALUES_PER_BLOCK: u32 = 8 * RELU2_THREADS_PER_BLOCK;
 const RELU2_WARPS_PER_BLOCK: usize = (RELU2_THREADS_PER_BLOCK / 32) as usize;
 pub(super) const BLOCK_TOPK_TILE: u32 = 128;
 pub(super) const BLOCK_TOPK_FEATURE_TILES: u32 = super::config::FEATURE_TILES;
-pub(super) const BLOCK_TOPK_TOKEN_TILES: u32 = 128;
+pub(super) const BLOCK_TOPK_TOKEN_TILES_PER_GROUP: u32 = 128;
 pub(super) const BLOCK_TOPK_ACTIVE_FEATURE_TILES: u32 = super::config::ACTIVE_FEATURE_TILES;
 pub(super) const BLOCK_TOPK_SCORE_THREADS: u32 = 256;
 pub(super) const BLOCK_TOPK_MASK_THREADS: u32 = 1024;
@@ -225,14 +225,17 @@ mod module {
         feature_tiles: u32,
         active_feature_tiles: u32,
     ) {
-        static mut TOKEN_MASKS: SharedArray<u64, { BLOCK_TOPK_TOKEN_TILES as usize }> =
+        static mut TOKEN_MASKS: SharedArray<u64, { BLOCK_TOPK_TOKEN_TILES_PER_GROUP as usize }> =
             SharedArray::UNINIT;
 
         let thread_id = thread::threadIdx_x();
         let lane = warp::lane_id();
         let warp_in_block = thread_id / 32;
-        let mut token_tile = warp_in_block;
-        while token_tile < token_tiles {
+        let group_start = thread::blockIdx_x() * BLOCK_TOPK_TOKEN_TILES_PER_GROUP;
+        let group_tiles = (token_tiles - group_start).min(BLOCK_TOPK_TOKEN_TILES_PER_GROUP);
+        let mut local_tile = warp_in_block;
+        while local_tile < group_tiles {
+            let token_tile = group_start + local_tile;
             let score_base = token_tile * feature_tiles;
             let low_feature = lane;
             let high_feature = lane + 32;
@@ -275,21 +278,22 @@ mod module {
             if lane == 0 {
                 let mask = low_mask as u64 | ((high_mask as u64) << 32);
                 unsafe {
-                    TOKEN_MASKS[token_tile as usize] = mask;
+                    TOKEN_MASKS[local_tile as usize] = mask;
                     *masks.get_unchecked_mut(token_tile as usize) = mask;
                 }
             }
-            token_tile += BLOCK_TOPK_MASK_WARPS;
+            local_tile += BLOCK_TOPK_MASK_WARPS;
         }
 
         thread::sync_threads();
 
         let words = token_tiles.div_ceil(64);
-        if thread_id < feature_tiles * words {
-            let feature = thread_id / words;
-            let word = thread_id % words;
+        let group_words = group_tiles.div_ceil(64);
+        if thread_id < feature_tiles * group_words {
+            let feature = thread_id / group_words;
+            let word = thread_id % group_words;
             let start = word * 64;
-            let end = (start + 64).min(token_tiles);
+            let end = (start + 64).min(group_tiles);
             let mut feature_mask = 0_u64;
             let mut token = start;
             while token < end {
@@ -299,8 +303,9 @@ mod module {
                 }
                 token += 1;
             }
+            let feature_word = feature * words + group_start / 64 + word;
             unsafe {
-                *masks.get_unchecked_mut((token_tiles + thread_id) as usize) = feature_mask;
+                *masks.get_unchecked_mut((token_tiles + feature_word) as usize) = feature_mask;
             }
         }
     }

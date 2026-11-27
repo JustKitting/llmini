@@ -125,7 +125,6 @@ impl<'a> Nvfp4GemmRoute<'a> {
     fn is_valid_for(self, m: u32, k: u32, n: u32) -> bool {
         if self.token_tiles == 0
             || self.feature_tiles == 0
-            || self.token_tiles > 128
             || self.feature_tiles > u64::BITS
             || self.active_tiles == 0
             || self.active_tiles > self.feature_tiles

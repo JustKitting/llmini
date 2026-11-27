@@ -291,24 +291,59 @@ fn token_feature_mask(tile: CtaTile, params: Nvfp4GemmParams) -> u64 {
     route_mask(params, tile.row_base / TILE_M)
 }
 
-#[derive(Clone,Copy)]
-struct RouteBits {low:u64,high:u64}
+#[derive(Clone, Copy)]
+struct RouteBits {
+    low: u64,
+    high: u64,
+    next_word: u32,
+    end_word: u32,
+    high_tile_base: u32,
+}
+
 impl RouteBits {
-    #[inline(always)] fn any(self)->bool {self.low!=0||self.high!=0}
-    #[inline(always)] fn count(self)->u32 {self.low.count_ones()+self.high.count_ones()}
-    #[inline(always)] fn take_first(&mut self)->u32 {
-        if self.low!=0 {
-            let bit=self.low.trailing_zeros();self.low&=self.low.wrapping_sub(1);bit
-        }else{
-            let bit=self.high.trailing_zeros();self.high&=self.high.wrapping_sub(1);64+bit
+    const fn prefix(low: u64, high: u64) -> Self {
+        Self { low, high, next_word: 0, end_word: 0, high_tile_base: 64 }
+    }
+
+    #[inline(always)]
+    fn count(self, params: Nvfp4GemmParams) -> u32 {
+        let mut count = self.low.count_ones() + self.high.count_ones();
+        for word in self.next_word..self.end_word {
+            count += route_mask(params, word).count_ones();
         }
+        count
+    }
+
+    #[inline(always)]
+    fn take_first(&mut self, params: Nvfp4GemmParams) -> u32 {
+        if self.low != 0 {
+            let bit = self.low.trailing_zeros();
+            self.low &= self.low.wrapping_sub(1);
+            return bit;
+        }
+        while self.high == 0 && self.next_word < self.end_word {
+            self.high = route_mask(params, self.next_word);
+            self.next_word += 1;
+            self.high_tile_base += 64;
+        }
+        let bit = self.high.trailing_zeros();
+        self.high &= self.high.wrapping_sub(1);
+        self.high_tile_base + bit
     }
 }
+
 #[inline(always)]
-fn feature_token_mask(feature_tile:u32,params:Nvfp4GemmParams)->RouteBits {
-    let words=params.route_token_tiles.div_ceil(64);
-    let base=params.route_token_tiles+feature_tile*words;
-    RouteBits {low:route_mask(params,base),high:if words>1{route_mask(params,base+1)}else{0}}
+fn feature_token_mask(feature_tile: u32, params: Nvfp4GemmParams) -> RouteBits {
+    let words = params.route_token_tiles.div_ceil(64);
+    let base = params.route_token_tiles + feature_tile * words;
+    let low = route_mask(params, base);
+    let high = if words > 1 { route_mask(params, base + 1) } else { 0 };
+    let mut bits = RouteBits::prefix(low, high);
+    if words > 2 {
+        bits.next_word = base + 2;
+        bits.end_word = base + words;
+    }
+    bits
 }
 
 #[inline(always)]
@@ -318,20 +353,35 @@ fn routed_output_tile_active(tile: CtaTile, params: Nvfp4GemmParams) -> bool {
             let feature_tile = tile.col_base / SCALE_MN_BLOCK;
             token_feature_mask(tile, params) & (1_u64 << feature_tile) != 0
         }
-        ROUTE_FEATURE_M_TOKEN_K => feature_token_mask(tile.row_base / TILE_M, params).any(),
-        ROUTE_FEATURE_N_TOKEN_K => feature_token_mask(tile.col_base / SCALE_MN_BLOCK, params).any(),
+        ROUTE_FEATURE_M_TOKEN_K | ROUTE_FEATURE_N_TOKEN_K => {
+            let bits = routed_k_mask(tile, params);
+            if bits.low != 0 || bits.high != 0 {
+                return true;
+            }
+            for word in bits.next_word..bits.end_word {
+                if route_mask(params, word) != 0 {
+                    return true;
+                }
+            }
+            false
+        }
         _ => true,
     }
 }
 
 #[inline(always)]
-fn routed_k_tile_count(tile: CtaTile, params: Nvfp4GemmParams) -> u32 {
+fn routed_k_tile_count(tile: CtaTile, params: Nvfp4GemmParams, mask: RouteBits) -> u32 {
     match params.route_mode {
-        ROUTE_TOKEN_M_FEATURE_K => params.route_active_tiles,
-        ROUTE_FEATURE_M_TOKEN_K => feature_token_mask(tile.row_base / TILE_M, params).count(),
-        ROUTE_FEATURE_N_TOKEN_K => {
-            feature_token_mask(tile.col_base / SCALE_MN_BLOCK, params).count()
+        ROUTE_TOKEN_M_FEATURE_N => {
+            let feature = tile.col_base / SCALE_MN_BLOCK;
+            if token_feature_mask(tile, params) & (1_u64 << feature) != 0 {
+                params.input_dim / TILE_K
+            } else {
+                0
+            }
         }
+        ROUTE_TOKEN_M_FEATURE_K => params.route_active_tiles,
+        ROUTE_FEATURE_M_TOKEN_K | ROUTE_FEATURE_N_TOKEN_K => mask.count(params),
         _ => params.input_dim / TILE_K,
     }
 }
@@ -339,10 +389,10 @@ fn routed_k_tile_count(tile: CtaTile, params: Nvfp4GemmParams) -> u32 {
 #[inline(always)]
 fn routed_k_mask(tile: CtaTile, params: Nvfp4GemmParams) -> RouteBits {
     match params.route_mode {
-        ROUTE_TOKEN_M_FEATURE_K => RouteBits{low:token_feature_mask(tile,params),high:0},
+        ROUTE_TOKEN_M_FEATURE_K => RouteBits::prefix(token_feature_mask(tile, params), 0),
         ROUTE_FEATURE_M_TOKEN_K => feature_token_mask(tile.row_base / TILE_M, params),
         ROUTE_FEATURE_N_TOKEN_K => feature_token_mask(tile.col_base / SCALE_MN_BLOCK, params),
-        _ => RouteBits{low:0,high:0},
+        _ => RouteBits::prefix(0, 0),
     }
 }
 
@@ -2348,15 +2398,15 @@ macro_rules! run_tma_nvfp4_full_tile_shape_body {
         const PIPE_STAGES:u32=if INLINE_PRODUCER{2}else{TMA_PIPELINE_STAGES};
         const A_STAGE:usize=if SCALE_MODE!=0{288}else{A_SCALES};
         const B_STAGE:usize=if SCALE_MODE!=0{288}else{B_SCALES};
-        let k_tile_count = if routed_output_tile_active(tile, params) { routed_k_tile_count(tile, params) } else { 0 };
-        let mut remaining_k=routed_k_mask(tile,params);
+        let mut remaining_k = routed_k_mask(tile, params);
+        let k_tile_count = routed_k_tile_count(tile, params, remaining_k);
         macro_rules! issue_stage {
             ($kt:expr) => {{
                 let kt = $kt;
                 let stage = kt%PIPE_STAGES;
                 let k_base=if params.route_mode==ROUTE_TOKEN_M_FEATURE_K
                     ||params.route_mode==ROUTE_FEATURE_M_TOKEN_K||params.route_mode==ROUTE_FEATURE_N_TOKEN_K{
-                    let selected=remaining_k.take_first();
+                    let selected=remaining_k.take_first(params);
                     selected*TILE_K
                 }else{kt*TILE_K};
                 if SCALE_MODE != 0 {

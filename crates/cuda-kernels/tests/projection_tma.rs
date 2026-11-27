@@ -129,17 +129,27 @@ fn mlp_block_topk_route_uses_only_prior_sequence_context_and_transposes_exact_ti
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
 fn mlp_block_topk_route_batch8_preserves_upper_half_and_causality() -> Result<(), Box<dyn Error>> {
+    check_mlp_route_mask_words(128)
+}
+
+#[ignore = "requires generated sm_120a PTX"]
+#[test]
+fn mlp_block_topk_route_writes_the_partial_third_word() -> Result<(), Box<dyn Error>> {
+    check_mlp_route_mask_words(144)
+}
+
+fn check_mlp_route_mask_words(token_tiles: usize) -> Result<(), Box<dyn Error>> {
     const TILE: usize = 128;
-    const TOKEN_TILES: usize = 128;
     const FEATURE_TILES: usize = 64;
     const ACTIVE_FEATURE_TILES: usize = 48;
-    const TOKENS: usize = TILE * TOKEN_TILES;
+    let tokens = TILE * token_tiles;
+    let words = token_tiles.div_ceil(64);
     const FEATURES: usize = TILE * FEATURE_TILES;
-    const ELEMENTS: usize = TOKENS * FEATURES;
+    let elements = tokens * FEATURES;
 
     let (_, stream, ptx) = common::cuda_test_context()?;
     let module = MlpModule::from_module(ptx)?;
-    let mut bytes = vec![0_u8; ELEMENTS / 2];
+    let mut bytes = vec![0_u8; elements / 2];
     for (row_index, row) in bytes.chunks_exact_mut(FEATURES / 2).enumerate() {
         let token_tile = row_index / TILE;
         for feature_tile in 0..FEATURE_TILES {
@@ -150,7 +160,7 @@ fn mlp_block_topk_route_batch8_preserves_upper_half_and_causality() -> Result<()
         }
     }
     let bytes = DeviceBuffer::from_host(&stream, &bytes)?;
-    let logical_scales: Vec<u8> = (0..ELEMENTS / 16)
+    let logical_scales: Vec<u8> = (0..elements / 16)
         .map(|i| {
             let row = i / (FEATURES / 16);
             let group = i % (FEATURES / 16);
@@ -159,26 +169,26 @@ fn mlp_block_topk_route_batch8_preserves_upper_half_and_causality() -> Result<()
         .collect();
     let scales = DeviceBuffer::from_host(
         &stream,
-        &common::encode_csf_scales(&logical_scales, TOKENS, FEATURES),
+        &common::encode_csf_scales(&logical_scales, tokens, FEATURES),
     )?;
-    let globals: Vec<f32> = (0..TOKENS).map(|r| 1.0 + (r % 7) as f32 * 0.25).collect();
+    let globals: Vec<f32> = (0..tokens).map(|r| 1.0 + (r % 7) as f32 * 0.25).collect();
     let global_scales = DeviceBuffer::from_host(&stream, &globals)?;
-    let mut scores = DeviceBuffer::<f32>::zeroed(&stream, TOKEN_TILES * FEATURE_TILES)?;
-    let mut masks = DeviceBuffer::<u64>::zeroed(&stream, TOKEN_TILES + FEATURE_TILES * 2)?;
+    let mut scores = DeviceBuffer::<f32>::zeroed(&stream, token_tiles * FEATURE_TILES)?;
+    let mut masks = DeviceBuffer::<u64>::zeroed(&stream, token_tiles + FEATURE_TILES * words)?;
 
     module.block_topk_route(MlpBlockTopKRouteArgs {
         stream: &stream,
         activation: Nvfp4RowwiseDeviceTensor::new(&bytes, &scales, &global_scales),
         scores: &mut scores,
         masks: &mut masks,
-        token_count: TOKENS as u32,
+        token_count: tokens as u32,
         seq_len: 2048,
         feature_count: FEATURES as u32,
     })?;
 
     let scores = scores.to_host_vec(&stream)?;
     let masks = masks.to_host_vec(&stream)?;
-    let expected_scores: Vec<f32> = (0..TOKEN_TILES * FEATURE_TILES)
+    let expected_scores: Vec<f32> = (0..token_tiles * FEATURE_TILES)
         .map(|i| {
             let t = i / FEATURE_TILES;
             let f = i % FEATURE_TILES;
@@ -201,8 +211,8 @@ fn mlp_block_topk_route_batch8_preserves_upper_half_and_causality() -> Result<()
         scores, expected_scores,
         "compressed scales changed route scores"
     );
-    let mut expected_masks = vec![0_u64; TOKEN_TILES + FEATURE_TILES * 2];
-    for token_tile in 0..TOKEN_TILES {
+    let mut expected_masks = vec![0_u64; token_tiles + FEATURE_TILES * words];
+    for token_tile in 0..token_tiles {
         let score_base = token_tile * FEATURE_TILES;
         let mut ranked_features: Vec<_> = (0..FEATURE_TILES).collect();
         ranked_features.sort_unstable_by(|left, right| {
@@ -212,7 +222,7 @@ fn mlp_block_topk_route_batch8_preserves_upper_half_and_causality() -> Result<()
         });
         for feature_tile in ranked_features[..ACTIVE_FEATURE_TILES].iter().copied() {
             expected_masks[token_tile] |= 1_u64 << feature_tile;
-            expected_masks[TOKEN_TILES + feature_tile * 2 + token_tile / 64] |=
+            expected_masks[token_tiles + feature_tile * words + token_tile / 64] |=
                 1_u64 << (token_tile % 64);
         }
     }
@@ -268,35 +278,46 @@ fn tma_feature_routes_use_transposed_popcount_and_zero_empty_tiles() -> Result<(
 
 // Only selected K tiles contain nonzero values. Dense CUDA output is therefore
 // an independent reference for each routed backward orientation, including the
-// 63/64 word boundary and last tile of a physical batch of eight sequences.
+// 63/64 and 127/128 word boundaries and the final packed-H-Net tile.
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
 fn tma_feature_routes_consume_batch8_upper_token_word() -> Result<(), Box<dyn Error>> {
-    const K: usize = 128 * 128;
-    for selected in [63_usize, 64, 127] {
+    check_tma_feature_routes(&[(128, 63), (128, 64), (128, 127)])
+}
+
+#[ignore = "requires generated sm_120a PTX"]
+#[test]
+fn tma_feature_routes_consume_words_above_128_tiles() -> Result<(), Box<dyn Error>> {
+    check_tma_feature_routes(&[(144, 128), (744, 743)])
+}
+
+fn check_tma_feature_routes(cases: &[(u32, usize)]) -> Result<(), Box<dyn Error>> {
+    for &(token_tiles, selected) in cases {
+        let k = token_tiles as usize * TILE_K as usize;
+        let words = token_tiles.div_ceil(64) as usize;
         for feature_on_m in [false, true] {
             let (rows, n) = if feature_on_m { (256, 128) } else { (128, 256) };
-            let mut fixture = Fixture::new(rows, K, n)?;
+            let mut fixture = Fixture::new(rows, k, n)?;
             let sparse = |count: usize| {
-                let mut bytes = vec![0_u8; count * K / 2];
-                for row in bytes.chunks_exact_mut(K / 2) {
+                let mut bytes = vec![0_u8; count * k / 2];
+                for row in bytes.chunks_exact_mut(k / 2) {
                     row[selected * 64..selected * 64 + 64].fill(0x22);
                 }
                 bytes
             };
             fixture.input_bytes = DeviceBuffer::from_host(&fixture.stream, &sparse(rows))?;
             fixture.weight_bytes = DeviceBuffer::from_host(&fixture.stream, &sparse(n))?;
-            let mut masks = vec![0_u64; 128 + 2 * 2];
+            let mut masks = vec![0_u64; token_tiles as usize + 2 * words];
             masks[selected] = 1;
-            masks[128 + selected / 64] = 1_u64 << (selected % 64);
+            masks[token_tiles as usize + selected / 64] = 1_u64 << (selected % 64);
             let masks = DeviceBuffer::from_host(&fixture.stream, &masks)?;
             let mut dense = DeviceBuffer::<f32>::zeroed(&fixture.stream, rows * n)?;
             let mut routed = DeviceBuffer::<f32>::zeroed(&fixture.stream, rows * n)?;
             fixture.tma_rowwise_exact(&mut dense, None)?;
             let route = if feature_on_m {
-                Nvfp4GemmRoute::feature_m_token_k(&masks, 128, 2, 1)
+                Nvfp4GemmRoute::feature_m_token_k(&masks, token_tiles, 2, 1)
             } else {
-                Nvfp4GemmRoute::feature_n_token_k(&masks, 128, 2, 1)
+                Nvfp4GemmRoute::feature_n_token_k(&masks, token_tiles, 2, 1)
             };
             fixture.tma_rowwise_exact(&mut routed, Some(route))?;
             let dense = dense.to_host_vec(&fixture.stream)?;

@@ -238,7 +238,7 @@ impl MlpModule {
         assert_eq!(args.token_count % args.seq_len, 0);
         let token_tiles = args.token_count / kernels::BLOCK_TOPK_TILE;
         let feature_tiles = args.feature_count / kernels::BLOCK_TOPK_TILE;
-        assert!(token_tiles > 0 && token_tiles <= kernels::BLOCK_TOPK_TOKEN_TILES);
+        assert!(token_tiles > 0);
         assert_eq!(feature_tiles, kernels::BLOCK_TOPK_FEATURE_TILES);
         assert!(
             args.scores.len() >= (token_tiles * feature_tiles) as usize,
@@ -265,7 +265,10 @@ impl MlpModule {
         )?;
         self.module.mlp_block_topk_masks_kernel(
             args.stream,
-            launch_config((1, 1, 1), kernels::BLOCK_TOPK_MASK_THREADS),
+            launch_config(
+                (token_tiles.div_ceil(kernels::BLOCK_TOPK_TOKEN_TILES_PER_GROUP), 1, 1),
+                kernels::BLOCK_TOPK_MASK_THREADS,
+            ),
             &*args.scores,
             args.masks,
             token_tiles,
