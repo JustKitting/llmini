@@ -72,8 +72,7 @@ pub(super) fn run(
         &audit_path,
         serde_json::to_string_pretty(&quantization)? + "\n",
     )?;
-    let mut trainer = Trainer::new(0x47505432)?;
-    trainer.load_model(checkpoint)?;
+    let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
     let batch = trainer.batch_from_windows(&validation, super::data::VALIDATION_WINDOWS)?;
     let before = trainer.eval_token_losses(&batch)?;
     let native_ce = before.iter().sum::<f32>() / before.len() as f32;
@@ -171,8 +170,14 @@ pub(super) fn run(
         let mut error = Moments::default();
         let mut exact_error = Moments::default();
         let mut exact_activation = Moments::default();
+        let mut reconstructed_row_means = Moments::default();
+        let mut packed_row_means = Moments::default();
+        let mut native_row_means = Moments::default();
         let mut zero_scales = 0;
         for &row in &rows {
+            let mut reconstructed_row_sum = 0.0;
+            let mut packed_row_sum = 0.0;
+            let mut native_row_sum = 0.0;
             let relu2_shift = if GPT2_ADAPTIVE_RELU2 {
                 pre[row * GPT2_MLP..(row + 1) * GPT2_MLP]
                     .iter()
@@ -217,11 +222,21 @@ pub(super) fn run(
                     activation.add(value);
                     represented.add(quantized);
                     error.add(quantized - value);
+                    reconstructed_row_sum += value;
+                    packed_row_sum += quantized;
                     if let Some(exact) = &exact_last {
-                        exact_activation.add(f64::from(exact[position]));
-                        exact_error.add(quantized - f64::from(exact[position]));
+                        let native = f64::from(exact[position]);
+                        exact_activation.add(native);
+                        exact_error.add(quantized - native);
+                        native_row_sum += native;
                     }
                 }
+            }
+            let width = GPT2_MLP as f64;
+            reconstructed_row_means.add(reconstructed_row_sum / width);
+            packed_row_means.add(packed_row_sum / width);
+            if exact_last.is_some() {
+                native_row_means.add(native_row_sum / width);
             }
         }
         let qkv = block.qkv.to_host_vec(stream)?;
@@ -247,7 +262,8 @@ pub(super) fn run(
             + up_stats.nonfinite
             + activation.nonfinite
             + represented.nonfinite
-            + error.nonfinite;
+            + error.nonfinite
+            + exact_activation.nonfinite;
         let mut layer = json!({"layer": index,
             "attention": if uses_full_attention(index) {"full"} else {"kda"},
             "mlp_kind": gpt2_nvfp4::GPT2_MLP_KIND_NAME,
@@ -258,6 +274,11 @@ pub(super) fn run(
             "activation_reconstructed_from_fp16": (!GPT2_BOUNDED_SWIGLU).then(|| activation.json()),
             "activation_native_fp32": GPT2_BOUNDED_SWIGLU.then(|| activation.json()),
             "activation_nvfp4": represented.json(), "approximate_quantization_error": error.json(),
+            "per_token_feature_means": {
+                "reconstructed_from_fp16": (!GPT2_BOUNDED_SWIGLU).then(|| reconstructed_row_means.json()),
+                "decoded_nvfp4": packed_row_means.json(),
+                "native": exact_last.as_ref().map(|_| native_row_means.json()),
+            },
             "approximate_relative_l2_error": (error.square/activation.square.max(f64::MIN_POSITIVE)).sqrt(),
             "mean_error_over_activation_rms": (error.sum/error.n as f64)/(activation.square/activation.n as f64).sqrt().max(f64::MIN_POSITIVE),
             "zero_local_scale_groups": zero_scales,
@@ -306,7 +327,7 @@ pub(super) fn run(
         "ce_replay_bit_exact": replay_exact, "nonfinite_sampled_values": nonfinite,
         "checkpoint_quantization_audit": audit_path, "layers": layers, "engram": engram,
         "mhc_head": mhc_head,
-        "mlp_kind": if GPT2_BOUNDED_SWIGLU {"bounded-swiglu"} else {"relu2"},
+        "mlp_kind": gpt2_nvfp4::GPT2_MLP_KIND_NAME,
         "mlp_activation_source": if GPT2_BOUNDED_SWIGLU {"exact_native_NVFP4_paired_projection_recomputation_and_native_bounded_activation_all_layers"} else {"rounded_FP16_preactivation_reconstruction_with_original_FP32_final_layer"},
         "limits": "CUDA forward and, for bounded-SwiGLU, exact native paired projection recomputation only. Host decoding and reductions inspect actual values; no CPU training or matrix products. ReLU activation reconstruction uses rounded FP16 preactivation and its error is approximate. Q/K/V norms are from saved pre-mixer tapes, before QK normalization and KDA feature activations. A fixed final-checkpoint sample cannot establish causality for an unsaved earlier state.",
     });
