@@ -20,6 +20,16 @@ const RATIO: RatioObjective = RatioObjective {
     weight: 0.03,
 };
 
+fn backbone_kda_output_gate() -> &'static str {
+    if !gpt2_nvfp4::attention_headwise_gate_enabled() {
+        "disabled"
+    } else if gpt2_nvfp4::GPT2_KDA_RATIONAL_OUTPUT_GATE {
+        "rational"
+    } else {
+        "sigmoid"
+    }
+}
+
 #[derive(Default)]
 struct RoutingCounts {
     outer_inputs: u64,
@@ -79,8 +89,9 @@ pub(in crate::training) fn run(
         HierarchyScratch::new(&trainer.runtime, batch_size, stride, OUTER_WIDTH as u32)?;
     let mut rng = Gpt2Rng::new(config.seed ^ 0x5f4e_4554);
     println!("run_dir={}", output.display());
+    let backbone_gate = backbone_kda_output_gate();
     println!(
-        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} seed={} steps={}",
+        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} seed={} steps={} backbone_kda_output_gate={backbone_gate}",
         training.display(),
         holdout.display(),
         batch_size,
@@ -178,6 +189,7 @@ pub(in crate::training) fn run(
     let report = json!({
         "training_documents": training, "holdout_documents": holdout, "seed": config.seed,
         "batch_size": batch_size, "context_bytes": stride, "routed_context": GPT2_SEQ_LEN,
+        "backbone_kda_output_gate": backbone_gate,
         "encoder_layers": OUTER_LAYERS,
         "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": RATIO.target,
         "ratio_loss_weight": RATIO.weight, "attempts": attempts, "completed_steps": updates,
@@ -240,6 +252,7 @@ pub(in crate::training) fn evaluate(
         "context_bytes": context,
         "routed_context": GPT2_SEQ_LEN,
         "batch_size": GPT2_BATCH_SIZE,
+        "backbone_kda_output_gate": backbone_kda_output_gate(),
         "holdout": metrics,
     });
     let text = serde_json::to_string_pretty(&report)?;
