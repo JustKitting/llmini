@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 default-run = "rust-kernels"
 
+[features]
+attention-cast-probe = ["rust-kernels-cuda/attention-cast-probe"]
+
 [workspace]
 members = [
     "crates/llama2-tokenizer",

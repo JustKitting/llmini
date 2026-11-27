@@ -1,3 +1,5 @@
+#[cfg(feature = "attention-cast-probe")]
+mod cast_probe;
 pub(super) mod full_state_decay;
 mod gather;
 mod kda;

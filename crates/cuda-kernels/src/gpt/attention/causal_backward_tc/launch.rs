@@ -158,6 +158,18 @@ impl AttentionModule {
                     &*scratch.p,
                     &mut *scratch.ds_half,
                 )?;
+                #[cfg(feature = "attention-cast-probe")]
+                if super::cast_probe::enabled() {
+                    super::cast_probe::inspect(
+                        &tc_ctx,
+                        &scratch,
+                        probs_half,
+                        softmax_d,
+                        Some(&*scratch.p),
+                        head_count,
+                        qk_norm_offset / (2 * head_count),
+                    )?;
+                }
                 if selective_attention {
                     assert!(
                         scratch.ds.len() >= packed_selective_scores as usize,
@@ -232,6 +244,18 @@ impl AttentionModule {
                     softmax_d,
                     &mut *scratch.ds_half,
                 )?;
+                #[cfg(feature = "attention-cast-probe")]
+                if super::cast_probe::enabled() {
+                    super::cast_probe::inspect(
+                        &tc_ctx,
+                        &scratch,
+                        probs_half,
+                        softmax_d,
+                        None,
+                        head_count,
+                        qk_norm_offset / (2 * head_count),
+                    )?;
+                }
                 if selective_attention {
                     assert!(
                         scratch.ds.len() >= packed_selective_scores as usize,

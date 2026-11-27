@@ -1,4 +1,5 @@
 #![allow(static_mut_refs)]
+#![cfg_attr(feature = "attention-cast-probe", feature(f16))]
 
 #[path = "gpt/attention/kda_decay_audit.rs"]
 pub mod kda_decay_audit;
