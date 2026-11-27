@@ -236,6 +236,25 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
     );
     assert_eq!(expected_p2, t.eval_token_losses_for_passes(&b, 2)?);
     assert_eq!(expected_p4, t.eval_token_losses_for_passes(&b, 4)?);
+    t.forward_for_passes(&b, 2)?;
+    let stream = t.runtime.stream.as_ref();
+    let mut error = vec![0.0; GPT2_BATCH_SIZE * GPT2_SEQ_LEN * GPT2_N_EMBD];
+    for sequence in 0..GPT2_BATCH_SIZE {
+        let first = sequence * GPT2_SEQ_LEN * GPT2_N_EMBD;
+        error[first] = 128.0 + sequence as f32;
+        error[first + 31] = -32.0;
+    }
+    let input = DeviceBuffer::from_host(stream, &error)?;
+    let f = t.latent_feedback.as_mut().unwrap();
+    f.backward(&t.runtime, &input, GPT2_SEQ_LEN)?;
+    assert!(f.grad.to_host_vec(stream)?.iter().all(|&g| g == 0.0));
+    assert_eq!(
+        input.to_host_vec(stream)?,
+        error,
+        "keep the direct embedding adjoint"
+    );
+    drop(input);
+    drop(error);
     let f = t.latent_feedback.as_ref().unwrap();
     let nan = [f32::NAN];
     unsafe {
@@ -261,11 +280,19 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
 
 #[test]
 fn feedback_pass_sampler_is_deterministic_and_matches_reference_mix() {
-    let count = (0..100000)
-        .filter(|&step| training_passes(0x47505432, step) == 1)
+    let mut next_attempt = 0;
+    let mut replay_attempt = 0;
+    let count = (0..100_000)
+        .map(|_| {
+            let passes = sample_training_passes(0x47505432, &mut next_attempt);
+            assert_eq!(
+                passes,
+                sample_training_passes(0x47505432, &mut replay_attempt)
+            );
+            passes
+        })
+        .filter(|&passes| passes == 1)
         .count();
+    assert_eq!(next_attempt, 100_000);
     assert!((14500..15500).contains(&count), "one-pass count {count}");
-    for step in 0..1000 {
-        assert_eq!(training_passes(7, step), training_passes(7, step));
-    }
 }

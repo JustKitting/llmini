@@ -15,9 +15,7 @@ use gpt2_nvfp4::{
     GPT2_N_EMBD, GPT2_TOKEN_ROWS, Gpt2Rng, HiddenStateDevice, LinearScratch, RowwiseNvfp4Buffers,
 };
 use rust_kernels_cuda::{
-    linear_backward::{
-        LinearBackwardInputTranspose, LinearBackwardMsEdenArgs, LinearBackwardWeightTranspose,
-    },
+    linear_backward::{LinearBackwardInputTranspose, LinearBackwardMsEdenWeightArgs},
     nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors,
     residual::ResidualGradAccumulateArgs,
 };
@@ -25,17 +23,17 @@ use rust_kernels_cuda::{
 pub(in crate::training) struct Feedback {
     pub state: MuonState,
     pub grad: DeviceBuffer<f32>,
-    pub top: DeviceBuffer<f32>,
     pub input: DeviceBuffer<f32>,
     pub input_q: RowwiseNvfp4Buffers,
     pub projected: DeviceBuffer<f32>,
-    pub detached_gradient: DeviceBuffer<f32>,
+    fusion_error: DeviceBuffer<f32>,
     row_amax: DeviceBuffer<f32>,
     tma: TmaNvfp4DeviceScaleDescriptors,
     linear: LinearScratch,
     pub module: rust_kernels_cuda::latent_feedback::kernels::LoadedModule,
     pub active: bool,
     pub n: u32,
+    next_training_attempt: u64,
     rng: Gpt2Rng,
 }
 impl Feedback {
@@ -45,20 +43,20 @@ impl Feedback {
         let Self {
             state: _,
             grad: _,
-            top: _,
             input: _,
             input_q: _,
             projected: _,
-            detached_gradient: _,
+            fusion_error: _,
             row_amax: _,
             tma: _,
             linear: _,
             module: _,
             active,
             n,
+            next_training_attempt,
             rng,
         } = self;
-        serde_json::json!({"active":active,"rows":n,"rng":format!("{rng:?}")})
+        serde_json::json!({"active":active,"rows":n,"next_training_attempt":next_training_attempt,"rng":format!("{rng:?}")})
     }
 
     pub fn new(r: &Runtime, w: &Weights) -> Result<Self, DriverError> {
@@ -77,20 +75,25 @@ impl Feedback {
                 d,
             )?,
             grad: DeviceBuffer::zeroed(s, d * d)?,
-            top: DeviceBuffer::zeroed(s, total)?,
             input: DeviceBuffer::zeroed(s, total)?,
             input_q: RowwiseNvfp4Buffers::gpt2_rows(s, total)?,
             projected: DeviceBuffer::zeroed(s, total)?,
-            detached_gradient: DeviceBuffer::zeroed(s, total)?,
+            fusion_error: DeviceBuffer::zeroed(s, total)?,
             row_amax: DeviceBuffer::zeroed(s, GPT2_TOKEN_ROWS)?,
             tma: TmaNvfp4DeviceScaleDescriptors::new(s)?,
             linear: LinearScratch::new(s, d, d)?,
             module: r.latent_feedback_module()?,
             active: false,
             n: 0,
+            next_training_attempt: 0,
             rng: Gpt2Rng::new(0x4c4f524d6a910735),
         })
     }
+
+    pub(in crate::training) fn next_training_passes(&mut self, seed: u64) -> usize {
+        super::sample_training_passes(seed, &mut self.next_training_attempt)
+    }
+
     pub fn named_gradients(&self) -> Vec<(&str, &DeviceBuffer<f32>)> {
         vec![
             ("latent_feedback.fusion.weight", &self.grad),
@@ -144,6 +147,29 @@ impl Feedback {
         }
         Ok(())
     }
+    pub fn prepare_input(
+        &mut self,
+        r: &Runtime,
+        h: &HiddenStateDevice<'_>,
+    ) -> Result<(), DriverError> {
+        let n = h.row_count;
+        // Normalize the preceding pass's residual while it is still live.
+        self.module.latent_feedback_shifted_rms_kernel(
+            r.stream.as_ref(),
+            LaunchConfig {
+                grid_dim: (n, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            h.residual,
+            &mut self.input,
+            n,
+            GPT2_N_EMBD as u32,
+            h.seq_len,
+            EPSILON,
+        )
+    }
+
     pub fn mix(
         &mut self,
         r: &Runtime,
@@ -153,20 +179,6 @@ impl Feedback {
         let s = r.stream.as_ref();
         let n = h.row_count;
         let d = GPT2_N_EMBD as u32;
-        self.module.latent_feedback_shifted_rms_kernel(
-            s,
-            LaunchConfig {
-                grid_dim: (n, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            },
-            &self.top,
-            &mut self.input,
-            n,
-            d,
-            h.seq_len,
-            EPSILON,
-        )?;
         self.input_q.scratch().quantize_row_amax(
             &r.quant,
             s,
@@ -206,47 +218,60 @@ impl Feedback {
             len: n * d,
         })
     }
-    pub fn capture_top(
-        &mut self,
-        r: &Runtime,
-        h: &HiddenStateDevice<'_>,
-    ) -> Result<(), DriverError> {
-        unsafe {
-            cuda_core::memory::memcpy_dtod_async(
-                self.top.cu_deviceptr(),
-                h.residual.cu_deviceptr(),
-                h.row_count as usize * GPT2_N_EMBD * 4,
-                r.stream.cu_stream(),
-            )
-        }
-    }
     pub fn backward(
         &mut self,
         r: &Runtime,
-        w: &Weights,
         e: &DeviceBuffer<f32>,
+        seq_len: usize,
     ) -> Result<(), DriverError> {
         if !self.active {
             return Ok(());
         }
-        r.linear.backward_ms_eden(LinearBackwardMsEdenArgs {
-            stream: r.stream.as_ref(),
-            quant_module: &r.quant,
-            e,
-            weight_t: LinearBackwardWeightTranspose::Nvfp4(w.weight.device()),
-            input_t: LinearBackwardInputTranspose::RowwiseNvfp4(self.input_q.rowwise()),
-            scratch: self.linear.parts(),
-            dinput: &mut self.detached_gradient,
-            dweight: &mut self.grad,
-            dbias: None,
-            token_count: self.n,
-            input_dim: GPT2_N_EMBD as u32,
-            output_dim: GPT2_N_EMBD as u32,
-            sign_seed: self.rng.next_u32(),
-            scale_seed: self.rng.next_u32(),
-            precomputed_e_amax_chunks: None,
-        })
-        // The computed input derivative belongs to the detached previous pass and is not accumulated.
+        let stream = r.stream.as_ref();
+        let rows = self.n as usize;
+        let row_bytes = GPT2_N_EMBD * size_of::<f32>();
+        if seq_len == 0
+            || !rows.is_multiple_of(seq_len)
+            || e.len() < rows * GPT2_N_EMBD
+            || self.fusion_error.len() < rows * GPT2_N_EMBD
+        {
+            return Err(DriverError(
+                cuda_core::sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE,
+            ));
+        }
+        // The fusion branch is absent at each sequence start. Mask its
+        // upstream errors before MS-EDEN mixes token lanes and derives amax.
+        // The direct embedding residual gradient still uses the original e.
+        unsafe {
+            cuda_core::memory::memcpy_dtod_async(
+                self.fusion_error.cu_deviceptr(),
+                e.cu_deviceptr(),
+                rows * row_bytes,
+                stream.cu_stream(),
+            )?;
+            for row in (0..rows).step_by(seq_len) {
+                cuda_core::memory::memset_d8_async(
+                    self.fusion_error.cu_deviceptr() + (row * row_bytes) as u64,
+                    0,
+                    row_bytes,
+                    stream.cu_stream(),
+                )?;
+            }
+        }
+        r.linear
+            .backward_ms_eden_weight(LinearBackwardMsEdenWeightArgs {
+                stream,
+                quant_module: &r.quant,
+                e: &self.fusion_error,
+                input_t: LinearBackwardInputTranspose::RowwiseNvfp4(self.input_q.rowwise()),
+                scratch: self.linear.parts(),
+                dweight: &mut self.grad,
+                token_count: self.n,
+                input_dim: GPT2_N_EMBD as u32,
+                output_dim: GPT2_N_EMBD as u32,
+                sign_seed: self.rng.next_u32(),
+                scale_seed: self.rng.next_u32(),
+            })
     }
     pub fn materialize_training(
         &mut self,
