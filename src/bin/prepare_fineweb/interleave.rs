@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     num::NonZeroUsize,
@@ -15,6 +15,8 @@ use crate::AppResult;
 
 #[path = "duplicates.rs"]
 pub(super) mod duplicates;
+#[path = "engram_exposure.rs"]
+pub(super) mod engram_exposure;
 #[path = "repetition.rs"]
 pub(super) mod repetition;
 
@@ -64,6 +66,29 @@ impl Shard {
             independent,
         })
     }
+}
+
+fn contiguous_training_shards(source: &Path) -> AppResult<Vec<Shard>> {
+    let root = parent(source).canonicalize()?;
+    let manifest: Manifest = serde_json::from_reader(BufReader::new(File::open(source)?))?;
+    let tokenizer = llama2_tokenizer::TOKENIZER_NAME;
+    if manifest.tokenizer != tokenizer {
+        return Err(format!("training manifest must use {tokenizer}").into());
+    }
+    let mut unique = HashSet::new();
+    let mut shards = Vec::new();
+    for path in &manifest.shards {
+        let path = root.join(path).canonicalize()?;
+        if !unique.insert(path.clone()) {
+            return Err(format!("repeated input shard {}", path.display()).into());
+        }
+        let shard = Shard::read_layout(path)?;
+        if shard.independent {
+            return Err("this audit requires contiguous training shards".into());
+        }
+        shards.push(shard);
+    }
+    Ok(shards)
 }
 
 #[derive(Clone, Copy)]

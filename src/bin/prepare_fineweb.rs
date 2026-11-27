@@ -83,6 +83,21 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Measure how often held-out Engram keys occur in the training prefix.
+    AuditEngramExposure {
+        /// Ordered manifest of contiguous training shards.
+        #[arg(long)]
+        source: PathBuf,
+        /// The same reserved text used for the large FineWeb holdout.
+        #[arg(long)]
+        documents: PathBuf,
+        /// Number of complete training batches to audit.
+        #[arg(long)]
+        steps: NonZeroUsize,
+        /// Write the exposure counts and exact window digest to a new JSON file.
+        #[arg(long)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> AppResult {
@@ -96,6 +111,9 @@ fn main() -> AppResult {
         }
         Some(Command::AuditDuplicates { source, steps, output }) => {
             return interleave::duplicates::audit(&source, steps.get(), &output);
+        }
+        Some(Command::AuditEngramExposure { source, documents, steps, output }) => {
+            return interleave::engram_exposure::audit(&source, &documents, steps.get(), &output);
         }
         None => {}
     }

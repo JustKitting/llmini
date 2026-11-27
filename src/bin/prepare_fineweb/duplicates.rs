@@ -1,16 +1,16 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::{BufReader, BufWriter, Write},
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN};
-use llama2_tokenizer::{BOS_TOKEN, EOS_TOKEN, TOKENIZER_NAME};
+use llama2_tokenizer::{BOS_TOKEN, EOS_TOKEN};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use super::{AppResult, Manifest, Pool, ROW_BYTES, Shard, TOKEN_BYTES, parent};
+use super::{AppResult, Pool, ROW_BYTES, TOKEN_BYTES, contiguous_training_shards};
 
 const PASSAGE_TOKENS: usize = 64;
 const PASSAGE_BYTES: usize = PASSAGE_TOKENS * TOKEN_BYTES;
@@ -78,24 +78,7 @@ impl Passages {
 }
 
 pub(crate) fn audit(source: &Path, steps: usize, output: &Path) -> AppResult {
-    let root = parent(source).canonicalize()?;
-    let manifest: Manifest = serde_json::from_reader(BufReader::new(File::open(source)?))?;
-    if manifest.tokenizer != TOKENIZER_NAME {
-        return Err(format!("training manifest must use {TOKENIZER_NAME}").into());
-    }
-    let mut unique = HashSet::new();
-    let mut shards = Vec::new();
-    for path in &manifest.shards {
-        let path = root.join(path).canonicalize()?;
-        if !unique.insert(path.clone()) {
-            return Err(format!("repeated input shard {}", path.display()).into());
-        }
-        let shard = Shard::read_layout(path)?;
-        if shard.independent {
-            return Err("document auditing requires contiguous training shards".into());
-        }
-        shards.push(shard);
-    }
+    let shards = contiguous_training_shards(source)?;
     let rows = steps
         .checked_mul(GPT2_BATCH_SIZE)
         .ok_or("training row count overflow")?;
