@@ -59,6 +59,7 @@ fn main() {
         format!(
             "pub const TOKENIZER_NAME: &str = {name:?};\n\
              pub const TOKENIZER_ASSET_SUBDIR: &str = {asset_subdir:?};\n\
+             pub const TOKENIZER_BYTES: &[u8] = include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/assets/tokenizers/\", {asset_subdir:?}, \"/tokenizer.json\"));\n\
              pub const TOKENIZER_VOCAB_SIZE: usize = {tokenizer_vocab_size};\n\
              pub const MODEL_VOCAB_SIZE: usize = {model_vocab_size};\n\
              pub const BOS_TOKEN: u32 = {bos_token};\n\
