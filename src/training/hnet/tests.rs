@@ -354,6 +354,7 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     assert!(trainer.buffers.logits.is_empty());
     assert!(trainer.buffers.backward.dlogits.is_empty());
     assert!(trainer.buffers.next_latent.is_none());
+    assert!(trainer.buffers.optimizer_state.token_head.is_none());
     let stream = trainer.runtime.stream.clone();
     let mut parameters = Parameters::new(&mut trainer, 1, 4.0, 92)?;
     let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, 128, OUTER_WIDTH as u32)?;
@@ -459,6 +460,7 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
 
     let mut reopened =
         Trainer::from_hnet_backbone_checkpoint(0x47505432, backbone_checkpoint.as_slice())?;
+    assert!(reopened.buffers.optimizer_state.token_head.is_none());
     drop(backbone_checkpoint);
     let snapshot = Snapshot::read(&reopened.runtime, outer_checkpoint.as_slice(), 1)?;
     assert_eq!(snapshot.byte_context, Some(128));
@@ -593,8 +595,9 @@ fn native_routed_backbone_executes_and_reverses_real_blocks() -> AppResult {
     assert_eq!(trainer.buffers.optimizer_state.step, 0);
     let state = &trainer.buffers.optimizer_state;
     let before_block_affine = state.blocks[0].ln_1.bias.z_master.to_host_vec(&stream)?;
-    let before_final_affine = state.ln_f.weight.z_master.to_host_vec(&stream)?;
-    let before_next_latent_scale = state
+    let head = state.token_head();
+    let before_final_affine = head.final_norm.weight.z_master.to_host_vec(&stream)?;
+    let before_next_latent_scale = head
         .next_latent
         .transition
         .weight_muon
@@ -608,17 +611,18 @@ fn native_routed_backbone_executes_and_reverses_real_blocks() -> AppResult {
     assert!(!update.trace.update_skipped);
     assert!(update.trace.grad_norm.is_finite() && update.trace.grad_norm >= 5.0);
     let state = &trainer.buffers.optimizer_state;
+    let head = state.token_head();
     assert_eq!(state.step, 1);
     assert_ne!(
         state.blocks[0].ln_1.bias.z_master.to_host_vec(&stream)?,
         before_block_affine
     );
     assert_eq!(
-        state.ln_f.weight.z_master.to_host_vec(&stream)?,
+        head.final_norm.weight.z_master.to_host_vec(&stream)?,
         before_final_affine
     );
     assert_eq!(
-        state
+        head
             .next_latent
             .transition
             .weight_muon

@@ -194,6 +194,7 @@ impl Snapshot {
         stream.context().bind_to_thread()?;
         stream.synchronize()?;
         let state = &t.buffers.optimizer_state;
+        let head = state.token_head();
         let w = &t.uploaded;
         let mut r = Reader {
             stream,
@@ -205,19 +206,19 @@ impl Snapshot {
             },
         };
         r.nv("token_embedding", &w.token_embedding)?;
-        match &state.token_embedding {
+        match &head.embedding {
             TokenEmbeddingState::Adam(a) => r.adam("token_embedding", a)?,
             TokenEmbeddingState::Ember(e) => r.ember("token_embedding", e)?,
         }
         r.nv("xsa_alphas", &w.xsa_alphas)?;
         r.adam("xsa_alphas", &state.xsa_alphas)?;
-        r.norm("ln_f", &w.ln_f, &state.ln_f)?;
+        r.norm("ln_f", &w.ln_f, &head.final_norm)?;
         let NextLatState {
             norm,
             input_projection,
             transition,
             output_projection,
-        } = &state.next_latent;
+        } = &head.next_latent;
         r.norm("next_latent.norm", &w.next_latent.norm, norm)?;
         r.linear(
             "next_latent.input_projection",
@@ -322,12 +323,12 @@ impl Snapshot {
             "latent_feedback":t.latent_feedback.as_ref().map(|f|f.integrity_metadata()),
             "engram_rng":t.engram.as_ref().map(|e|e.modules.iter().map(|m|format!("{:?}",m.rng)).collect::<Vec<_>>()),
             "engram_descriptors":w.engram.as_ref().map(|e|e.modules.iter().map(|m|m.cfg.descriptor().iter().map(|v|v.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>()),
-            "embedding_optimizer":if matches!(&state.token_embedding,TokenEmbeddingState::Ember(_)){"Ember"}else{"Adam"},
+            "embedding_optimizer":if matches!(&head.embedding,TokenEmbeddingState::Ember(_)){"Ember"}else{"Adam"},
             "mhc_initialization_version":w.mhc.as_ref().map(|m|m.initialization_version)});
         let has_memory = t.engram.is_some();
         let has_feedback = t.latent_feedback.is_some();
         assert!(t.mhc.is_some() || has_feedback);
-        let ember = matches!(&state.token_embedding, TokenEmbeddingState::Ember(_));
+        let ember = matches!(&head.embedding, TokenEmbeddingState::Ember(_));
         let mut expected = if has_memory {
             [275, 106, 164, 106, 110, 330, 1]
         } else if has_feedback {

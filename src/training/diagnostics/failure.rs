@@ -151,15 +151,16 @@ impl Trainer {
             file: BufWriter::new(File::create(path)?),
         };
         let state = &self.buffers.optimizer_state;
+        let head = state.token_head();
         writeln!(dump.file, "# accepted_optimizer_updates={}", state.step)?;
         writeln!(
             dump.file,
             "name\tcount\tnonfinite\tfirst_bad\tmax_finite_abs\tmax_finite_index\tmax_finite_value\tfinite_rms"
         )?;
-        dump.f32("token_embedding.z", state.token_embedding.z_master())?;
-        dump.f32("token_embedding.x", state.token_embedding.x_master())?;
+        dump.f32("token_embedding.z", head.embedding.z_master())?;
+        dump.f32("token_embedding.x", head.embedding.x_master())?;
         dump.adam("xsa_alphas", &state.xsa_alphas)?;
-        dump.norm("ln_f", &state.ln_f)?;
+        dump.norm("ln_f", &head.final_norm)?;
         for (i, b) in state.blocks.iter().enumerate() {
             let n = format!("blocks.{i}");
             dump.norm(&format!("{n}.ln_1"), &b.ln_1)?;
@@ -172,7 +173,7 @@ impl Trainer {
             dump.linear(&format!("{n}.mlp_up"), &b.mlp_up)?;
             dump.linear(&format!("{n}.mlp_down"), &b.mlp_down)?;
         }
-        let n = &state.next_latent;
+        let n = &head.next_latent;
         dump.norm("next_latent.norm", &n.norm)?;
         dump.linear("next_latent.input_projection", &n.input_projection)?;
         dump.linear("next_latent.transition", &n.transition)?;

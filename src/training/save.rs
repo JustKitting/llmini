@@ -13,6 +13,9 @@ impl Trainer {
     }
 
     pub fn load_model(&mut self, path: &Path) -> AppResult {
+        if self.buffers.optimizer_state.token_head.is_none() {
+            return Err("load an H-Net backbone with its paired outer checkpoint".into());
+        }
         let stream = self.runtime.stream.as_ref();
         let uploaded =
             if let Some(reload) = crate::checkpoint::prepare_reload(&mut self.uploaded, path)? {
@@ -35,6 +38,7 @@ impl Trainer {
             &self.runtime.decode,
             &self.runtime.optimizer,
             uploaded.as_ref().unwrap_or(&self.uploaded),
+            true,
         )?;
         if let Some(uploaded) = uploaded {
             self.uploaded = uploaded;

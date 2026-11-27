@@ -79,10 +79,11 @@ fn materialize_training_graph(
         state.scheduled_values_valid(),
     );
 
-    if next_latent_grads.is_some() {
+    let token_head = next_latent_grads.map(|_| state.token_head());
+    if let Some(head) = token_head {
         materializer.token_embedding(
             &mut uploaded.token_embedding,
-            &state.token_embedding,
+            &head.embedding,
             &grads.d_lm_head_weight,
         )?;
     }
@@ -93,17 +94,17 @@ fn materialize_training_graph(
             &grads.d_xsa_alphas,
         )?;
     }
-    if let Some(next_latent_grads) = next_latent_grads {
+    if let Some((head, next_latent_grads)) = token_head.zip(next_latent_grads) {
         materialize_layer_norm(
             &mut materializer,
             &mut uploaded.ln_f,
-            &state.ln_f,
+            &head.final_norm,
             &grads.final_norm,
         )?;
         materialize_next_latent(
             &mut materializer,
             &mut uploaded.next_latent,
-            &state.next_latent,
+            &head.next_latent,
             next_latent_grads,
             reuse_muon_amax,
         )?;
@@ -151,19 +152,24 @@ pub(in crate::training) fn materialize_evaluation_weights(
         false,
     );
 
-    materializer.master(
-        &mut uploaded.token_embedding,
-        state.token_embedding.x_master(),
-    )?;
+    if let Some(head) = &state.token_head {
+        materializer.master(&mut uploaded.token_embedding, head.embedding.x_master())?;
+    }
     if gpt2_nvfp4::exclusive_self_attention_enabled() {
         materializer.master(&mut uploaded.xsa_alphas, &state.xsa_alphas.x_master)?;
     }
-    materialize_evaluation_layer_norm(&mut materializer, &mut uploaded.ln_f, &state.ln_f)?;
-    materialize_evaluation_next_latent(
-        &mut materializer,
-        &mut uploaded.next_latent,
-        &state.next_latent,
-    )?;
+    if let Some(head) = &state.token_head {
+        materialize_evaluation_layer_norm(
+            &mut materializer,
+            &mut uploaded.ln_f,
+            &head.final_norm,
+        )?;
+        materialize_evaluation_next_latent(
+            &mut materializer,
+            &mut uploaded.next_latent,
+            &head.next_latent,
+        )?;
+    }
 
     for (block_index, (block, state)) in uploaded
         .blocks

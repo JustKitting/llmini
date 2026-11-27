@@ -29,8 +29,13 @@ pub(super) struct BaseAdamUpdateArgs<'a> {
 }
 
 pub(super) fn update_base_adam(args: BaseAdamUpdateArgs<'_>) -> Result<(), DriverError> {
-    let token_embedding_ms = if args.next_latent_grads.is_some() {
-        match &mut args.state.token_embedding {
+    let mut token = match (args.next_latent_grads, args.state.token_head.as_mut()) {
+        (Some(grads), Some(state)) => Some((grads, state)),
+        (None, _) => None,
+        (Some(_), None) => return Err(DriverError(1)),
+    };
+    let token_embedding_ms = if let Some((_, head)) = token.as_mut() {
+        match &mut head.embedding {
             super::super::optimizer_state::TokenEmbeddingState::Adam(state) => {
                 let mut adam = AdamUpdate::new(
                     args.stream,
@@ -82,12 +87,12 @@ pub(super) fn update_base_adam(args: BaseAdamUpdateArgs<'_>) -> Result<(), Drive
         } else {
             0.0
         };
-        let final_norm_ms = if args.next_latent_grads.is_some() {
+        let final_norm_ms = if let Some((_, head)) = token.as_mut() {
             update_layer_norm_timed(
                 &mut adam,
                 &mut args.uploaded.ln_f,
                 &mut args.grads.final_norm,
-                &mut args.state.ln_f,
+                &mut head.final_norm,
             )?
         } else {
             0.0
@@ -95,7 +100,7 @@ pub(super) fn update_base_adam(args: BaseAdamUpdateArgs<'_>) -> Result<(), Drive
         (xsa_alphas_ms, final_norm_ms)
     };
 
-    let next_latent_ms = if let Some(grads) = args.next_latent_grads {
+    let next_latent_ms = if let Some((grads, head)) = token {
         timed_ms(|| {
             update_next_latent(NextLatUpdateArgs {
                 stream: args.stream,
@@ -103,7 +108,7 @@ pub(super) fn update_base_adam(args: BaseAdamUpdateArgs<'_>) -> Result<(), Drive
                 weights: &mut args.uploaded.next_latent,
                 grads,
                 scratch: args.scratch,
-                state: &mut args.state.next_latent,
+                state: &mut head.next_latent,
                 step: args.step,
                 average_coefficient: args.average_coefficient,
                 grad_scale: args.grad_scale,

@@ -38,7 +38,7 @@ fn native_standalone_feedback_global_rejection_preserves_all_training_state() ->
     let mut t = Trainer::new_feedback(0x47505432)?;
     assert!(t.engram.is_none() && t.mhc.is_none());
     assert!(matches!(
-        &t.buffers.optimizer_state.token_embedding,
+        &t.buffers.optimizer_state.token_head().embedding,
         crate::training::optimizer_state::TokenEmbeddingState::Ember(_)
     ));
     let flat = (0..B * (S + 1))

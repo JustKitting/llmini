@@ -18,14 +18,18 @@ mod components;
 
 pub(in crate::training) use components::{BlockState, LayerNormState, LinearState, NextLatState};
 
+pub(in crate::training) struct TokenHeadState {
+    pub(in crate::training) embedding: TokenEmbeddingState,
+    pub(in crate::training) final_norm: LayerNormState,
+    pub(in crate::training) next_latent: NextLatState,
+}
+
 pub struct OptimizerStateBuffers {
     pub(in crate::training) step: u32,
     pub(in crate::training) schedule_free_weight_sum: f32,
     pub(in crate::training) update_skip: UpdateSkipState,
-    pub(in crate::training) token_embedding: TokenEmbeddingState,
+    pub(in crate::training) token_head: Option<TokenHeadState>,
     pub(in crate::training) xsa_alphas: AdamState,
-    pub(in crate::training) ln_f: LayerNormState,
-    pub(in crate::training) next_latent: NextLatState,
     pub(in crate::training) blocks: [BlockState; GPT2_N_LAYER],
     adam_schedule_amax_ptrs: DeviceBuffer<u64>,
     adam_schedule_amax_count: u32,
@@ -40,19 +44,28 @@ impl OptimizerStateBuffers {
         decode: &Nvfp4DecodeModule,
         optimizer: &OptimizerModule,
         uploaded: &UploadedModel,
+        token_head: bool,
     ) -> Result<Self, DriverError> {
         let init = StateInit::new(stream, decode, optimizer, super::super::symexp_lin::beta());
-        let token_embedding = TokenEmbeddingState::new(init, &uploaded.token_embedding)?;
+        let token_head = token_head
+            .then(|| {
+                Ok::<_, DriverError>(TokenHeadState {
+                    embedding: TokenEmbeddingState::new(init, &uploaded.token_embedding)?,
+                    final_norm: LayerNormState::new(init, &uploaded.ln_f)?,
+                    next_latent: NextLatState::new(init, &uploaded.next_latent)?,
+                })
+            })
+            .transpose()?;
         let xsa_alphas = AdamState::new(init, &uploaded.xsa_alphas)?;
-        let ln_f = LayerNormState::new(init, &uploaded.ln_f)?;
-        let next_latent = NextLatState::new(init, &uploaded.next_latent)?;
         let blocks = block_array(|i| BlockState::new(init, &uploaded.blocks[i], i))?;
 
         let mut adam_schedule_amax_ptrs = Vec::new();
-        token_embedding.push_schedule_amax_ptr(&mut adam_schedule_amax_ptrs);
-        adam_schedule_amax_ptrs.push(xsa_alphas.schedule_amax_ptr());
-        ln_f.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
-        next_latent.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
+        if let Some(head) = &token_head {
+            head.embedding.push_schedule_amax_ptr(&mut adam_schedule_amax_ptrs);
+            adam_schedule_amax_ptrs.push(xsa_alphas.schedule_amax_ptr());
+            head.final_norm.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
+            head.next_latent.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
+        }
         let backbone_start = adam_schedule_amax_ptrs.len();
         for block in &blocks {
             block.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
@@ -71,10 +84,8 @@ impl OptimizerStateBuffers {
             step: 0,
             schedule_free_weight_sum: 0.0,
             update_skip: UpdateSkipState::new(),
-            token_embedding,
+            token_head,
             xsa_alphas,
-            ln_f,
-            next_latent,
             blocks,
             adam_schedule_amax_ptrs,
             adam_schedule_amax_count,
@@ -82,6 +93,12 @@ impl OptimizerStateBuffers {
             training_weight_step: Cell::new(None),
             scheduled_values_valid: Cell::new(false),
         })
+    }
+
+    pub(in crate::training) fn token_head(&self) -> &TokenHeadState {
+        self.token_head
+            .as_ref()
+            .expect("token training requires token-head optimizer state")
     }
 
     pub(in crate::training) fn adam_schedule_amax_table(&self) -> (&DeviceBuffer<u64>, u32) {

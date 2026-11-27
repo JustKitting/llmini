@@ -77,6 +77,7 @@ pub(super) fn rejected_next_latent_output_transform(
 ) -> AppResult<serde_json::Value> {
     let optimizer = &trainer.buffers.optimizer_state;
     let state = &optimizer
+        .token_head()
         .next_latent
         .output_projection
         .weight_muon
@@ -134,24 +135,11 @@ pub(super) fn scale_summary(trainer: &Trainer) -> AppResult<Option<String>> {
         add(&block.mlp_up.weight_muon)?;
         add(&block.mlp_down.weight_muon)?;
     }
-    add(&trainer
-        .buffers
-        .optimizer_state
-        .next_latent
-        .input_projection
-        .weight_muon)?;
-    add(&trainer
-        .buffers
-        .optimizer_state
-        .next_latent
-        .transition
-        .weight_muon)?;
-    add(&trainer
-        .buffers
-        .optimizer_state
-        .next_latent
-        .output_projection
-        .weight_muon)?;
+    if let Some(head) = &trainer.buffers.optimizer_state.token_head {
+        add(&head.next_latent.input_projection.weight_muon)?;
+        add(&head.next_latent.transition.weight_muon)?;
+        add(&head.next_latent.output_projection.weight_muon)?;
+    }
 
     if let Some(engram) = &trainer.engram {
         for state in engram.modules.iter().flat_map(|e| &e.projector_states) {

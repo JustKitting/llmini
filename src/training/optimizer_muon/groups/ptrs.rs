@@ -34,7 +34,7 @@ macro_rules! next_latent_linear_ptrs {
             linear(
                 &uploaded.next_latent.$linear.weight,
                 &grads.$grad,
-                &state.next_latent.$linear.weight_muon,
+                &state.token_head().next_latent.$linear.weight_muon,
             )
         }
     };
