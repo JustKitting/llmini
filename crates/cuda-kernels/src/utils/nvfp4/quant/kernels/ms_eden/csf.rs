@@ -840,11 +840,11 @@ pub(crate) mod module {
     #[launch_bounds(512, 3)]
     pub fn ms_eden_fp32_pair_csf_kernel(
         x: &[f32],
-        mut out: DisjointSlice<u8>,
-        mut scales: DisjointSlice<u8>,
-        mut trans_out: DisjointSlice<u8>,
-        mut trans_scales: DisjointSlice<u8>,
-        mut bias: DisjointSlice<f32>,
+        out: DisjointSlice<u8>,
+        scales: DisjointSlice<u8>,
+        trans_out: DisjointSlice<u8>,
+        trans_scales: DisjointSlice<u8>,
+        bias: DisjointSlice<f32>,
         global: &[f32],
         rows: u32,
         cols: u32,
@@ -860,162 +860,180 @@ pub(crate) mod module {
         static mut CTX: SharedArray<f32, 2> = SharedArray::UNINIT;
         let tile = unsafe { (&mut *(&raw mut TILE)).as_mut_ptr() };
         let staged = unsafe { (&mut *(&raw mut S)).as_mut_ptr() };
-        let row_tiles = rows / 128;
-        let part = thread::blockIdx_x() % row_tiles;
-        let ct = thread::blockIdx_x() / row_tiles;
-        let tid = thread::threadIdx_x();
-        let wid = tid / 32;
-        let lane = warp::lane_id();
-        if tid == 0 {
-            let (safe, inv) = context(global[0]);
-            unsafe {
-                CTX[0] = safe;
-                CTX[1] = inv;
-            }
-        }
-        load_quad_f32_tile(x, tile, 0, part * 128, ct * 128, rows, cols);
-        thread::sync_threads();
-        let (safe, inv) = unsafe { (CTX[0], CTX[1]) };
-        let quant_factor = factor * inv;
-        let (mut bias0, mut bias1) = (0f32, 0f32);
-        let sign_base = if wid < 8 { ct * 128 } else { part * 128 };
-        let signs = oct_signs(seed, sign_base);
+        let ctx = unsafe { (&mut *(&raw mut CTX)).as_mut_ptr() };
+        // Expand both paths inside this entry so the device compiler can
+        // remove the bias accumulators and shared loads from the empty case.
+        macro_rules! run_pair {
+            ($compute_bias:literal) => {{
+                let mut out = out;
+                let mut scales = scales;
+                let mut trans_out = trans_out;
+                let mut trans_scales = trans_scales;
+                let mut bias = bias;
+                let row_tiles = rows / 128;
+                let part = thread::blockIdx_x() % row_tiles;
+                let ct = thread::blockIdx_x() / row_tiles;
+                let tid = thread::threadIdx_x();
+                let wid = tid / 32;
+                let lane = warp::lane_id();
+                if tid == 0 {
+                    let (safe, inv) = context(global[0]);
+                    unsafe {
+                        *ctx = safe;
+                        *ctx.add(1) = inv;
+                    }
+                }
+                load_quad_f32_tile(x, tile, 0, part * 128, ct * 128, rows, cols);
+                thread::sync_threads();
+                let (safe, inv) = unsafe { (*ctx, *ctx.add(1)) };
+                let quant_factor = factor * inv;
+                let (mut bias0, mut bias1) = (0f32, 0f32);
+                let sign_base = if wid < 8 { ct * 128 } else { part * 128 };
+                let signs = oct_signs(seed, sign_base);
 
-        let mut work = 0;
-        while work < 8 {
-            let rx = work % 2;
-            let cx = work / 2;
-            let rb = part * 128 + rx * 64;
-            let cb = ct * 128 + cx * 32;
-            let off = (work as usize & 1) * 64 * 32;
-            if work + 1 < 8 {
-                let next = work + 1;
-                let nrow = part * 128 + (next % 2) * 64;
-                let ncol = ct * 128 + (next / 2) * 32;
-                load_quad_f32_tile(
-                    x,
-                    tile,
-                    ((next as usize) & 1) * 64 * 32,
-                    nrow,
-                    ncol,
-                    rows,
-                    cols,
-                );
-            }
-            let first = (lane & 3) * 8;
-            let transpose_warp = wid & 7;
-            let is_transpose = wid >= 8;
-            let local_row = wid + (lane / 4) * 8;
-            let transpose_row = (transpose_warp & 3) + (lane / 4) * 4;
-            let source_row = if is_transpose {
-                first + (transpose_warp / 4) * 32
-            } else {
-                local_row
-            };
-            let source_col = if is_transpose { transpose_row } else { first };
-            let row_step = is_transpose as u32;
-            let col_step = 1 - row_step;
-            let sign_chunk = if is_transpose {
-                rx * 2 + transpose_warp / 4
-            } else {
-                cx
-            };
-            let round_chunk = if is_transpose {
-                (cb + transpose_row) * (trans_k / 32) + rb / 32 + transpose_warp / 4
-            } else {
-                (rb + local_row) * (k / 32) + cb / 32
-            };
-            let (packed, bits) = payload_f32_oct(
-                tile,
-                off,
-                source_row,
-                source_col,
-                row_step,
-                col_step,
-                signs >> (sign_chunk * 8),
-                safe,
-                quant_factor,
-                if is_transpose {
-                    transpose_round_seed
-                } else {
-                    round_seed
-                },
-                round_chunk * 32 + (lane & 3) * 8,
-            );
-            if !is_transpose {
-                let chunk = (rb + local_row) * (k / 32) + cb / 32;
-                unsafe {
-                    *out.as_mut_ptr()
-                        .add((chunk * 16 + (lane & 3) * 4) as usize)
-                        .cast::<u32>() = packed;
-                }
-                stage_oct(staged, rx * 64 + local_row, cx * 2, bits);
-            } else {
-                let chunk = (cb + transpose_row) * (trans_k / 32) + rb / 32 + transpose_warp / 4;
-                unsafe {
-                    *trans_out
-                        .as_mut_ptr()
-                        .add((chunk * 16 + (lane & 3) * 4) as usize)
-                        .cast::<u32>() = packed;
-                }
-                stage_oct(
-                    unsafe { staged.add(1024) },
-                    cx * 32 + transpose_row,
-                    rx * 4 + (transpose_warp / 4) * 2,
-                    bits,
-                );
-            }
-            // Preserve the original lane and sequential32-row additions.
-            bias0 += unsafe { *tile.add(off + quad_tile_index(lane, wid)) };
-            bias1 += unsafe { *tile.add(off + quad_tile_index(lane, wid + 16)) };
-            bias0 += unsafe { *tile.add(off + quad_tile_index(lane + 32, wid)) };
-            bias1 += unsafe { *tile.add(off + quad_tile_index(lane + 32, wid + 16)) };
-            thread::sync_threads();
-            if work % 2 == 1 {
-                if !bias.is_empty() {
-                    let a = warp_sum_f32(bias0);
-                    let b = warp_sum_f32(bias1);
-                    if lane == 0 {
+                let mut work = 0;
+                while work < 8 {
+                    let rx = work % 2;
+                    let cx = work / 2;
+                    let rb = part * 128 + rx * 64;
+                    let cb = ct * 128 + cx * 32;
+                    let off = (work as usize & 1) * 64 * 32;
+                    if work + 1 < 8 {
+                        let next = work + 1;
+                        let nrow = part * 128 + (next % 2) * 64;
+                        let ncol = ct * 128 + (next / 2) * 32;
+                        load_quad_f32_tile(
+                            x,
+                            tile,
+                            ((next as usize) & 1) * 64 * 32,
+                            nrow,
+                            ncol,
+                            rows,
+                            cols,
+                        );
+                    }
+                    let first = (lane & 3) * 8;
+                    let transpose_warp = wid & 7;
+                    let is_transpose = wid >= 8;
+                    let local_row = wid + (lane / 4) * 8;
+                    let transpose_row = (transpose_warp & 3) + (lane / 4) * 4;
+                    let source_row = if is_transpose {
+                        first + (transpose_warp / 4) * 32
+                    } else {
+                        local_row
+                    };
+                    let source_col = if is_transpose { transpose_row } else { first };
+                    let row_step = is_transpose as u32;
+                    let col_step = 1 - row_step;
+                    let sign_chunk = if is_transpose {
+                        rx * 2 + transpose_warp / 4
+                    } else {
+                        cx
+                    };
+                    let round_chunk = if is_transpose {
+                        (cb + transpose_row) * (trans_k / 32) + rb / 32 + transpose_warp / 4
+                    } else {
+                        (rb + local_row) * (k / 32) + cb / 32
+                    };
+                    let (packed, bits) = payload_f32_oct(
+                        tile,
+                        off,
+                        source_row,
+                        source_col,
+                        row_step,
+                        col_step,
+                        signs >> (sign_chunk * 8),
+                        safe,
+                        quant_factor,
+                        if is_transpose {
+                            transpose_round_seed
+                        } else {
+                            round_seed
+                        },
+                        round_chunk * 32 + (lane & 3) * 8,
+                    );
+                    if !is_transpose {
+                        let chunk = (rb + local_row) * (k / 32) + cb / 32;
                         unsafe {
-                            atomic_add_f32(
-                                bias.as_mut_ptr().add((ct * 128 + cx * 32 + wid) as usize),
-                                a,
+                            *out.as_mut_ptr()
+                                .add((chunk * 16 + (lane & 3) * 4) as usize)
+                                .cast::<u32>() = packed;
+                        }
+                        stage_oct(staged, rx * 64 + local_row, cx * 2, bits);
+                    } else {
+                        let chunk = (cb + transpose_row) * (trans_k / 32) + rb / 32 + transpose_warp / 4;
+                        unsafe {
+                            *trans_out
+                                .as_mut_ptr()
+                                .add((chunk * 16 + (lane & 3) * 4) as usize)
+                                .cast::<u32>() = packed;
+                        }
+                        stage_oct(
+                            unsafe { staged.add(1024) },
+                            cx * 32 + transpose_row,
+                            rx * 4 + (transpose_warp / 4) * 2,
+                            bits,
+                        );
+                    }
+                    if $compute_bias {
+                        // Preserve the original lane and sequential32-row additions.
+                        bias0 += unsafe { *tile.add(off + quad_tile_index(lane, wid)) };
+                        bias1 += unsafe { *tile.add(off + quad_tile_index(lane, wid + 16)) };
+                        bias0 += unsafe { *tile.add(off + quad_tile_index(lane + 32, wid)) };
+                        bias1 += unsafe { *tile.add(off + quad_tile_index(lane + 32, wid + 16)) };
+                    }
+                    thread::sync_threads();
+                    if $compute_bias && work % 2 == 1 {
+                        let a = warp_sum_f32(bias0);
+                        let b = warp_sum_f32(bias1);
+                        if lane == 0 {
+                            unsafe {
+                                atomic_add_f32(
+                                    bias.as_mut_ptr().add((ct * 128 + cx * 32 + wid) as usize),
+                                    a,
+                                );
+                                atomic_add_f32(
+                                    bias.as_mut_ptr()
+                                        .add((ct * 128 + cx * 32 + wid + 16) as usize),
+                                    b,
+                                );
+                            }
+                        }
+                        bias0 = 0.;
+                        bias1 = 0.;
+                    }
+                    if work == 7 && wid < 8 {
+                        if wid < 4 {
+                            emit_warp(
+                                staged,
+                                scales.as_mut_ptr(),
+                                rows,
+                                k,
+                                part * 128,
+                                ct * 8,
+                                wid,
                             );
-                            atomic_add_f32(
-                                bias.as_mut_ptr()
-                                    .add((ct * 128 + cx * 32 + wid + 16) as usize),
-                                b,
+                        } else {
+                            emit_warp(
+                                unsafe { staged.add(1024) },
+                                trans_scales.as_mut_ptr(),
+                                cols,
+                                trans_k,
+                                ct * 128,
+                                part * 8,
+                                wid - 4,
                             );
                         }
                     }
+                    work += 1;
                 }
-                bias0 = 0.;
-                bias1 = 0.;
-            }
-            if work == 7 && wid < 8 {
-                if wid < 4 {
-                    emit_warp(
-                        staged,
-                        scales.as_mut_ptr(),
-                        rows,
-                        k,
-                        part * 128,
-                        ct * 8,
-                        wid,
-                    );
-                } else {
-                    emit_warp(
-                        unsafe { staged.add(1024) },
-                        trans_scales.as_mut_ptr(),
-                        cols,
-                        trans_k,
-                        ct * 128,
-                        part * 8,
-                        wid - 4,
-                    );
-                }
-            }
-            work += 1;
+            }};
+        }
+
+        if bias.is_empty() {
+            run_pair!(false);
+        } else {
+            run_pair!(true);
         }
     }
 }
