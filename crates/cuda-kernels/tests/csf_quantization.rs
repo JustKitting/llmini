@@ -505,6 +505,56 @@ fn primary_transpose_preserves_active_prefix_with_physical_padding() -> Result<(
 
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
+fn symexp_linear_tail_materializes_the_captured_lorm_outlier_coordinates()
+-> Result<(), Box<dyn Error>> {
+    use rust_kernels_cuda::optimizer::{OptimizerModule, ScheduleFreeMaterializeArgs};
+
+    const LEN: usize = 128 * 128;
+    const BETA: f32 = 12.5;
+    let (_, stream, ptx) = common::cuda_test_context()?;
+    let optimizer = OptimizerModule::from_module(ptx)?;
+    let mut bytes = DeviceBuffer::<u8>::zeroed(&stream, LEN / 2)?;
+    let scales = rust_kernels_cuda::nvfp4::csf::encode_host(&vec![0; LEN / 16], 128, 128);
+    let mut scales = DeviceBuffer::from_host(&stream, &scales)?;
+    let mut global = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let mut amax = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let mut chunks = DeviceBuffer::<f32>::zeroed(&stream, LEN.div_ceil(256))?;
+    let at_join = 16.0_f32.ln();
+    // Extreme block 8 up/down coordinates captured on LoRM attempt 525.
+    for raw in [-3.417_750_8_f32, 7.784_014_2_f32] {
+        let weights = DeviceBuffer::from_host(&stream, &vec![raw; LEN])?;
+        let tail = 16.0 * (1.0 + (BETA * raw.abs() - at_join));
+        let represented = raw.signum() * (tail - 1.0 + raw) / BETA;
+        optimizer.materialize_schedule_free(ScheduleFreeMaterializeArgs {
+            stream: &stream,
+            bytes: &mut bytes,
+            scales: &mut scales,
+            global_scale: &mut global,
+            z_master: &weights,
+            x_master: &weights,
+            amax: &mut amax,
+            chunk_amax: &mut chunks,
+            len: LEN as u32,
+            scale_rows: 128,
+            scale_k: 128,
+            beta: 0.0,
+            symexp_lin_beta: BETA,
+            symexp_lin_scales: None,
+        })?;
+        let measured = amax.to_host_vec(&stream)?[0];
+        assert!((measured - represented.abs()).abs() < 1e-4);
+        assert!(global.to_host_vec(&stream)?[0].is_finite());
+
+        let target = raw.signum() * (tail - 1.0 + raw.abs()) / BETA;
+        let mut restored = DeviceBuffer::from_host(&stream, &[target])?;
+        optimizer.symexp_lin_congruent_inverse_in_place(&stream, &mut restored, BETA)?;
+        assert!((restored.to_host_vec(&stream)?[0] - raw).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[ignore = "requires generated sm_120a PTX"]
+#[test]
 fn persistent_materialization_128_columns_preserves_original_bytes() -> Result<(), Box<dyn Error>> {
     use rust_kernels_cuda::nvfp4_quant::Nvfp4QuantArgs;
     use rust_kernels_cuda::optimizer::{OptimizerModule, ScheduleFreeMaterializeArgs};

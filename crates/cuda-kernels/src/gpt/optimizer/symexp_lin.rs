@@ -5,6 +5,20 @@ use crate::float_ptx::{abs_f32, exp_f32, log1p_f32, sqrt_f32};
 use super::SymExpLinSlotDescriptor;
 use super::threads::APPLY_THREADS_PER_BLOCK;
 
+const EXPONENTIAL_TAIL_GAIN: f32 = 16.0;
+const EXPONENTIAL_TAIL_START: f32 = 4.0 * core::f32::consts::LN_2;
+
+#[inline(always)]
+pub(crate) fn exponential_with_linear_tail(argument: f32) -> (f32, f32) {
+    if argument > EXPONENTIAL_TAIL_START {
+        let value = EXPONENTIAL_TAIL_GAIN * (1.0 + (argument - EXPONENTIAL_TAIL_START));
+        (value, EXPONENTIAL_TAIL_GAIN)
+    } else {
+        let value = exp_f32(argument);
+        (value, value)
+    }
+}
+
 #[inline(always)]
 pub(super) fn mismatch_forward_scaled(
     raw: f32,
@@ -20,8 +34,8 @@ pub(super) fn mismatch_forward_scaled(
     if sign == 0.0 {
         return 0.0;
     }
-    let exponential =
-        exponential_scale * (exp_f32(beta * curvature_scale * abs_f32(raw)) - 1.0) / beta;
+    let (value, _) = exponential_with_linear_tail(beta * curvature_scale * abs_f32(raw));
+    let exponential = exponential_scale * (value - 1.0) / beta;
     sign * (exponential + linear_scale * raw / beta)
 }
 
@@ -64,15 +78,21 @@ fn congruent_inverse(target: f32, beta: f32) -> f32 {
     let sign = sign_f32(target);
     let target_magnitude = abs_f32(target);
     let inverse_beta = 1.0 / beta;
+    let raw_at_join = EXPONENTIAL_TAIL_START * inverse_beta;
+    let weight_at_join = (EXPONENTIAL_TAIL_GAIN - 1.0 + raw_at_join) * inverse_beta;
+    if target_magnitude > weight_at_join {
+        let slope = EXPONENTIAL_TAIL_GAIN + inverse_beta;
+        return sign * (raw_at_join + (target_magnitude - weight_at_join) / slope);
+    }
     // A tight upper bound: omitting the positive linear term gives
     // log1p(beta * target)/beta. The linear approximation can start so far
     // above large trained weights that ten Newton steps never converge.
     let mut magnitude = log1p_f32(beta * target_magnitude) * inverse_beta;
     let mut iteration = 0;
     while iteration < 10 {
-        let exponential = exp_f32(beta * magnitude);
+        let (exponential, slope) = exponential_with_linear_tail(beta * magnitude);
         let residual = (exponential - 1.0 + magnitude) * inverse_beta - target_magnitude;
-        let derivative = exponential + inverse_beta;
+        let derivative = slope + inverse_beta;
         magnitude -= residual / derivative;
         if magnitude < 0.0 {
             magnitude = 0.0;

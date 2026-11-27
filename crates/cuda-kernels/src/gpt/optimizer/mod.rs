@@ -21,7 +21,7 @@ mod modules;
 mod muon;
 mod schedule_free;
 mod storage;
-mod symexp_lin;
+pub(crate) mod symexp_lin;
 mod threads;
 mod work_grid;
 

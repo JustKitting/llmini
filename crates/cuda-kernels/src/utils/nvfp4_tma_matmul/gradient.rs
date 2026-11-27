@@ -1,6 +1,7 @@
 use crate::atomic::atomic_add_f32;
 use crate::f16_tc_matmul::convert::load_f32x2_global_read_only;
-use crate::float_ptx::{abs_f32, exp_f32};
+use crate::float_ptx::abs_f32;
+use crate::optimizer::symexp_lin::exponential_with_linear_tail;
 use crate::optimizer::SymExpLinSlotDescriptor;
 
 /// Parameters for transforming a matrix gradient while its GEMM accumulators
@@ -113,14 +114,15 @@ impl GradientScalars {
             0.0
         };
         let magnitude = abs_f32(raw);
-        let exponential = exp_f32(self.params.beta * self.curvature * magnitude);
+        let (exponential, slope) =
+            exponential_with_linear_tail(self.params.beta * self.curvature * magnitude);
         if self.params.learn_scales != 0 {
             sums.exponential += grad * sign * (exponential - 1.0) * self.inverse_beta;
             sums.linear += grad * magnitude * self.inverse_beta;
-            sums.curvature += grad * sign * self.exponential * magnitude * exponential;
+            sums.curvature += grad * sign * self.exponential * magnitude * slope;
         }
         let transformed =
-            grad * (self.exponential_derivative * exponential + sign * self.linear_derivative);
+            grad * (self.exponential_derivative * slope + sign * self.linear_derivative);
         sums.norm += transformed * transformed;
         transformed
     }
