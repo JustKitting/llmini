@@ -94,6 +94,9 @@ enum Command {
         /// Number of complete training batches to audit.
         #[arg(long)]
         steps: NonZeroUsize,
+        /// Native Engram table designs to include in the physical row traffic audit.
+        #[arg(long)]
+        table_geometry: Option<PathBuf>,
         /// Write the exposure counts and exact window digest to a new JSON file.
         #[arg(long)]
         output: PathBuf,
@@ -112,8 +115,10 @@ fn main() -> AppResult {
         Some(Command::AuditDuplicates { source, steps, output }) => {
             return interleave::duplicates::audit(&source, steps.get(), &output);
         }
-        Some(Command::AuditEngramExposure { source, documents, steps, output }) => {
-            return interleave::engram_exposure::audit(&source, &documents, steps.get(), &output);
+        Some(Command::AuditEngramExposure { source, documents, steps, table_geometry, output }) => {
+            return interleave::engram_exposure::audit(
+                &source, &documents, steps.get(), table_geometry.as_deref(), &output,
+            );
         }
         None => {}
     }

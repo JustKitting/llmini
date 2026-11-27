@@ -15,6 +15,8 @@ use crate::reference_validation;
 
 #[path = "../../training/reference_eval/input.rs"]
 mod holdout;
+#[path = "engram_row_traffic.rs"]
+mod row_traffic;
 
 const PAD_HISTORY: u64 =
     (EOS_TOKEN as u64) | ((EOS_TOKEN as u64) << 16) | ((EOS_TOKEN as u64) << 32);
@@ -41,7 +43,14 @@ fn keys<'a>(
     })
 }
 
-pub(crate) fn audit(source: &Path, documents: &Path, steps: usize, output: &Path) -> AppResult {
+pub(crate) fn audit(
+    source: &Path,
+    documents: &Path,
+    steps: usize,
+    table_geometry: Option<&Path>,
+    output: &Path,
+) -> AppResult {
+    let geometry = table_geometry.map(row_traffic::load).transpose()?;
     let shards = contiguous_training_shards(source)?;
     let rows = steps
         .checked_mul(GPT2_BATCH_SIZE)
@@ -49,6 +58,13 @@ pub(crate) fn audit(source: &Path, documents: &Path, steps: usize, output: &Path
     let input_tokens = rows
         .checked_mul(GPT2_SEQ_LEN)
         .ok_or("training token count overflow")?;
+    let mut physical_keys = if geometry.is_some() {
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(input_tokens)?;
+        Some(keys)
+    } else {
+        None
+    };
     let map = TrainingTokenizer::from_default_assets()?
         .memory_id_map()?
         .into_iter()
@@ -84,6 +100,9 @@ pub(crate) fn audit(source: &Path, documents: &Path, steps: usize, output: &Path
             .chunks_exact(TOKEN_BYTES)
             .map(|b| u16::from_ne_bytes([b[0], b[1]]));
         for key in keys(tokens, &map) {
+            if let Some(keys) = &mut physical_keys {
+                keys.push(key.swap_bytes());
+            }
             for (t, mask) in tables.iter_mut().zip(MASKS) {
                 if let Some(entry) = t.get_mut(&(key & mask)) {
                     if entry.training == 0 {
@@ -96,7 +115,7 @@ pub(crate) fn audit(source: &Path, documents: &Path, steps: usize, output: &Path
     }
 
     let orders: Vec<_> = tables
-        .into_iter()
+        .iter()
         .enumerate()
         .map(|(i, table)| {
             let mut targets_by_first_step = [0_u64; MILESTONES.len()];
@@ -140,7 +159,7 @@ pub(crate) fn audit(source: &Path, documents: &Path, steps: usize, output: &Path
             })
         })
         .collect();
-    let report = json!({
+    let mut report = json!({
         "source_manifest": source,
         "source_windows_sha256": format!("{:x}", all_windows.finalize()),
         "training_attempts": steps,
@@ -153,6 +172,12 @@ pub(crate) fn audit(source: &Path, documents: &Path, steps: usize, output: &Path
         "boundary_policy": "Native row start and BOS/EOS reset, exact compressed tuples before table hashing.",
         "orders": orders,
     });
+    if let (Some(geometry), Some(mut keys)) = (geometry, physical_keys) {
+        // Byte-swapped keys keep each short suffix contiguous in one sort.
+        keys.sort_unstable();
+        report["table_geometry_sha256"] = json!(geometry.sha256);
+        report["physical_row_traffic"] = row_traffic::audit(&geometry, &keys, &tables)?;
+    }
     let mut file = BufWriter::new(File::create_new(output)?);
     serde_json::to_writer_pretty(&mut file, &report)?;
     file.write_all(b"\n")?;
