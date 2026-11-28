@@ -318,28 +318,14 @@ impl Trainer {
     ) -> AppResult<HnetScores> {
         let shape = scratch.select_stride(batch.stride)?;
         let mut embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)?;
-        forward_stack(
+        let (projections, _) = project_encoder(
             &self.runtime,
-            &mut scratch.outer,
+            scratch,
             &mut self.buffers.scratch.attention_core,
-            weights.encoder,
             &mut embedded.embeddings,
-        )?;
-        let (encoded, _) = normalize_outer(
-            &scratch.norms,
-            &self.runtime,
-            shape,
             &embedded.lengths,
-            &embedded.embeddings,
-            weights.encoder_norm,
+            &weights,
         )?;
-        let projections = scratch.stage_projection.forward(
-            &self.runtime,
-            &mut scratch.outer,
-            weights.stage,
-            &encoded,
-        )?;
-        drop(encoded);
         let stream = self.runtime.stream.clone();
         let stage = &scratch.stage;
         let plan = stage.route(
@@ -409,34 +395,23 @@ impl Trainer {
         ratio: RatioObjective,
         rng: &mut Gpt2Rng,
     ) -> AppResult<HierarchyAdjoints> {
-        drop(forward_stack(
+        let (
+            StageProjections {
+                encoded: represented,
+                query,
+                key,
+                residual,
+                tape,
+            },
+            encoder_normalization,
+        ) = project_encoder(
             &self.runtime,
-            &mut scratch.outer,
+            scratch,
             &mut self.buffers.scratch.attention_core,
-            weights.encoder,
             batch.embeddings,
-        )
-        .map_err(|error| format!("outer encoder: {error}"))?);
-        let (encoded, encoder_normalization) = normalize_outer(
-            &scratch.norms,
-            &self.runtime,
-            scratch.shape,
             batch.valid_lengths,
-            batch.embeddings,
-            weights.encoder_norm,
-        )
-        .map_err(|error| format!("outer encoder normalization: {error}"))?;
-        let StageProjections {
-            encoded: represented,
-            query,
-            key,
-            residual,
-            tape,
-        } = scratch
-            .stage_projection
-            .forward(&self.runtime, &mut scratch.outer, weights.stage, &encoded)
-            .map_err(|error| format!("router projections: {error}"))?;
-        drop(encoded);
+            &weights,
+        )?;
         let stream = self.runtime.stream.clone();
         let stage = &scratch.stage;
         let plan = stage.route(
@@ -601,6 +576,77 @@ impl Trainer {
             byte_readout,
         })
     }
+}
+
+fn project_encoder<'a>(
+    runtime: &Runtime,
+    scratch: &mut HierarchyScratch,
+    attention: &mut AttentionCoreScratchBuffers,
+    embeddings: &mut DeviceBuffer<f32>,
+    lengths: &DeviceBuffer<u32>,
+    weights: &HierarchyWeights<'a>,
+) -> AppResult<(StageProjections<'a>, RmsTape<'a>)> {
+    drop(
+        forward_stack(
+            runtime,
+            &mut scratch.outer,
+            attention,
+            weights.encoder,
+            embeddings,
+        )
+        .map_err(|error| format!("outer encoder: {error}"))?,
+    );
+    let (encoded, tape) = normalize_outer(
+        &scratch.norms,
+        runtime,
+        scratch.shape,
+        lengths,
+        embeddings,
+        weights.encoder_norm,
+    )
+    .map_err(|error| format!("outer encoder normalization: {error}"))?;
+    let projections = scratch
+        .stage_projection
+        .forward(runtime, &mut scratch.outer, weights.stage, &encoded)
+        .map_err(|error| format!("router projections: {error}"))?;
+    Ok((projections, tape))
+}
+
+pub(super) fn replay_route(
+    runtime: &Runtime,
+    batch: &ByteBatch,
+    embedding: &UploadedNvfp4,
+    weights: HierarchyWeights<'_>,
+    ratio: RatioObjective,
+) -> AppResult<(u32, u32)> {
+    let batch_size = batch.lengths.len() as u32;
+    let mut scratch = HierarchyScratch::new(runtime, batch_size, batch.stride, embedding.scale_k)?;
+    let shape = scratch.shape;
+    let mut attention = AttentionCoreScratchBuffers::for_kda(
+        &runtime.stream,
+        batch_size,
+        batch.stride,
+        shape.features / gpt2_nvfp4::KDA_CHUNK_SIZE as u32,
+    )?;
+    let mut embedded = embed_byte_batch(runtime, batch, shape, embedding)?;
+    let (projections, _) = project_encoder(
+        runtime,
+        &mut scratch,
+        &mut attention,
+        &mut embedded.embeddings,
+        &embedded.lengths,
+        &weights,
+    )?;
+    let plan = scratch.stage.route(
+        &runtime.stream,
+        &projections.query,
+        &projections.key,
+        &embedded.lengths,
+        shape,
+        ratio,
+    )?;
+    runtime.stream.synchronize()?;
+    Ok((plan.inner_stride(), plan.routed_chunks()))
 }
 
 fn normalize_outer<'a>(

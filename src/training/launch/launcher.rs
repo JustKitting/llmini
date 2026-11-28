@@ -20,12 +20,15 @@ use crate::AppResult;
 use crate::training::data::{VALIDATION_WINDOWS, validation_target_byte_count};
 use crate::training::{
     TokenDataLoader, debug_metrics,
-    hnet::{EvaluationData, evaluate_hnet},
+    hnet::{EvaluationData, evaluate_hnet, replay_overflow},
 };
 
 pub(crate) fn launch_from_args() -> AppResult {
     // Validate arguments before loading a dataset or initializing CUDA.
     let args = TrainArgs::parse();
+    if let Some(capture) = args.replay_hnet_overflow.as_deref() {
+        return replay_overflow(capture);
+    }
     if let Some(run) = args.evaluate_hnet.as_deref() {
         let input = if let Some(answers) = args.validation_answers.as_deref() {
             EvaluationData::Answers(answers)

@@ -24,7 +24,7 @@ struct Document {
     previous: u32,
 }
 
-#[derive(burn::serde::Serialize)]
+#[derive(burn::serde::Deserialize, burn::serde::Serialize)]
 #[serde(crate = "burn::serde")]
 pub(super) struct ByteBatch {
     pub inputs: Vec<u32>,

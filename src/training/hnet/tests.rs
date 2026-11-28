@@ -401,7 +401,7 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
 
     use super::{
         bytes::{ByteDocuments, MAGIC},
-        hierarchy::HierarchyScratch,
+        hierarchy::{HierarchyScratch, replay_route},
         parameters::{OUTER_WIDTH, Parameters},
         snapshot::Snapshot,
     };
@@ -566,6 +566,20 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
         },
     )?;
     assert_eq!(losses, saved_losses);
+    let saved_batch: super::bytes::ByteBatch =
+        serde_json::from_slice(&serde_json::to_vec(&batch)?)?;
+    let saved = snapshot.weights();
+    let (stride, chunks) = replay_route(
+        &reopened.runtime,
+        &saved_batch,
+        saved.embedding,
+        saved.hierarchy(),
+        RatioObjective {
+            target: 4.0,
+            weight: 0.03,
+        },
+    )?;
+    assert_eq!((2 * stride, chunks), (saved_losses.backbone_rows, saved_losses.routed_chunks));
     assert_eq!(reopened.buffers.optimizer_state.step, 0);
     Ok(())
 }

@@ -6,19 +6,21 @@ use std::{
 };
 
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_MLP_ROUTE_TILE, GPT2_SEQ_LEN, Gpt2Rng};
-use rust_kernels_cuda::hnet_stage::RatioObjective;
+use rust_kernels_cuda::{hnet_byte_head::BYTE_BOS, hnet_stage::RatioObjective};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{
-    OUTER_LAYERS, RoutedCapacityExceeded,
-    Trainer,
+    OUTER_LAYERS, RoutedCapacityExceeded, Trainer,
     bytes::{ByteBatch, ByteDocuments},
-    hierarchy::HierarchyScratch,
+    hierarchy::{HierarchyScratch, replay_route},
     parameters::{OUTER_WIDTH, Parameters, WeightViews},
     snapshot::{BACKBONE_FILE, OUTER_FILE, Snapshot},
 };
-use crate::{AppResult, reference_validation, training::launch::TrainConfig};
+use crate::{
+    AppResult, reference_validation,
+    training::{launch::TrainConfig, runtime::Runtime},
+};
 
 pub(super) const RATIO: RatioObjective = RatioObjective {
     target: 4.0,
@@ -321,6 +323,80 @@ fn capture_failed_step(
     serde_json::to_writer(&mut json_output, &metadata)?;
     json_output.flush()?;
     std::fs::rename(staging, capture)?;
+    Ok(())
+}
+
+#[derive(burn::serde::Deserialize)]
+#[serde(crate = "burn::serde")]
+struct OverflowCapture {
+    attempt: u32,
+    weights_view: String,
+    routed_context: u32,
+    routed_stride: u32,
+    routed_chunks: u32,
+    ratio_target: f32,
+    ratio_loss_weight: f32,
+    batch: ByteBatch,
+}
+
+pub(in crate::training) fn replay_overflow(path: &Path) -> AppResult {
+    let capture: OverflowCapture =
+        serde_json::from_reader(BufReader::new(File::open(path.join("batch.json"))?))?;
+    let batch = &capture.batch;
+    let rows = GPT2_BATCH_SIZE
+        .checked_mul(batch.stride as usize)
+        .ok_or("H-Net capture row count overflows")?;
+    if capture.weights_view != "router_represented_training"
+        || capture.routed_stride <= capture.routed_context
+        || !capture.ratio_target.is_finite()
+        || capture.ratio_target <= 1.0
+        || !capture.ratio_loss_weight.is_finite()
+        || capture.ratio_loss_weight < 0.0
+        || batch.stride == 0
+        || !batch.stride.is_multiple_of(GPT2_MLP_ROUTE_TILE as u32)
+        || batch.inputs.len() != rows
+        || batch.targets.len() != rows
+        || batch.lengths.len() != GPT2_BATCH_SIZE
+        || batch.lengths.iter().any(|&len| len > batch.stride)
+        || batch.inputs.iter().any(|&token| token > BYTE_BOS)
+    {
+        return Err("invalid H-Net routing overflow capture".into());
+    }
+
+    let runtime = Runtime::new()?;
+    let outer = path.join(OUTER_FILE);
+    let snapshot = Snapshot::load(&runtime, &outer, OUTER_LAYERS)?;
+    if snapshot
+        .byte_context
+        .is_none_or(|capacity| batch.stride > capacity)
+    {
+        return Err("captured H-Net batch exceeds the outer checkpoint byte context".into());
+    }
+    let weights = snapshot.weights();
+    let (stride, chunks) = replay_route(
+        &runtime,
+        batch,
+        weights.embedding,
+        weights.hierarchy(),
+        RatioObjective {
+            target: capture.ratio_target,
+            weight: capture.ratio_loss_weight,
+        },
+    )?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "capture": path,
+            "attempt": capture.attempt,
+            "outer_stride": batch.stride,
+            "captured_capacity": capture.routed_context,
+            "captured_routed_stride": capture.routed_stride,
+            "captured_routed_chunks": capture.routed_chunks,
+            "replayed_routed_stride": stride,
+            "replayed_routed_chunks": chunks,
+            "reproduced": stride == capture.routed_stride && chunks == capture.routed_chunks,
+        }))?
+    );
     Ok(())
 }
 
