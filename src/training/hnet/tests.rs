@@ -156,6 +156,10 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
     let mut altered_dev = DeviceBuffer::from_host(stream, &altered)?;
     let tape = scratch.forward(&runtime, &mut attention, weights, &mut input_dev, true)?;
     scratch.forward(&runtime, &mut attention, weights, &mut altered_dev, true)?;
+    assert!(
+        scratch.has_nonzero_projected_qkv_padding(&runtime)?,
+        "the fixture must exercise stale forward values in the unused QKV columns"
+    );
     let output = input_dev.to_host_vec(stream)?;
     let altered_output = altered_dev.to_host_vec(stream)?;
     assert!(output.iter().all(|x| x.is_finite()));

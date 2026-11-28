@@ -1,4 +1,4 @@
-use cuda_core::DeviceBuffer;
+use cuda_core::{DeviceBuffer, IntoResult, sys};
 use gpt2_nvfp4::{
     AttentionCoreScratchBuffers, GPT2_LAYER_NORM_EPSILON, KDA_CHUNK_SIZE, RowwiseNvfp4Buffers,
 };
@@ -41,8 +41,9 @@ pub(super) struct OuterScratch {
     qkv_backward: LinearBackwardMsEdenScratchBuffers,
     pub(super) output_backward: LinearBackwardMsEdenScratchBuffers,
     pub(super) features: DeviceBuffer<f32>,
+    // The forward activation is saved in the F16 tape before this is reused
+    // for the backward projection's input.
     qkv: DeviceBuffer<f32>,
-    d_qkv: DeviceBuffer<f32>,
     row_amax: DeviceBuffer<f32>,
     forward_mean: DeviceBuffer<f32>,
     forward_inv_std: DeviceBuffer<f32>,
@@ -103,6 +104,18 @@ impl OuterScratch {
     }
 
     #[cfg(test)]
+    pub(super) fn has_nonzero_projected_qkv_padding(&self, runtime: &Runtime) -> AppResult<bool> {
+        let active = (4 * self.shape.width + self.shape.heads) as usize;
+        let columns = self.shape.qkv as usize;
+        Ok(self
+            .qkv
+            .to_host_vec(&runtime.stream)?
+            .chunks_exact(columns)
+            .take(self.shape.rows as usize)
+            .any(|row| row[active..].iter().any(|&value| value != 0.0)))
+    }
+
+    #[cfg(test)]
     pub(super) fn assert_qkv_pack_matches_rescan(
         &self,
         runtime: &Runtime,
@@ -110,7 +123,7 @@ impl OuterScratch {
     ) -> AppResult {
         super::tests::assert_gradient_pack_matches_rescan(
             runtime,
-            &self.d_qkv,
+            &self.qkv,
             &self.qkv_backward,
             self.shape.rows,
             self.shape.qkv,
@@ -168,9 +181,6 @@ impl OuterScratch {
             )?,
             features: DeviceBuffer::zeroed(stream, (rows * width) as usize)?,
             qkv: DeviceBuffer::zeroed(stream, qkv_values)?,
-            // The recurrence writes active Q/K/V/G/beta columns. Keep the
-            // unused columns at zero for the projection's weight adjoint.
-            d_qkv: DeviceBuffer::zeroed(stream, qkv_values)?,
             row_amax: DeviceBuffer::zeroed(stream, rows as usize)?,
             forward_mean: DeviceBuffer::zeroed(stream, rows as usize)?,
             forward_inv_std: DeviceBuffer::zeroed(stream, rows as usize)?,
@@ -396,6 +406,25 @@ impl OuterTape<'_> {
             precomputed_e_amax_chunks: None,
         })?;
         drop(self.mixed);
+        // The KDA adjoint overwrites Q/K/V/G/beta. Clear the aligned tail so
+        // it does not pass stale forward values to the weight adjoint.
+        let active_columns = 4 * width + shape.heads as usize;
+        let columns = shape.qkv as usize;
+        if columns > active_columns {
+            let element_bytes = size_of::<f32>();
+            stream.context().bind_to_thread()?;
+            unsafe {
+                sys::cuMemsetD2D32Async(
+                    scratch.qkv.cu_deviceptr() + (active_columns * element_bytes) as u64,
+                    columns * element_bytes,
+                    0,
+                    columns - active_columns,
+                    shape.rows as usize,
+                    stream.cu_stream(),
+                )
+            }
+            .result()?;
+        }
         let attention = attention.args();
         // Full-state correction reduces the active columns after their final
         // write. The unused projection columns stay zero.
@@ -419,7 +448,7 @@ impl OuterTape<'_> {
                     log_sum_exp: &scratch.log_sum_exp,
                     softmax_d: attention.softmax_d,
                     qk_norm_max: &mut scratch.qk_norm_max,
-                    d_qkv: &mut scratch.d_qkv,
+                    d_qkv: &mut scratch.qkv,
                     d_qkv_chunk_amax: &mut *qkv_scratch.e_h.chunk_amax,
                     d_qk_scale: &mut scratch.unused_qk_scale_grad,
                     accumulate_value_grad: false,
@@ -443,7 +472,7 @@ impl OuterTape<'_> {
         runtime.linear.backward_ms_eden(LinearBackwardMsEdenArgs {
             stream,
             quant_module: &runtime.quant,
-            e: &scratch.d_qkv,
+            e: &scratch.qkv,
             weight_t: LinearBackwardWeightTranspose::Nvfp4(weights.qkv.device()),
             input_t: LinearBackwardInputTranspose::RowwiseNvfp4(self.normalized.rowwise()),
             scratch: qkv_scratch,
