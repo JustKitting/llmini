@@ -7,7 +7,7 @@ use super::launch_grads::{
     run_grad_matmuls, run_grad_matmuls_sparse, run_qk_grad_matmuls_sparse, run_v_grad_matmul,
 };
 use super::launch_scores::{run_ds_scores, run_ds_scores_sparse, run_pair_scores};
-use super::matmul::{AttentionTcMatmulContext, run_tc_matmul};
+use super::matmul::AttentionTcMatmulContext;
 use super::selective::{
     SELECTIVE_BACKWARD_KEYS_PER_BLOCK, SELECTIVE_BACKWARD_THREADS_PER_BLOCK,
     SELECTIVE_ROW_SUM_THREADS_PER_BLOCK, SELECTIVE_TILE_ACTIVATE_THREADS_PER_BLOCK,
@@ -16,6 +16,7 @@ use super::softmax_d::CENTER_THREADS;
 use super::sparse_probs::SPARSE_PROB_THREADS_PER_BLOCK;
 use super::types::CausalAttentionBackwardTcArgs;
 use crate::attention::AttentionModule;
+use crate::f16_tc_matmul::F16TcMatmulHalfArgs;
 use crate::f16_tc_matmul::cta_tile::CTA_M;
 use crate::launch::launch_config;
 use crate::launch::{grid_x_config, linear_config};
@@ -181,16 +182,18 @@ impl AttentionModule {
             }
             if center_scores {
                 // The saved probabilities make the forward score buffer reusable.
-                run_tc_matmul(
-                    stream,
-                    tc_module,
-                    &*scratch.d_out,
-                    &*scratch.v,
-                    &mut *scratch.scores,
-                    batch_head,
-                    seq_len,
-                    seq_len,
-                    head_dim,
+                tc_module.batched_matmul_half_input_causal_band(
+                    F16TcMatmulHalfArgs {
+                        stream,
+                        a: &*scratch.d_out,
+                        b_t: &*scratch.v,
+                        out: &mut *scratch.scores,
+                        batch_count: batch_head,
+                        m: seq_len,
+                        n: seq_len,
+                        k: head_dim,
+                    },
+                    params.attention_window,
                 )?;
                 kernels.centered_attention_ds_kernel(
                     stream,

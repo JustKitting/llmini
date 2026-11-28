@@ -103,6 +103,33 @@ impl F16TcMatmulModule {
         )
     }
 
+    /// Write whole tiles intersecting the causal window, leaving other tiles untouched.
+    pub fn batched_matmul_half_input_causal_band(
+        &self,
+        args: F16TcMatmulHalfArgs<'_, '_>,
+        window: u32,
+    ) -> Result<(), DriverError> {
+        assert_eq!(args.m, args.n);
+        assert!(window > 0 && window <= args.m);
+        assert!(args.a.len() >= elements(args.batch_count, args.m, args.k));
+        assert!(args.b_t.len() >= elements(args.batch_count, args.n, args.k));
+        assert!(args.out.len() >= elements(args.batch_count, args.m, args.n));
+        let row_tiles = args.m.div_ceil(CTA_M);
+        // An output tile can intersect the window even if only its corner is visible.
+        let band_tiles = row_tiles.min(1 + (window - 1).div_ceil(CTA_N));
+        self.module.f16_cta_tc_matmul_causal_band_kernel(
+            args.stream,
+            launch_config((band_tiles, row_tiles, args.batch_count), CTA_WIDE_THREADS),
+            args.a,
+            args.b_t,
+            args.out,
+            args.batch_count,
+            args.m,
+            args.n,
+            args.k,
+        )
+    }
+
     pub fn batched_matmul_half_input_lower_ds(
         &self,
         args: F16TcMatmulHalfDsArgs<'_, '_>,

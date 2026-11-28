@@ -3,8 +3,9 @@ use std::error::Error;
 use cuda_core::DeviceBuffer;
 use rust_kernels_cuda::f16_tc_matmul::{
     F16ConvertArgs, F16TcMatmulF32ATransposedRhsArgs, F16TcMatmulF32Args, F16TcMatmulF32WindowArgs,
-    F16TcMatmulHalfDsSparseWindowArgs, F16TcMatmulHalfDsWindowArgs, F16TcMatmulHalfRhsArgs,
-    F16TcMatmulHalfRhsSparseWindowArgs, F16TcMatmulHalfRhsWindowArgs, F16TcMatmulModule,
+    F16TcMatmulHalfArgs, F16TcMatmulHalfDsSparseWindowArgs, F16TcMatmulHalfDsWindowArgs,
+    F16TcMatmulHalfRhsArgs, F16TcMatmulHalfRhsSparseWindowArgs, F16TcMatmulHalfRhsWindowArgs,
+    F16TcMatmulModule,
 };
 
 mod common;
@@ -198,6 +199,71 @@ fn windowed_attention_tiles_match_materialized_reference() -> Result<(), Box<dyn
         &expected_transposed,
         WINDOW_TOLERANCE,
     );
+    Ok(())
+}
+
+#[ignore = "requires generated sm_120a PTX"]
+#[test]
+fn causal_band_matches_lower_matmul_on_visible_tiles() -> Result<(), Box<dyn Error>> {
+    const WIDTH: usize = 64;
+    const TILE: usize = 64;
+    const UNWRITTEN: f32 = -123456.0;
+    let (_, stream, module) = common::cuda_test_module(F16TcMatmulModule::from_module)?;
+
+    for seq in [256_usize, 257] {
+        let a = DeviceBuffer::from_host(&stream, &matrix_shape(seq, WIDTH, 7))?;
+        let b_t = DeviceBuffer::from_host(&stream, &matrix_shape(seq, WIDTH, 13))?;
+        let mut a_half = DeviceBuffer::<u16>::zeroed(&stream, seq * WIDTH)?;
+        let mut b_half = DeviceBuffer::<u16>::zeroed(&stream, seq * WIDTH)?;
+        for (src, dst) in [(&a, &mut a_half), (&b_t, &mut b_half)] {
+            module.fp32_to_f16(F16ConvertArgs {
+                stream: &stream,
+                src,
+                dst,
+                element_count: (seq * WIDTH) as u32,
+            })?;
+        }
+        let launch = |out: &mut DeviceBuffer<f32>, window| {
+            let args = F16TcMatmulHalfArgs {
+                stream: &stream,
+                a: &a_half,
+                b_t: &b_half,
+                out,
+                batch_count: 1,
+                m: seq as u32,
+                n: seq as u32,
+                k: WIDTH as u32,
+            };
+            if let Some(window) = window {
+                module.batched_matmul_half_input_causal_band(args, window)
+            } else {
+                module.batched_matmul_half_input_lower(args)
+            }
+        };
+        let mut full = DeviceBuffer::<f32>::zeroed(&stream, seq * seq)?;
+        launch(&mut full, None)?;
+        let full = full.to_host_vec(&stream)?;
+        for window in [1, 64, 65, 128, 130] {
+            let mut band = DeviceBuffer::from_host(&stream, &vec![UNWRITTEN; seq * seq])?;
+            launch(&mut band, Some(window as u32))?;
+            let band = band.to_host_vec(&stream)?;
+            for query in 0..seq {
+                for key in 0..seq {
+                    let query_tile_start = query / TILE * TILE;
+                    let key_tile_end = ((key / TILE + 1) * TILE).min(seq) - 1;
+                    let touched =
+                        key / TILE <= query / TILE && query_tile_start <= key_tile_end + window - 1;
+                    let index = query * seq + key;
+                    let expected = if touched { full[index] } else { UNWRITTEN };
+                    assert_eq!(
+                        band[index].to_bits(),
+                        expected.to_bits(),
+                        "seq={seq}, window={window}, query={query}, key={key}"
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 

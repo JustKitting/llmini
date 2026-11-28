@@ -1,5 +1,9 @@
 macro_rules! cta_bt_matmul_body_fn {
     ($name:ident, $lhs_ty:ty, $rhs_ty:ty, $stage:path, $stage_aligned:path) => {
+        cta_bt_matmul_body_fn!($name, $lhs_ty, $rhs_ty, $stage, $stage_aligned,
+            $crate::f16_tc_matmul::cta_tile::active_wide_tile);
+    };
+    ($name:ident, $lhs_ty:ty, $rhs_ty:ty, $stage:path, $stage_aligned:path, $active_tile:path) => {
         pub(super) fn $name(
             a: &[$lhs_ty], b_t: &[$rhs_ty],
             mut out: cuda_device::DisjointSlice<f32>,
@@ -7,7 +11,7 @@ macro_rules! cta_bt_matmul_body_fn {
             b_tile: &mut $crate::f16_tc_matmul::CtaBTile,
             dims: $crate::f16_tc_matmul::cta_tile::CtaMatmulDims,
         ) {
-            let Some(tile) = $crate::f16_tc_matmul::cta_tile::active_wide_tile(dims.batch_count) else {
+            let Some(tile) = $active_tile(dims.batch_count) else {
                 return;
             };
             let aligned = dims.aligned();

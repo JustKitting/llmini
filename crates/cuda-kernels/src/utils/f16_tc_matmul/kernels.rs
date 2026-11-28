@@ -1,7 +1,7 @@
 use cuda_device::{DisjointSlice, cuda_module, kernel};
 
 use super::convert::fp32_to_f16_body;
-use super::cta::{cta_matmul_body, cta_matmul_lower_body};
+use super::cta::{cta_matmul_body, cta_matmul_causal_band_body, cta_matmul_lower_body};
 use super::cta_add_f32::cta_matmul_add_f32_body;
 use super::cta_add_f32_rhs_transposed_base::cta_matmul_add_f32_rhs_transposed_base_body;
 use super::cta_f32::{
@@ -170,6 +170,19 @@ pub(super) mod module {
         k: u32,
     ) {
         call_with_tiles!(cta_matmul_lower_body; a, b_t, out; batch_count, m, n, k);
+    }
+
+    #[kernel]
+    pub fn f16_cta_tc_matmul_causal_band_kernel(
+        a: &[u16],
+        b_t: &[u16],
+        out: DisjointSlice<f32>,
+        batch_count: u32,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) {
+        call_with_tiles!(cta_matmul_causal_band_body; a, b_t, out; batch_count, m, n, k);
     }
 
     #[kernel]

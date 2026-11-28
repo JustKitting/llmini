@@ -57,6 +57,18 @@ pub(super) fn active_wide_tile(batch_count: u32) -> Option<CtaTile> {
     ))
 }
 
+#[inline(always)]
+pub(super) fn active_causal_band_tile(batch_count: u32) -> Option<CtaTile> {
+    let distance = thread::blockIdx_x();
+    let query = thread::blockIdx_y();
+    let batch = thread::blockIdx_z();
+    let tid = thread::threadIdx_x();
+    if distance > query || tid >= CTA_WIDE_THREADS || batch >= batch_count {
+        return None;
+    }
+    Some(CtaTile::from_wide_tile(tid, query, query - distance, batch))
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct CtaTile {
     pub(crate) batch: u32,
