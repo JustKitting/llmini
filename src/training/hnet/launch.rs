@@ -1,4 +1,9 @@
-use std::{fs::File, io::BufReader, path::Path, time::Instant};
+use std::{
+    fs::File,
+    io::{BufReader, Write},
+    path::Path,
+    time::Instant,
+};
 
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_MLP_ROUTE_TILE, GPT2_SEQ_LEN, Gpt2Rng};
 use rust_kernels_cuda::hnet_stage::RatioObjective;
@@ -109,6 +114,11 @@ pub(in crate::training) fn run(
     let mut trained_bytes = 0_u64;
     let mut routing = RoutingCounts::default();
     let stop_on_nonfinite = crate::training::env::env_bool("TRAIN_STOP_ON_NONFINITE").unwrap_or(false);
+    let gradient_interval = crate::training::env::env_usize("TRAIN_GRADIENT_COMPONENT_INTERVAL")
+        .filter(|&interval| interval > 0);
+    let mut gradient_log = gradient_interval
+        .map(|_| File::create(output.join("gradient_components.jsonl")))
+        .transpose()?;
     for index in 0..config.step_cap {
         if elapsed >= config.max_seconds {
             break;
@@ -138,6 +148,28 @@ pub(in crate::training) fn run(
         routing.add(outer_inputs, batch.inputs.len(), routed_chunks, step.backbone_rows);
         let optimizer = step.optimizer;
         let nonfinite = step.has_nonfinite();
+        if let (Some(interval), Some(file)) = (gradient_interval, gradient_log.as_mut())
+            && (attempts == 1
+                || attempts.is_multiple_of(interval)
+                || attempts == config.step_cap
+                || optimizer.update_skipped
+                || nonfinite)
+        {
+            let mut snapshot =
+                trainer.completed_gradient_components(attempts, optimizer.grad_norm)?;
+            snapshot["byte_ce"] = json!(step.byte_ce);
+            snapshot["ratio_loss"] = json!(step.ratio_loss);
+            snapshot["trained_bytes"] = json!(trained_bytes);
+            snapshot["outer_stride"] = json!(batch.stride);
+            snapshot["routed_stride"] = json!(step.backbone_rows / batch_size);
+            snapshot["update_skipped"] = json!(optimizer.update_skipped);
+            snapshot["skip_loss_spike"] = json!(optimizer.skip_loss_spike);
+            snapshot["skip_grad_norm_spike"] = json!(optimizer.skip_grad_norm_spike);
+            snapshot["skip_non_finite"] = json!(optimizer.skip_non_finite);
+            serde_json::to_writer(&mut *file, &snapshot)?;
+            writeln!(file)?;
+            file.flush()?;
+        }
         if index.is_multiple_of(config.log_interval)
             || attempts == config.step_cap
             || optimizer.update_skipped
@@ -255,7 +287,6 @@ pub(in crate::training) fn evaluate(
     });
     let text = serde_json::to_string_pretty(&report)?;
     if let Some(path) = output {
-        use std::io::Write;
         let mut file = File::create_new(path)?;
         writeln!(file, "{text}")?;
     }

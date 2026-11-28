@@ -431,6 +431,15 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     assert!(step.byte_ce > 0.0);
     assert!(!step.has_nonfinite());
     assert_eq!(trainer.buffers.optimizer_state.step, 1);
+    let gradient_components = trainer.completed_gradient_components(1, step.optimizer.grad_norm)?;
+    assert_eq!(gradient_components["global_norm_reconciles"], true);
+    let names = gradient_components["components"].as_array().unwrap();
+    for expected in ["hnet.encoder.0.qkv", "hnet.decoder.0.qkv", "hnet.router.query"] {
+        assert!(names.iter().any(|entry| entry["name"] == expected));
+    }
+    assert!(names.iter().any(|entry| {
+        entry["name"].as_str().is_some_and(|name| name.starts_with("blocks.0."))
+    }));
     assert_ne!(
         trainer.buffers.optimizer_state.blocks[0]
             .ln_1
