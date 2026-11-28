@@ -437,6 +437,13 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     for expected in ["hnet.encoder.0.qkv", "hnet.decoder.0.qkv", "hnet.router.query"] {
         assert!(names.iter().any(|entry| entry["name"] == expected));
     }
+    let decoder_qkv = names.iter().find(|entry| entry["name"] == "hnet.decoder.0.qkv").unwrap();
+    let sections = decoder_qkv["qkv_sections_squared_l2"].as_object().unwrap();
+    assert_eq!(sections.len(), 6);
+    assert_eq!(sections["padding"], 0.0);
+    let norm_squared = decoder_qkv["squared_l2"].as_f64().unwrap();
+    let section_sum: f64 = sections.values().map(|value| value.as_f64().unwrap()).sum();
+    assert!((norm_squared - section_sum).abs() < 1e-12 * norm_squared.max(1.0));
     assert!(names.iter().any(|entry| {
         entry["name"].as_str().is_some_and(|name| name.starts_with("blocks.0."))
     }));

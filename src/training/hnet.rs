@@ -22,6 +22,37 @@ mod snapshot;
 pub(super) use launch::evaluate as evaluate_hnet;
 pub(super) use launch::run as run_hnet_training;
 
+pub(super) fn outer_qkv_gradient_section(
+    name: &str,
+    values: usize,
+    offset: usize,
+    chunk_values: usize,
+) -> Option<&'static str> {
+    use gpt2_nvfp4::KDA_CHUNK_SIZE;
+    use parameters::{OUTER_WIDTH as WIDTH, packed_qkv_width};
+
+    if !(name.starts_with("hnet.encoder.") || name.starts_with("hnet.decoder."))
+        || !name.ends_with(".qkv")
+        || values != packed_qkv_width() * WIDTH
+    {
+        return None;
+    }
+
+    // The outer KDA projection stores full width matrices followed by one
+    // beta row per head and the alignment padding.
+    let projection = WIDTH * WIDTH;
+    let sections = [
+        ("query", projection),
+        ("key", 2 * projection),
+        ("value", 3 * projection),
+        ("decay", 4 * projection),
+        ("beta", 4 * projection + (WIDTH / KDA_CHUNK_SIZE) * WIDTH),
+        ("padding", values),
+    ];
+    let (section, end) = sections.into_iter().find(|&(_, end)| offset < end)?;
+    (offset + chunk_values <= end).then_some(section)
+}
+
 pub(in crate::training) struct RoutedBackboneTape<'trainer, 'stage, 'plan, 'scale> {
     trainer: &'trainer mut Trainer,
     stage: &'stage HnetStage,

@@ -53,14 +53,24 @@ impl GradientClipBuffers {
         let matrix_sums = self.matrix_sums.to_host_vec(stream)?;
         let mut totals: BTreeMap<(String, &'static str), (usize, f64)> = BTreeMap::new();
         let mut full_attention_qkv_sections = BTreeMap::new();
+        let mut outer_qkv_sections = BTreeMap::<String, BTreeMap<&str, f64>>::new();
         for ((ptr, len), sum) in ptrs.into_iter().zip(lens).zip(sums) {
-            let name = find_name(&ranges, ptr, len as usize)?;
+            let (name, start, values) = find_range(&ranges, ptr, len as usize)?;
+            if let Some(section) = crate::training::hnet::outer_qkv_gradient_section(
+                name,
+                *values,
+                ((ptr - start) / size_of::<f32>() as u64) as usize,
+                len as usize,
+            ) {
+                let sections = outer_qkv_sections.entry(name.clone()).or_default();
+                *sections.entry(section).or_default() += f64::from(sum);
+            }
             let kind = if control_ptrs.contains(&ptr) {
                 "symexp_control"
             } else {
                 "ordinary_parameter"
             };
-            let total = totals.entry((name, kind)).or_default();
+            let total = totals.entry((name.clone(), kind)).or_default();
             total.0 += len as usize;
             total.1 += f64::from(sum);
         }
@@ -99,6 +109,9 @@ impl GradientClipBuffers {
                     && let Some(sections) = full_attention_qkv_sections.remove(&name)
                 {
                     component["qkv_sections_squared_l2"] = sections;
+                }
+                if let Some(sections) = outer_qkv_sections.remove(&name) {
+                    component["qkv_sections_squared_l2"] = json!(sections);
                 }
                 component
             })
@@ -140,11 +153,18 @@ fn full_attention_qkv_squared_l2(sums: &[f32]) -> Option<Value> {
 }
 
 fn find_name(ranges: &[(String, u64, usize)], ptr: u64, len: usize) -> AppResult<String> {
+    Ok(find_range(ranges, ptr, len)?.0.clone())
+}
+
+fn find_range(
+    ranges: &[(String, u64, usize)],
+    ptr: u64,
+    len: usize,
+) -> AppResult<&(String, u64, usize)> {
     ranges
         .iter()
-        .find_map(|(name, start, count)| {
-            (ptr >= *start && ptr + len as u64 * 4 <= *start + *count as u64 * 4)
-                .then(|| name.clone())
+        .find(|(_, start, count)| {
+            ptr >= *start && ptr + len as u64 * 4 <= *start + *count as u64 * 4
         })
         .ok_or_else(|| format!("unmapped native gradient range ptr={ptr:#x} len={len}").into())
 }
@@ -152,6 +172,26 @@ fn find_name(ranges: &[(String, u64, usize)], ptr: u64, len: usize) -> AppResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outer_hnet_clip_chunks_cover_each_kda_projection() {
+        use crate::training::hnet::outer_qkv_gradient_section;
+        use rust_kernels_cuda::optimizer::GRAD_CLIP_VALUES_PER_CHUNK as CHUNK;
+
+        // The 512-column H-Net weight has 2176 rows after TMA alignment.
+        let values = 2176 * 512;
+        let mut sections = BTreeMap::new();
+        for offset in (0..values).step_by(CHUNK) {
+            let name = outer_qkv_gradient_section("hnet.decoder.0.qkv", values, offset, CHUNK)
+                .expect("each clip chunk must fit one packed KDA projection");
+            *sections.entry(name).or_insert(0) += CHUNK;
+        }
+        for name in ["query", "key", "value", "decay"] {
+            assert_eq!(sections[name], 512 * 512);
+        }
+        assert_eq!(sections["beta"], (512 / gpt2_nvfp4::KDA_CHUNK_SIZE) * 512);
+        assert_eq!(sections["padding"], values - 4 * 512 * 512 - sections["beta"]);
+    }
 
     #[test]
     fn full_attention_qkv_sections_follow_dw_tile_rows() {
