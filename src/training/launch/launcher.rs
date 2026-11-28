@@ -18,19 +18,25 @@ use super::render::{BoxedMetricsRenderer, default_renderer};
 use super::strategy::CudaTrainingStrategy;
 use crate::AppResult;
 use crate::training::data::{VALIDATION_WINDOWS, validation_target_byte_count};
-use crate::training::{TokenDataLoader, debug_metrics};
+use crate::training::{
+    TokenDataLoader, debug_metrics,
+    hnet::{EvaluationData, evaluate_hnet},
+};
 
 pub(crate) fn launch_from_args() -> AppResult {
     // Validate arguments before loading a dataset or initializing CUDA.
     let args = TrainArgs::parse();
     if let Some(run) = args.evaluate_hnet.as_deref() {
-        return crate::training::hnet::evaluate_hnet(
-            run,
-            args.hnet_holdout_bytes
-                .as_deref()
-                .expect("clap requires the H-Net holdout"),
-            args.evaluation_output.as_deref(),
-        );
+        let input = if let Some(answers) = args.validation_answers.as_deref() {
+            EvaluationData::Answers(answers)
+        } else {
+            EvaluationData::Documents(
+                args.hnet_holdout_bytes
+                    .as_deref()
+                    .expect("clap requires H-Net evaluation data"),
+            )
+        };
+        return evaluate_hnet(run, input, args.evaluation_output.as_deref());
     }
     if let Some(path) = args.hnet_training_bytes.as_deref() {
         let config = args.hnet_config();

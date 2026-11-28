@@ -3,7 +3,7 @@ use super::{TokenDataLoader, Trainer};
 use crate::{AppResult, reference_validation as reference};
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN};
 use std::{fs, path::Path, time::Instant};
-mod answers;
+pub(super) mod answers;
 mod causality;
 mod input;
 mod repeatability;

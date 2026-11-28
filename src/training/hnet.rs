@@ -10,6 +10,7 @@ use rust_kernels_cuda::{
 use super::{Trainer, forward::ForwardInput, learning_rate::schedule_free_beta, schedule_free};
 use crate::AppResult;
 
+mod answers;
 mod bytes;
 mod hierarchy;
 mod launch;
@@ -19,8 +20,8 @@ mod parameters;
 mod projection;
 mod snapshot;
 
-pub(super) use launch::evaluate as evaluate_hnet;
 pub(super) use launch::run as run_hnet_training;
+pub(super) use launch::{EvaluationData, evaluate as evaluate_hnet};
 
 const OUTER_LAYERS: usize = 4;
 

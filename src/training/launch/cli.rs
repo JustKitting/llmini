@@ -12,6 +12,7 @@ use super::config::TrainConfig;
 #[command(group(clap::ArgGroup::new("evaluation_input").args(["validation_documents","validation_answers"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("model_evaluation").args(["evaluate_model","evaluate_hnet"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("hnet_action").args(["hnet_training_bytes","evaluate_hnet"]).multiple(false)))]
+#[command(group(clap::ArgGroup::new("hnet_evaluation_input").args(["hnet_holdout_bytes","validation_answers"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("complete_engram").args(["engram_mhc","bounded_swiglu_engram_mhc","value_rms_engram_mhc","stationary_rope_engram_mhc"]).multiple(true)))]
 pub(super) struct TrainArgs {
     /// Hash-bound native replay record for a verified numerical graph repair.
@@ -46,7 +47,7 @@ pub(super) struct TrainArgs {
     pub(super) hnet_holdout_bytes: Option<PathBuf>,
 
     /// Evaluate the saved H-Net backbone and outer weights from a training run directory.
-    #[arg(long, requires = "hnet_holdout_bytes", conflicts_with_all = [
+    #[arg(long, requires = "hnet_evaluation_input", conflicts_with_all = [
         "dataset", "training_shards", "checkpoint_action", "steps", "max_seconds", "eval_interval",
         "latent_feedback", "mhc", "complete_engram", "bounded_swiglu", "value_rms", "stationary_rope"
     ])]
@@ -121,7 +122,7 @@ pub(super) struct TrainArgs {
     pub(super) validation_documents: Option<PathBuf>,
 
     /// Held-out JSONL records with task, prompt, and answer fields. Score the answer bytes.
-    #[arg(long, requires = "evaluate_model")]
+    #[arg(long, requires = "model_evaluation")]
     pub(super) validation_answers: Option<PathBuf>,
 
     /// JSON destination for checkpoint evaluation. H-Net also prints the result.

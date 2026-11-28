@@ -11,10 +11,28 @@ use super::input::Window;
 
 #[derive(Deserialize)]
 #[serde(crate = "burn::serde")]
-struct Answer {
-    task: String,
-    prompt: String,
-    answer: String,
+pub(in crate::training) struct Answer {
+    pub task: String,
+    pub prompt: String,
+    pub answer: String,
+}
+
+pub(in crate::training) fn load(path: &Path) -> AppResult<(String, Vec<Answer>)> {
+    let data = fs::read_to_string(path)?;
+    let mut answers = Vec::new();
+    for (index, line) in data.lines().enumerate() {
+        let location = || format!("{}:{}", path.display(), index + 1);
+        let item: Answer =
+            serde_json::from_str(line).map_err(|err| format!("{}: {err}", location()))?;
+        if item.task.trim().is_empty() || item.prompt.is_empty() || item.answer.is_empty() {
+            return Err(format!("{}: task, prompt and answer must be nonempty", location()).into());
+        }
+        answers.push(item);
+    }
+    if answers.is_empty() {
+        return Err("the answer file is empty".into());
+    }
+    Ok((format!("{:x}", Sha256::digest(data.as_bytes())), answers))
 }
 
 #[derive(Default)]
@@ -42,9 +60,6 @@ fn mean_task_bits_per_byte(tasks: &BTreeMap<String, Score>) -> f64 {
 }
 
 fn plan(tokenizer: &TrainingTokenizer, item: &Answer) -> AppResult<Vec<Window>> {
-    if item.task.trim().is_empty() || item.prompt.is_empty() || item.answer.is_empty() {
-        return Err("task, prompt and answer must be nonempty".into());
-    }
     let boundary = item.prompt.len();
     let tokens =
         tokenizer.encode_ordinary_with_offsets(&format!("{}{}", item.prompt, item.answer))?;
@@ -91,22 +106,17 @@ pub(in crate::training) fn run(
     if !checkpoint.is_file() {
         return Err(format!("checkpoint does not exist: {}", checkpoint.display()).into());
     }
-    let data = fs::read_to_string(answers)?;
+    let (answer_sha, records) = load(answers)?;
     let tokenizer = TrainingTokenizer::from_default_assets()?;
     let mut tasks = BTreeMap::<String, Score>::new();
     let mut windows = Vec::new();
-    for (line_index, line) in data.lines().enumerate() {
-        let item: Answer = serde_json::from_str(line)
-            .map_err(|err| format!("{}:{}: {err}", answers.display(), line_index + 1))?;
+    for (line_index, item) in records.into_iter().enumerate() {
         let plans = plan(&tokenizer, &item)
             .map_err(|err| format!("{}:{}: {err}", answers.display(), line_index + 1))?;
         let score = tasks.entry(item.task.clone()).or_default();
         score.examples += 1;
         score.bytes += item.answer.len();
         windows.extend(plans.into_iter().map(|window| (item.task.clone(), window)));
-    }
-    if windows.is_empty() {
-        return Err("the answer file is empty".into());
     }
 
     let checkpoint_sha = reference_validation::sha256(checkpoint)?;
@@ -158,7 +168,7 @@ pub(in crate::training) fn run(
     }
     let result = json!({
         "status":"completed", "checkpoint":checkpoint, "checkpoint_sha256":checkpoint_sha,
-        "answer_file":answers, "answer_file_sha256":format!("{:x}", Sha256::digest(data.as_bytes())),
+        "answer_file":answers, "answer_file_sha256":answer_sha,
         "tokenizer":TOKENIZER_NAME, "context_tokens":GPT2_SEQ_LEN,
         "stride_tokens":reference_validation::STRIDE, "teacher_forced":true,
         "optimizer_updates":trainer.buffers.optimizer_state.step,
