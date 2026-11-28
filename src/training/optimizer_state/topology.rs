@@ -22,10 +22,10 @@ pub struct OptimizerStateBuffers {
     pub(in crate::training) step: u32,
     pub(in crate::training) schedule_free_weight_sum: f32,
     pub(in crate::training) update_skip: UpdateSkipState,
-    pub(in crate::training) token_embedding: TokenEmbeddingState,
+    pub(in crate::training) token_embedding: Option<TokenEmbeddingState>,
     pub(in crate::training) xsa_alphas: AdamState,
     pub(in crate::training) ln_f: LayerNormState,
-    pub(in crate::training) next_latent: NextLatState,
+    pub(in crate::training) next_latent: Option<NextLatState>,
     pub(in crate::training) blocks: [BlockState; GPT2_N_LAYER],
     adam_schedule_amax_ptrs: DeviceBuffer<u64>,
     adam_schedule_amax_count: u32,
@@ -40,19 +40,28 @@ impl OptimizerStateBuffers {
         decode: &Nvfp4DecodeModule,
         optimizer: &OptimizerModule,
         uploaded: &UploadedModel,
+        token_head: bool,
     ) -> Result<Self, DriverError> {
         let init = StateInit::new(stream, decode, optimizer, super::super::symexp_lin::beta());
-        let token_embedding = TokenEmbeddingState::new(init, &uploaded.token_embedding)?;
+        let token_embedding = token_head
+            .then(|| TokenEmbeddingState::new(init, &uploaded.token_embedding))
+            .transpose()?;
         let xsa_alphas = AdamState::new(init, &uploaded.xsa_alphas)?;
         let ln_f = LayerNormState::new(init, &uploaded.ln_f)?;
-        let next_latent = NextLatState::new(init, &uploaded.next_latent)?;
+        let next_latent = token_head
+            .then(|| NextLatState::new(init, &uploaded.next_latent))
+            .transpose()?;
         let blocks = block_array(|i| BlockState::new(init, &uploaded.blocks[i], i))?;
 
         let mut adam_schedule_amax_ptrs = Vec::new();
-        token_embedding.push_schedule_amax_ptr(&mut adam_schedule_amax_ptrs);
+        if let Some(embedding) = &token_embedding {
+            embedding.push_schedule_amax_ptr(&mut adam_schedule_amax_ptrs);
+        }
         adam_schedule_amax_ptrs.push(xsa_alphas.schedule_amax_ptr());
         ln_f.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
-        next_latent.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
+        if let Some(next_latent) = &next_latent {
+            next_latent.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);
+        }
         let backbone_start = adam_schedule_amax_ptrs.len();
         for block in &blocks {
             block.push_schedule_amax_ptrs(&mut adam_schedule_amax_ptrs);

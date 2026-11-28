@@ -78,6 +78,8 @@ pub(super) fn rejected_next_latent_output_transform(
     let optimizer = &trainer.buffers.optimizer_state;
     let state = &optimizer
         .next_latent
+        .as_ref()
+        .ok_or("NextLat optimizer state is unavailable")?
         .output_projection
         .weight_muon
         .symexp_lin;
@@ -134,24 +136,11 @@ pub(super) fn scale_summary(trainer: &Trainer) -> AppResult<Option<String>> {
         add(&block.mlp_up.weight_muon)?;
         add(&block.mlp_down.weight_muon)?;
     }
-    add(&trainer
-        .buffers
-        .optimizer_state
-        .next_latent
-        .input_projection
-        .weight_muon)?;
-    add(&trainer
-        .buffers
-        .optimizer_state
-        .next_latent
-        .transition
-        .weight_muon)?;
-    add(&trainer
-        .buffers
-        .optimizer_state
-        .next_latent
-        .output_projection
-        .weight_muon)?;
+    if let Some(next_latent) = &trainer.buffers.optimizer_state.next_latent {
+        add(&next_latent.input_projection.weight_muon)?;
+        add(&next_latent.transition.weight_muon)?;
+        add(&next_latent.output_projection.weight_muon)?;
+    }
 
     if let Some(engram) = &trainer.engram {
         for state in engram.modules.iter().flat_map(|e| &e.projector_states) {

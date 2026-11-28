@@ -56,8 +56,9 @@ impl TrainBuffers {
     ) -> Result<Self, DriverError> {
         let backward = BackwardBuffers::new(stream, token_head)?;
         let next_latent_grads = NextLatGradBuffers::new(stream, token_head)?;
-        let optimizer_state =
-            OptimizerStateBuffers::new(stream, &runtime.decode, &runtime.optimizer, uploaded)?;
+        let optimizer_state = OptimizerStateBuffers::new(
+            stream, &runtime.decode, &runtime.optimizer, uploaded, token_head,
+        )?;
         let (muon_tables, grad_clip) = if token_head {
             let tables = MuonPointerTables::new(
                 stream,

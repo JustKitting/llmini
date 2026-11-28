@@ -1,9 +1,10 @@
 use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 use gpt2_nvfp4::{
-    attention_headwise_gate_enabled, uses_exclusive_self_attention, uses_full_attention,
-    AttentionLogSumExp, BlockForwardSaved, BlockForwardTape, HiddenState, MlpActivation,
+    attention_headwise_gate_enabled, selective_attention_enabled, uses_exclusive_self_attention,
+    uses_full_attention, AttentionDims, AttentionLogSumExp, BlockForwardSaved, BlockForwardTape,
+    HiddenState, MlpActivation,
     QkvActivation, GPT2_BATCH_SIZE, GPT2_FULL_ATTENTION_WINDOW, GPT2_MLP_ROUTE_MASKS, GPT2_N_HEAD,
-    GPT2_N_LAYER, GPT2_SEQ_LEN,
+    GPT2_N_LAYER, GPT2_SEQ_LEN, GPT2_TOKEN_ROWS,
 };
 
 use rust_kernels_cuda::f16_tc_matmul::windowed_score_columns;
@@ -38,6 +39,17 @@ impl BlockTapeBuffers {
         cache_kda: bool,
     ) -> Result<Self, DriverError> {
         let full_attention = uses_full_attention(block_index);
+        let qkv_len = if full_attention && !cache_kda {
+            let dims = AttentionDims::new(true);
+            let mask_columns = if selective_attention_enabled() {
+                GPT2_FULL_ATTENTION_WINDOW.min(GPT2_SEQ_LEN)
+            } else {
+                0
+            };
+            GPT2_TOKEN_ROWS * (dims.qkv_dim as usize + mask_columns)
+        } else {
+            QkvActivation::LEN
+        };
         let kda_intermediate = || {
             (cache_kda && !full_attention)
                 .then(|| zero(stream, HiddenState::LEN))
@@ -46,7 +58,7 @@ impl BlockTapeBuffers {
         Ok(Self {
             ln_1: LayerNormTapeBuffers::new(stream)?,
             qkv_input: RowwiseTapeBuffers::gpt2_rows(stream, HiddenState::LEN)?,
-            qkv: zero(stream, QkvActivation::LEN)?,
+            qkv: zero(stream, qkv_len)?,
             attention_out: zero(stream, HiddenState::LEN)?,
             headwise_gate_input: if !full_attention
                 && (attention_headwise_gate_enabled() || uses_exclusive_self_attention(false))

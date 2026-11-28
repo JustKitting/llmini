@@ -172,7 +172,7 @@ fn verify(budget: Option<usize>, standalone_mhc: bool) -> AppResult {
     assert!(
         matches!(
             &t.buffers.optimizer_state.token_embedding,
-            super::optimizer_state::TokenEmbeddingState::Ember(_)
+            Some(super::optimizer_state::TokenEmbeddingState::Ember(_))
         ),
         "verify the active Ember embedding; never replace it with Adam for the fixture"
     );

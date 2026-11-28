@@ -19,7 +19,7 @@ pub(in crate::training::diagnostics) fn collect_update_snapshots(
     grad_scale: f32,
 ) -> AppResult<Vec<PendingTensorUpdateDiagnostics>> {
     let mut collector = UpdateSnapshotCollector::new(stream, step, average_coefficient, grad_scale);
-    if let Some(adam) = state.token_embedding.as_adam() {
+    if let Some(adam) = state.token_embedding.as_ref().and_then(|embedding| embedding.as_adam()) {
         collector.push_adam(
             "token_embedding",
             &uploaded.token_embedding,

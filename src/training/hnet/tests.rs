@@ -636,12 +636,8 @@ fn native_routed_backbone_executes_and_reverses_real_blocks() -> AppResult {
     let state = &trainer.buffers.optimizer_state;
     let before_block_affine = state.blocks[0].ln_1.bias.z_master.to_host_vec(&stream)?;
     let before_final_affine = state.ln_f.weight.z_master.to_host_vec(&stream)?;
-    let before_next_latent_scale = state
-        .next_latent
-        .transition
-        .weight_muon
-        .schedule_amax
-        .to_host_vec(&stream)?;
+    assert!(state.next_latent.is_none());
+    assert!(state.token_embedding.is_none());
     let before_embedding_scale = trainer
         .uploaded
         .token_embedding
@@ -659,15 +655,8 @@ fn native_routed_backbone_executes_and_reverses_real_blocks() -> AppResult {
         state.ln_f.weight.z_master.to_host_vec(&stream)?,
         before_final_affine
     );
-    assert_eq!(
-        state
-            .next_latent
-            .transition
-            .weight_muon
-            .schedule_amax
-            .to_host_vec(&stream)?,
-        before_next_latent_scale
-    );
+    assert!(state.next_latent.is_none());
+    assert!(state.token_embedding.is_none());
     assert_eq!(
         trainer
             .uploaded

@@ -35,6 +35,7 @@ impl Trainer {
             &self.runtime.decode,
             &self.runtime.optimizer,
             uploaded.as_ref().unwrap_or(&self.uploaded),
+            self.buffers.optimizer_state.token_embedding.is_some(),
         )?;
         if let Some(uploaded) = uploaded {
             self.uploaded = uploaded;

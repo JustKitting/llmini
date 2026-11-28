@@ -156,8 +156,10 @@ impl Trainer {
             dump.file,
             "name\tcount\tnonfinite\tfirst_bad\tmax_finite_abs\tmax_finite_index\tmax_finite_value\tfinite_rms"
         )?;
-        dump.f32("token_embedding.z", state.token_embedding.z_master())?;
-        dump.f32("token_embedding.x", state.token_embedding.x_master())?;
+        if let Some(embedding) = &state.token_embedding {
+            dump.f32("token_embedding.z", embedding.z_master())?;
+            dump.f32("token_embedding.x", embedding.x_master())?;
+        }
         dump.adam("xsa_alphas", &state.xsa_alphas)?;
         dump.norm("ln_f", &state.ln_f)?;
         for (i, b) in state.blocks.iter().enumerate() {
@@ -172,11 +174,12 @@ impl Trainer {
             dump.linear(&format!("{n}.mlp_up"), &b.mlp_up)?;
             dump.linear(&format!("{n}.mlp_down"), &b.mlp_down)?;
         }
-        let n = &state.next_latent;
-        dump.norm("next_latent.norm", &n.norm)?;
-        dump.linear("next_latent.input_projection", &n.input_projection)?;
-        dump.linear("next_latent.transition", &n.transition)?;
-        dump.linear("next_latent.output_projection", &n.output_projection)?;
+        if let Some(n) = &state.next_latent {
+            dump.norm("next_latent.norm", &n.norm)?;
+            dump.linear("next_latent.input_projection", &n.input_projection)?;
+            dump.linear("next_latent.transition", &n.transition)?;
+            dump.linear("next_latent.output_projection", &n.output_projection)?;
+        }
         if let Some(e) = &self.engram {
             for e in &e.modules {
                 let gradients = e.named_gradients();

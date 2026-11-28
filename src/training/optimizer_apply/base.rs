@@ -30,7 +30,7 @@ pub(super) struct BaseAdamUpdateArgs<'a> {
 
 pub(super) fn update_base_adam(args: BaseAdamUpdateArgs<'_>) -> Result<(), DriverError> {
     let token_embedding_ms = if args.next_latent_grads.is_some() {
-        match &mut args.state.token_embedding {
+        match args.state.token_embedding.as_mut().ok_or(DriverError(1))? {
             super::super::optimizer_state::TokenEmbeddingState::Adam(state) => {
                 let mut adam = AdamUpdate::new(
                     args.stream,
@@ -103,7 +103,7 @@ pub(super) fn update_base_adam(args: BaseAdamUpdateArgs<'_>) -> Result<(), Drive
                 weights: &mut args.uploaded.next_latent,
                 grads,
                 scratch: args.scratch,
-                state: &mut args.state.next_latent,
+                state: args.state.next_latent.as_mut().ok_or(DriverError(1))?,
                 step: args.step,
                 average_coefficient: args.average_coefficient,
                 grad_scale: args.grad_scale,

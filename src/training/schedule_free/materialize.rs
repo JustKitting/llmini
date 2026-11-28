@@ -82,7 +82,7 @@ fn materialize_training_graph(
     if next_latent_grads.is_some() {
         materializer.token_embedding(
             &mut uploaded.token_embedding,
-            &state.token_embedding,
+            state.token_embedding.as_ref().ok_or(DriverError(1))?,
             &grads.d_lm_head_weight,
         )?;
     }
@@ -103,7 +103,7 @@ fn materialize_training_graph(
         materialize_next_latent(
             &mut materializer,
             &mut uploaded.next_latent,
-            &state.next_latent,
+            state.next_latent.as_ref().ok_or(DriverError(1))?,
             next_latent_grads,
             reuse_muon_amax,
         )?;
@@ -151,19 +151,20 @@ pub(in crate::training) fn materialize_evaluation_weights(
         false,
     );
 
-    materializer.master(
-        &mut uploaded.token_embedding,
-        state.token_embedding.x_master(),
-    )?;
+    if let Some(embedding) = &state.token_embedding {
+        materializer.master(&mut uploaded.token_embedding, embedding.x_master())?;
+    }
     if gpt2_nvfp4::exclusive_self_attention_enabled() {
         materializer.master(&mut uploaded.xsa_alphas, &state.xsa_alphas.x_master)?;
     }
     materialize_evaluation_layer_norm(&mut materializer, &mut uploaded.ln_f, &state.ln_f)?;
-    materialize_evaluation_next_latent(
-        &mut materializer,
-        &mut uploaded.next_latent,
-        &state.next_latent,
-    )?;
+    if let Some(next_latent) = &state.next_latent {
+        materialize_evaluation_next_latent(
+            &mut materializer,
+            &mut uploaded.next_latent,
+            next_latent,
+        )?;
+    }
 
     for (block_index, (block, state)) in uploaded
         .blocks

@@ -39,7 +39,7 @@ fn native_standalone_feedback_global_rejection_preserves_all_training_state() ->
     assert!(t.engram.is_none() && t.mhc.is_none());
     assert!(matches!(
         &t.buffers.optimizer_state.token_embedding,
-        crate::training::optimizer_state::TokenEmbeddingState::Ember(_)
+        Some(crate::training::optimizer_state::TokenEmbeddingState::Ember(_))
     ));
     let flat = (0..B * (S + 1))
         .map(|i| {
