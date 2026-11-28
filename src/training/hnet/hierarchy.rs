@@ -24,6 +24,7 @@ use super::{
 use crate::{AppResult, training::runtime::Runtime, upload::UploadedNvfp4};
 
 pub(super) struct HierarchyBatch<'a> {
+    pub inputs: &'a DeviceBuffer<u32>,
     pub embeddings: &'a mut DeviceBuffer<f32>,
     pub valid_lengths: &'a DeviceBuffer<u32>,
     pub targets: &'a DeviceBuffer<u32>,
@@ -41,6 +42,7 @@ struct EmbeddedBatch {
 impl EmbeddedBatch {
     fn view(&mut self) -> HierarchyBatch<'_> {
         HierarchyBatch {
+            inputs: &self.inputs,
             embeddings: &mut self.embeddings,
             valid_lengths: &self.lengths,
             targets: &self.targets,
@@ -288,7 +290,9 @@ impl Trainer {
         let stream = self.runtime.stream.clone();
         let mut embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)
             .map_err(|error| format!("byte embedding: {error}"))?;
-        let adjoints = self.backward_hnet(scratch, embedded.view(), weights, gradients, ratio, rng)?;
+        let adjoints = self.backward_hnet(
+            scratch, embedded.view(), embedding, weights, gradients, ratio, rng,
+        )?;
         let mut lookup = DeviceBuffer::zeroed(&stream, embedding.len)?;
         self.runtime
             .optimizer
@@ -396,19 +400,20 @@ impl Trainer {
         &mut self,
         scratch: &mut HierarchyScratch,
         batch: HierarchyBatch<'_>,
+        embedding: &UploadedNvfp4,
         weights: HierarchyWeights<'_>,
         gradients: OuterGradients<'_>,
         ratio: RatioObjective,
         rng: &mut Gpt2Rng,
     ) -> AppResult<HierarchyAdjoints> {
-        let encoder = forward_stack(
+        drop(forward_stack(
             &self.runtime,
             &mut scratch.outer,
             &mut self.buffers.scratch.attention_core,
             weights.encoder,
             batch.embeddings,
         )
-        .map_err(|error| format!("outer encoder: {error}"))?;
+        .map_err(|error| format!("outer encoder: {error}"))?);
         let (encoded, encoder_normalization) = normalize_outer(
             &scratch.norms,
             &self.runtime,
@@ -524,6 +529,24 @@ impl Trainer {
                 .norms
                 .backward(&stream, encoder_normalization, &d_encoded)
                 .map_err(|error| format!("outer encoder normalization backward: {error}"))?;
+        // Rebuild the original encoder tape after the decoder tape is gone.
+        // The byte input, weights and stream are the same as in the forward pass.
+        self.runtime.embedding.token_embedding(EmbeddingArgs {
+            stream: &stream,
+            tokens: batch.inputs,
+            token_embedding: embedding.device(),
+            residual: batch.embeddings,
+            hidden_len: (batch.inputs.len() as u32) * scratch.shape.features,
+            embedding_dim: scratch.shape.features,
+        })?;
+        let encoder = forward_stack(
+            &self.runtime,
+            &mut scratch.outer,
+            &mut self.buffers.scratch.attention_core,
+            weights.encoder,
+            batch.embeddings,
+        )
+        .map_err(|error| format!("outer encoder tape reconstruction: {error}"))?;
         let embeddings = backward_stack(
             &self.runtime,
             &mut scratch.outer,
