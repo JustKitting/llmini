@@ -1,6 +1,7 @@
 use cuda_core::DeviceBuffer;
-use gpt2_nvfp4::Gpt2Rng;
-use rust_kernels_cuda::hnet_stage::RatioObjective;
+use gpt2_nvfp4::{GPT2_N_HEAD, Gpt2Rng};
+use rust_kernels_cuda::{hnet_stage::RatioObjective, optimizer::KDA_QK_CLIP_TAU};
+use serde_json::{Value, json};
 
 use super::{Trainer, bytes::ByteBatch, hierarchy::HierarchyScratch, parameters::Parameters};
 use crate::{
@@ -62,6 +63,34 @@ mod tests {
 }
 
 impl Trainer {
+    // The norms are produced by backward even on a rejected update. Its
+    // previous clipping factors are stale, so only report those on acceptance.
+    pub(super) fn backbone_qk_report(&self, skipped: bool) -> AppResult<Value> {
+        let stream = &self.runtime.stream;
+        let norms = self
+            .buffers
+            .scratch
+            .attention_core
+            .qk_norm_max()
+            .to_host_vec(stream)?;
+        let factors = (!skipped)
+            .then(|| self.buffers.optimizer.kda_clip_factors.to_host_vec(stream))
+            .transpose()?;
+        let layers: Vec<_> = norms
+            .chunks_exact(2 * GPT2_N_HEAD)
+            .enumerate()
+            .map(|(layer, norms)| {
+                let (query, key) = norms.split_at(GPT2_N_HEAD);
+                let start = layer * GPT2_N_HEAD;
+                json!({
+                    "query_norm_max":query, "key_norm_max":key,
+                    "applied_factor":factors.as_ref().map(|v| &v[start..start + GPT2_N_HEAD]),
+                })
+            })
+            .collect();
+        Ok(json!({"tau":KDA_QK_CLIP_TAU, "layers":layers}))
+    }
+
     pub(super) fn train_hnet_step(
         &mut self,
         scratch: &mut HierarchyScratch,

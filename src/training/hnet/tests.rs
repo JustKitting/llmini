@@ -466,7 +466,17 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     assert_eq!(trainer.buffers.optimizer_state.step, 1);
     let gradient_components = trainer.completed_gradient_components(1, step.optimizer.grad_norm)?;
     assert_eq!(gradient_components["global_norm_reconciles"], true);
+    let accepted_qk = trainer.backbone_qk_report(false)?;
+    let rejected_qk = trainer.backbone_qk_report(true)?;
+    assert_eq!(accepted_qk["layers"][0]["query_norm_max"], rejected_qk["layers"][0]["query_norm_max"]);
+    assert_eq!(
+        accepted_qk["layers"][0]["applied_factor"].as_array().unwrap().len(),
+        gpt2_nvfp4::GPT2_N_HEAD
+    );
+    assert!(rejected_qk["layers"][0]["applied_factor"].is_null());
     let names = gradient_components["components"].as_array().unwrap();
+    let backbone_qkv = names.iter().find(|entry| entry["name"] == "blocks.0.attn_qkv.weight").unwrap();
+    assert!(backbone_qkv["qkv_sections_squared_l2"]["key"].as_f64().unwrap() >= 0.0);
     for expected in ["hnet.encoder.0.qkv", "hnet.decoder.0.qkv", "hnet.router.query"] {
         assert!(names.iter().any(|entry| entry["name"] == expected));
     }

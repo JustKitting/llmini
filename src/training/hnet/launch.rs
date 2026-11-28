@@ -213,6 +213,7 @@ pub(in crate::training) fn run(
             snapshot["skip_grad_norm_spike"] = json!(optimizer.skip_grad_norm_spike);
             snapshot["skip_non_finite"] = json!(optimizer.skip_non_finite);
             snapshot["outer_kda_norm_max"] = scratch.outer.qk_norm_report(&trainer.runtime)?;
+            snapshot["backbone_qk"] = trainer.backbone_qk_report(optimizer.update_skipped)?;
             serde_json::to_writer(&mut *file, &snapshot)?;
             writeln!(file)?;
             file.flush()?;

@@ -52,7 +52,7 @@ impl GradientClipBuffers {
         let sums = self.chunk_sums.to_host_vec(stream)?;
         let matrix_sums = self.matrix_sums.to_host_vec(stream)?;
         let mut totals: BTreeMap<(String, &'static str), (usize, f64)> = BTreeMap::new();
-        let mut full_attention_qkv_sections = BTreeMap::new();
+        let mut attention_qkv_sections = BTreeMap::new();
         let mut outer_qkv_sections = BTreeMap::<String, BTreeMap<&str, f64>>::new();
         for ((ptr, len), sum) in ptrs.into_iter().zip(lens).zip(sums) {
             let (name, start, values) = find_range(&ranges, ptr, len as usize)?;
@@ -86,11 +86,10 @@ impl GradientClipBuffers {
                 let tile_sums = &matrix_sums[start..start + count];
                 let square = sum_tiles(tile_sums);
                 if name.ends_with(".attn_qkv.weight")
-                    && desc.rows as usize == attention_trainable_qkv_dim(true)
                     && desc.cols as usize == GPT2_N_EMBD
-                    && let Some(sections) = full_attention_qkv_squared_l2(tile_sums)
+                    && let Some(sections) = attention_qkv_squared_l2(tile_sums, desc.rows as usize)
                 {
-                    full_attention_qkv_sections.insert(name.clone(), sections);
+                    attention_qkv_sections.insert(name.clone(), sections);
                 }
                 let total = totals.entry((name, "muon_matrix")).or_default();
                 total.0 += len;
@@ -106,7 +105,7 @@ impl GradientClipBuffers {
                     "l2":sum.sqrt(), "share_of_squared_norm":sum/square,
                     "finite":sum.is_finite() && sum >= 0.0});
                 if kind == "muon_matrix"
-                    && let Some(sections) = full_attention_qkv_sections.remove(&name)
+                    && let Some(sections) = attention_qkv_sections.remove(&name)
                 {
                     component["qkv_sections_squared_l2"] = sections;
                 }
@@ -130,26 +129,34 @@ fn sum_tiles(sums: &[f32]) -> f64 {
     sums.iter().map(|&value| f64::from(value)).sum()
 }
 
-fn full_attention_qkv_squared_l2(sums: &[f32]) -> Option<Value> {
+fn attention_qkv_squared_l2(sums: &[f32], rows: usize) -> Option<Value> {
     // Fused dW dispatch maps weight rows to grid Y and input columns to grid X.
     // Store order is blockIdx.y * gridDim.x + blockIdx.x.
     let tile_height = TILE_M as usize;
     let tiles_across = GPT2_N_EMBD.div_ceil(TILE_N as usize);
     let projection_tiles = (GPT2_N_EMBD / tile_height) * tiles_across;
-    let total_tiles = attention_trainable_qkv_dim(true).div_ceil(tile_height) * tiles_across;
-    if !GPT2_N_EMBD.is_multiple_of(tile_height) || sums.len() != total_tiles {
+    let total_tiles = rows.div_ceil(tile_height) * tiles_across;
+    let full_attention = rows == attention_trainable_qkv_dim(true);
+    if (!full_attention && rows != attention_trainable_qkv_dim(false))
+        || !GPT2_N_EMBD.is_multiple_of(tile_height)
+        || sums.len() != total_tiles
+    {
         return None;
     }
 
     let (query, rest) = sums.split_at(projection_tiles);
     let (key, rest) = rest.split_at(projection_tiles);
-    let (value, head_gate) = rest.split_at(projection_tiles);
-    Some(json!({
-        "query": sum_tiles(query),
-        "key": sum_tiles(key),
-        "value": sum_tiles(value),
-        "head_gate": (!head_gate.is_empty()).then(|| sum_tiles(head_gate)),
-    }))
+    let (value, rest) = rest.split_at(projection_tiles);
+    let mut values =
+        json!({"query":sum_tiles(query), "key":sum_tiles(key), "value":sum_tiles(value)});
+    if full_attention {
+        values["head_gate"] = json!((!rest.is_empty()).then(|| sum_tiles(rest)));
+    } else {
+        let (decay, beta_and_padding) = rest.split_at(projection_tiles);
+        values["decay"] = json!(sum_tiles(decay));
+        values["beta_and_padding"] = json!(sum_tiles(beta_and_padding));
+    }
+    Some(values)
 }
 
 fn find_name(ranges: &[(String, u64, usize)], ptr: u64, len: usize) -> AppResult<String> {
@@ -190,14 +197,20 @@ mod tests {
             assert_eq!(sections[name], 512 * 512);
         }
         assert_eq!(sections["beta"], (512 / gpt2_nvfp4::KDA_CHUNK_SIZE) * 512);
-        assert_eq!(sections["padding"], values - 4 * 512 * 512 - sections["beta"]);
+        assert_eq!(
+            sections["padding"],
+            values - 4 * 512 * 512 - sections["beta"]
+        );
     }
 
     #[test]
     fn full_attention_qkv_sections_follow_dw_tile_rows() {
         let tile_height = TILE_M as usize;
         if !GPT2_N_EMBD.is_multiple_of(tile_height) {
-            assert_eq!(full_attention_qkv_squared_l2(&[]), None);
+            assert_eq!(
+                attention_qkv_squared_l2(&[], attention_trainable_qkv_dim(true)),
+                None
+            );
             return;
         }
         let columns = GPT2_N_EMBD.div_ceil(TILE_N as usize);
@@ -212,7 +225,28 @@ mod tests {
             sums[3 * projection_rows * columns] = 8.0;
             expected["head_gate"] = json!(8.0);
         }
-        assert_eq!(full_attention_qkv_squared_l2(&sums), Some(expected));
-        assert_eq!(full_attention_qkv_squared_l2(&sums[1..]), None);
+        let trainable = attention_trainable_qkv_dim(true);
+        assert_eq!(attention_qkv_squared_l2(&sums, trainable), Some(expected));
+        assert_eq!(attention_qkv_squared_l2(&sums[1..], trainable), None);
+    }
+
+    #[test]
+    fn kda_qkv_sections_preserve_each_dw_tile_total() {
+        let tile_height = TILE_M as usize;
+        let rows = attention_trainable_qkv_dim(false);
+        if !GPT2_N_EMBD.is_multiple_of(tile_height) {
+            assert_eq!(attention_qkv_squared_l2(&[], rows), None);
+            return;
+        }
+        let across = GPT2_N_EMBD.div_ceil(TILE_N as usize);
+        let mut sums = vec![0.0; rows.div_ceil(tile_height) * across];
+        let section_tiles = (GPT2_N_EMBD / tile_height) * across;
+        for section in 0..5 {
+            sums[section * section_tiles] = (1 << section) as f32;
+        }
+        assert_eq!(
+            attention_qkv_squared_l2(&sums, rows),
+            Some(json!({"query":1.0,"key":2.0,"value":4.0,"decay":8.0,"beta_and_padding":16.0}))
+        );
     }
 }
