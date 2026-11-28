@@ -219,7 +219,18 @@ fn native_mhc_full_graph_gradients_checkpoint_and_causality() -> AppResult {
 #[test]
 #[ignore = "native full B8/L16/d2048 recomputation, all33 original-vs-rebuilt tapes, no training screen"]
 fn native_mhc_checkpoint_windows_preserve_every_forward_and_backward_operand() -> AppResult {
-    let mut t = Trainer::new_mhc(0x47505432)?;
+    let mut t = if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC {
+        Trainer::new_engram_mhc_with_options(
+            0x47505432,
+            crate::training::engram::MultistreamOptions {
+                requested_values: Some(500_000_000),
+                second_layer: Some(8),
+                ..Default::default()
+            },
+        )?
+    } else {
+        Trainer::new_mhc(0x47505432)?
+    };
     let mhc = t.mhc.as_mut().unwrap();
     assert_eq!(
         mhc.checkpoints.iter().map(|c| c.index).collect::<Vec<_>>(),
