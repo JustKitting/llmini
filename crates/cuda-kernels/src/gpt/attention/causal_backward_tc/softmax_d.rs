@@ -1,6 +1,7 @@
 use cuda_device::{DisjointSlice, SharedArray, thread, warp};
 
 use crate::attention::CausalAttentionParams;
+use crate::attention::causal_tc::stable_mask_mass;
 use crate::attention::layout::{hidden_index, row_index};
 use crate::block_reduce::block_sum_shared_f32;
 use crate::f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32};
@@ -10,11 +11,12 @@ use crate::warp_reduce::warp_sum_f32;
 pub(super) const CENTER_WARPS: usize = 4;
 pub(super) const CENTER_THREADS: u32 = 32 * CENTER_WARPS as u32;
 
-/// Center with the same represented probabilities and dP that produce dS.
-/// Normalize their saved mass, and apply importance weights only after centering.
+/// Center with the represented probabilities and dP that produce dS.
+/// Include the zero-value StableMask entries before applying tile weights.
 pub(super) fn centered_ds_body(
     probs: &[u16],
     dot: &[f32],
+    log_sum_exp: &[f32],
     tile_scales: &[f32],
     mut ds: DisjointSlice<u16>,
     sampled: u32,
@@ -28,7 +30,8 @@ pub(super) fn centered_ds_body(
     let lane = warp::lane_id();
     let warp_index = tid / 32;
     let batch_head = batch * params.head_count + head;
-    let row_base = ((batch_head * params.seq_len + query) * params.seq_len) as usize;
+    let row = (batch_head * params.seq_len + query) as usize;
+    let row_base = row * params.seq_len as usize;
     let first_key = params.first_visible_key(query);
     let valid = batch * params.seq_len + query < params.row_count;
     let anchor = if valid {
@@ -37,8 +40,18 @@ pub(super) fn centered_ds_body(
         0.0
     };
 
-    let mut mass = 0.0;
-    let mut weighted = 0.0;
+    let pseudo_mass = if valid && tid == 0 && params.stable_mask_gamma > 0.0 {
+        stable_mask_mass(query, log_sum_exp[row], &params)
+    } else {
+        0.0
+    };
+    let mut mass = pseudo_mass;
+    // A fixed pseudo-key has dP = 0, so its contribution relative to the anchor is -anchor.
+    let mut weighted = if pseudo_mass == 0.0 {
+        0.0
+    } else {
+        -pseudo_mass * anchor
+    };
     let mut key = first_key + tid;
     if valid {
         while key <= query {

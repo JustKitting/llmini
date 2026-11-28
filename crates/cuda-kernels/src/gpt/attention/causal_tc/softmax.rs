@@ -264,7 +264,11 @@ fn stable_mask_max(query: u32, params: &CausalAttentionParams) -> f32 {
 }
 
 #[inline(always)]
-fn stable_mask_mass(query: u32, max_score: f32, params: &CausalAttentionParams) -> f32 {
+pub(in crate::attention) fn stable_mask_mass(
+    query: u32,
+    log_scale: f32,
+    params: &CausalAttentionParams,
+) -> f32 {
     let gamma = params.stable_mask_gamma;
     let future_count = params.seq_len - (query + 1);
     if gamma <= 0.0 || future_count == 0 {
@@ -276,5 +280,5 @@ fn stable_mask_mass(query: u32, max_score: f32, params: &CausalAttentionParams) 
     let first_logit = -((query + 1) as f32) * gamma;
     let ratio = exp_f32(-gamma);
     let geometric_sum = (1.0 - exp_f32(-gamma * future_count as f32)) / (1.0 - ratio);
-    exp_f32(first_logit - max_score) * geometric_sum
+    exp_f32(first_logit - log_scale) * geometric_sum
 }

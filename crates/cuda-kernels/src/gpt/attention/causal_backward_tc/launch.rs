@@ -26,32 +26,36 @@ impl AttentionModule {
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.causal_attention_backward_tc_impl(args, false, false)
+        self.causal_attention_backward_tc_impl(args, false, None)
     }
 
     pub fn causal_attention_backward_tc_dense_value(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.causal_attention_backward_tc_impl(args, true, false)
+        self.causal_attention_backward_tc_impl(args, true, None)
     }
 
     pub fn causal_attention_backward_tc_centered(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
         dense_value_gradient: bool,
+        stable_mask_gamma: f32,
     ) -> Result<u32, DriverError> {
         assert!(args.reuse_forward_probs);
-        self.causal_attention_backward_tc_impl(args, dense_value_gradient, true)
+        self.causal_attention_backward_tc_impl(args, dense_value_gradient, Some(stable_mask_gamma))
     }
 
     fn causal_attention_backward_tc_impl(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
         dense_value_gradient: bool,
-        center_scores: bool,
+        centered_stable_mask_gamma: Option<f32>,
     ) -> Result<u32, DriverError> {
-        let params = args.params();
+        let params = args
+            .params()
+            .with_stable_mask_gamma(centered_stable_mask_gamma.unwrap_or_default());
+        let center_scores = centered_stable_mask_gamma.is_some();
         let CausalAttentionBackwardTcArgs {
             reuse_forward_probs,
             forward_probs_f16,
@@ -195,11 +199,12 @@ impl AttentionModule {
                     },
                     params.attention_window,
                 )?;
-                kernels.centered_attention_ds_kernel(
+                kernels.centered_attention_ds_with_stable_mask_kernel(
                     stream,
                     launch_config((seq_len, head_count, batch_size), CENTER_THREADS),
                     probs_half,
                     &*scratch.scores,
+                    log_sum_exp,
                     &*scratch.p,
                     &mut *scratch.ds_half,
                     u32::from(sampled),

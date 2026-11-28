@@ -30,18 +30,26 @@ pub(super) mod module {
     }
 
     #[kernel]
-    pub fn centered_attention_ds_kernel(
+    pub fn centered_attention_ds_with_stable_mask_kernel(
         probs: &[u16],
         dot: &[f32],
+        log_sum_exp: &[f32],
         tile_scales: &[f32],
         ds: DisjointSlice<u16>,
         sampled: u32,
         params: CausalAttentionParams,
     ) {
         static mut REDUCE: SharedArray<f32, CENTER_WARPS> = SharedArray::UNINIT;
-        centered_ds_body(probs, dot, tile_scales, ds, sampled, params, unsafe {
-            &mut REDUCE
-        });
+        centered_ds_body(
+            probs,
+            dot,
+            log_sum_exp,
+            tile_scales,
+            ds,
+            sampled,
+            params,
+            unsafe { &mut REDUCE },
+        );
     }
 
     #[kernel]

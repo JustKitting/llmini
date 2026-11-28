@@ -4,7 +4,7 @@ use rust_kernels_cuda::attention::CausalAttentionBackwardTcArgs;
 use super::types::AttentionCoreBackwardArgs;
 use crate::{
     AttentionDims, GPT2_ATTENTION_BACKWARD_TILE_BUDGET, GPT2_FULL_ATTENTION_WINDOW,
-    partial_key_offset_enabled, selective_attention_enabled,
+    partial_key_offset_enabled, selective_attention_enabled, stable_mask_gamma,
 };
 
 pub fn causal_attention_backward(
@@ -60,7 +60,11 @@ pub fn causal_attention_backward(
     };
     if args.use_full_attention {
         args.module
-            .causal_attention_backward_tc_centered(tc_args, crate::GPT2_FULL_ATTN_DENSE_DV)
+            .causal_attention_backward_tc_centered(
+                tc_args,
+                crate::GPT2_FULL_ATTN_DENSE_DV,
+                stable_mask_gamma(),
+            )
             .map(Some)
     } else if crate::GPT2_KDA_FULL_STATE_BACKWARD {
         args.module.kda_attention_backward_tc(tc_args).map(Some)

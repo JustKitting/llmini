@@ -39,6 +39,11 @@ fn canonical_qk_scale_storage(
 #[test]
 fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths()
 -> Result<(), Box<dyn Error>> {
+    selective_attention_backward_case(0.0)?;
+    selective_attention_backward_case(0.7)
+}
+
+fn selective_attention_backward_case(gamma: f32) -> Result<(), Box<dyn Error>> {
     const SEQ: usize = 64;
     const HEADS: usize = 2;
     const HEAD_DIM: usize = 8;
@@ -98,9 +103,19 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
         attention_window: SEQ as u32,
         partial_key_offset: false,
         selective_attention: true,
-        stable_mask_gamma: 0.0,
+        stable_mask_gamma: gamma,
     })?;
 
+    let first_prob = f16::f16_bits_to_f32(probabilities_f16.to_host_vec(&stream)?[0]);
+    let first_lse = log_sum_exp.to_host_vec(&stream)?[0];
+    let pseudo_mass = if gamma == 0.0 {
+        0.0
+    } else {
+        (1..SEQ)
+            .map(|key| (-gamma * key as f32 - first_lse).exp())
+            .sum()
+    };
+    let expected_first = first_prob * pseudo_mass / (first_prob + pseudo_mass);
     let run_backward = |tile_budget, dense_value, centered| -> Result<Vec<f32>, Box<dyn Error>> {
         let mut softmax_d = DeviceBuffer::<f32>::zeroed(&stream, HEADS * SEQ)?;
         let mut qk_norm_max = DeviceBuffer::<f32>::zeroed(&stream, 2 * HEADS)?;
@@ -144,17 +159,24 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
             backward_tile_budget: tile_budget,
         };
         if centered {
-            attention.causal_attention_backward_tc_centered(args, dense_value)?;
+            attention.causal_attention_backward_tc_centered(args, dense_value, gamma)?;
         } else {
             attention.causal_attention_backward_tc(args)?;
         }
         let score_gradients = backward_scratch.args().ds_half.to_host_vec(&stream)?;
-        if centered {
+        if centered && gamma == 0.0 {
             for head in 0..HEADS {
                 let singleton = score_gradients[head * SEQ * SEQ];
                 assert_eq!(singleton & 0x7fff, 0, "singleton attention score gradient");
             }
-        } else {
+        } else if centered && tile_budget == 0.0 {
+            let singleton = f16::f16_bits_to_f32(score_gradients[0]);
+            assert!(expected_first > 0.1);
+            assert!(
+                (singleton - expected_first).abs() < 3.0e-4,
+                "StableMask singleton score gradient: actual={singleton} expected={expected_first}"
+            );
+        } else if !centered && gamma == 0.0 {
             assert_eq!(
                 score_gradients[0], 0x8c00,
                 "legacy singleton score gradient"
@@ -163,7 +185,9 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
         Ok(d_qkv.to_host_vec(&stream)?)
     };
 
-    run_backward(0.0, false, false)?;
+    if gamma == 0.0 {
+        run_backward(0.0, false, false)?;
+    }
     let dense_gradients = run_backward(0.0, false, true)?;
     let all_tiles_sparse_gradients = run_backward(100.0, false, true)?;
     common::assert_slice_close(&all_tiles_sparse_gradients, &dense_gradients, 2.0e-5);
@@ -202,6 +226,7 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
             SEQ,
             HEADS,
             HEAD_DIM,
+            gamma,
         )?;
 
         let mut minus_values = qkv_values.clone();
@@ -216,6 +241,7 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
             SEQ,
             HEADS,
             HEAD_DIM,
+            gamma,
         )?;
 
         let expected = (plus - minus) / (2.0 * EPS);
@@ -1415,6 +1441,7 @@ fn selective_forward_loss(
     seq_len: usize,
     head_count: usize,
     head_dim: usize,
+    gamma: f32,
 ) -> Result<f32, Box<dyn Error>> {
     let embedding = head_count * head_dim;
     let (qk_scale_bytes, qk_scale_scales) = canonical_qk_scale_storage(stream, 0_u8)?;
@@ -1449,7 +1476,7 @@ fn selective_forward_loss(
         attention_window: seq_len as u32,
         partial_key_offset: false,
         selective_attention: true,
-        stable_mask_gamma: 0.0,
+        stable_mask_gamma: gamma,
     })?;
     Ok(out
         .to_host_vec(stream)?
