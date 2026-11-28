@@ -7,7 +7,7 @@ use rust_kernels_cuda::attention::{
 use super::tensors::AttentionForwardArgs;
 use crate::types::HiddenStateDevice;
 use crate::{
-    AttentionDims, GPT2_FULL_ATTENTION_WINDOW, attention_headwise_gate_offset,
+    AttentionDims, GPT2_FULL_ATTENTION_WINDOW, GPT2_SEQ_LEN, attention_headwise_gate_offset,
     partial_key_offset_enabled, selective_attention_enabled, stable_mask_gamma,
     uses_exclusive_self_attention,
 };
@@ -173,7 +173,11 @@ pub(super) fn forward_impl<'a, 'scratch>(
         },
     };
     if args.use_full_attention {
-        args.module.causal_attention_tc(attention_args)?;
+        // Compact scoring omits padding but retains the compiled horizon
+        // for StableMask's virtual future logits.
+        let horizon = hidden.seq_len.max(GPT2_SEQ_LEN as u32);
+        args.module
+            .causal_attention_tc_with_stable_mask_horizon(attention_args, horizon)?;
     } else {
         args.module.kda_attention_tc(attention_args)?;
     }

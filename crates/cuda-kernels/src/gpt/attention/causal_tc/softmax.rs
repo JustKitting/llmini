@@ -23,6 +23,7 @@ struct SoftmaxRow<'a> {
     query: u32,
     tid: u32,
     params: &'a CausalAttentionParams,
+    stable_mask_horizon: u32,
 }
 
 pub(super) fn softmax_body(
@@ -43,6 +44,7 @@ pub(super) fn softmax_body(
         query,
         tid,
         params: &params,
+        stable_mask_horizon: params.seq_len,
     };
     if row >= params.row_count {
         zero_prob_row(&mut probs, ctx);
@@ -83,9 +85,18 @@ pub(super) fn softmax_f16_body(
     probs: DisjointSlice<u16>,
     log_sum_exp: DisjointSlice<f32>,
     params: CausalAttentionParams,
+    stable_mask_horizon: u32,
     reduce: &mut SharedArray<f32, REDUCE_ELEMENTS>,
 ) {
-    softmax_f16_impl::<false>(scores, &[], probs, log_sum_exp, params, reduce);
+    softmax_f16_impl::<false>(
+        scores,
+        &[],
+        probs,
+        log_sum_exp,
+        params,
+        stable_mask_horizon,
+        reduce,
+    );
 }
 
 pub(super) fn softmax_selective_f16_body(
@@ -94,9 +105,18 @@ pub(super) fn softmax_selective_f16_body(
     probs: DisjointSlice<u16>,
     log_sum_exp: DisjointSlice<f32>,
     params: CausalAttentionParams,
+    stable_mask_horizon: u32,
     reduce: &mut SharedArray<f32, REDUCE_ELEMENTS>,
 ) {
-    softmax_f16_impl::<true>(scores, mask_values, probs, log_sum_exp, params, reduce);
+    softmax_f16_impl::<true>(
+        scores,
+        mask_values,
+        probs,
+        log_sum_exp,
+        params,
+        stable_mask_horizon,
+        reduce,
+    );
 }
 
 fn softmax_f16_impl<const SELECTIVE: bool>(
@@ -105,6 +125,7 @@ fn softmax_f16_impl<const SELECTIVE: bool>(
     mut probs: DisjointSlice<u16>,
     mut log_sum_exp: DisjointSlice<f32>,
     params: CausalAttentionParams,
+    stable_mask_horizon: u32,
     reduce: &mut SharedArray<f32, REDUCE_ELEMENTS>,
 ) {
     let query = thread::blockIdx_x();
@@ -118,6 +139,7 @@ fn softmax_f16_impl<const SELECTIVE: bool>(
         query,
         tid,
         params: &params,
+        stable_mask_horizon,
     };
     if row >= params.row_count {
         zero_prob_row_f16(&mut probs, ctx);
@@ -199,7 +221,11 @@ fn query_max<const SELECTIVE: bool>(
     reduce: &mut SharedArray<f32, REDUCE_ELEMENTS>,
 ) -> f32 {
     let mut local = if ctx.tid == 0 {
-        stable_mask_max(ctx.query, ctx.params)
+        stable_mask_max(
+            ctx.query,
+            ctx.params.stable_mask_gamma,
+            ctx.stable_mask_horizon,
+        )
     } else {
         NEG_INFINITY
     };
@@ -222,7 +248,12 @@ fn query_denom<const SELECTIVE: bool>(
     reduce: &mut SharedArray<f32, REDUCE_ELEMENTS>,
 ) -> f32 {
     let mut local = if ctx.tid == 0 {
-        stable_mask_mass(ctx.query, max_score, ctx.params)
+        stable_mask_mass(
+            ctx.query,
+            max_score,
+            ctx.params.stable_mask_gamma,
+            ctx.stable_mask_horizon,
+        )
     } else {
         0.0
     };
@@ -255,18 +286,17 @@ fn masked_score<const SELECTIVE: bool>(
 }
 
 #[inline(always)]
-fn stable_mask_max(query: u32, params: &CausalAttentionParams) -> f32 {
-    if params.stable_mask_gamma > 0.0 && query + 1 < params.seq_len {
-        -((query + 1) as f32) * params.stable_mask_gamma
+fn stable_mask_max(query: u32, gamma: f32, horizon: u32) -> f32 {
+    if gamma > 0.0 && query + 1 < horizon {
+        -((query + 1) as f32) * gamma
     } else {
         NEG_INFINITY
     }
 }
 
 #[inline(always)]
-fn stable_mask_mass(query: u32, max_score: f32, params: &CausalAttentionParams) -> f32 {
-    let gamma = params.stable_mask_gamma;
-    let future_count = params.seq_len - (query + 1);
+fn stable_mask_mass(query: u32, max_score: f32, gamma: f32, horizon: u32) -> f32 {
+    let future_count = horizon - (query + 1);
     if gamma <= 0.0 || future_count == 0 {
         return 0.0;
     }

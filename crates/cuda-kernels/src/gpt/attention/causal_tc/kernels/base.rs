@@ -82,10 +82,18 @@ pub(super) mod module {
         probs: DisjointSlice<u16>,
         log_sum_exp: DisjointSlice<f32>,
         params: CausalAttentionParams,
+        stable_mask_horizon: u32,
     ) {
         static mut REDUCE: SharedArray<f32, { super::super::super::softmax::REDUCE_ELEMENTS }> =
             SharedArray::UNINIT;
-        softmax_f16_body(scores, probs, log_sum_exp, params, unsafe { &mut REDUCE });
+        softmax_f16_body(
+            scores,
+            probs,
+            log_sum_exp,
+            params,
+            stable_mask_horizon,
+            unsafe { &mut REDUCE },
+        );
     }
 
     #[kernel]
@@ -95,12 +103,19 @@ pub(super) mod module {
         probs: DisjointSlice<u16>,
         log_sum_exp: DisjointSlice<f32>,
         params: CausalAttentionParams,
+        stable_mask_horizon: u32,
     ) {
         static mut REDUCE: SharedArray<f32, { super::super::super::softmax::REDUCE_ELEMENTS }> =
             SharedArray::UNINIT;
-        softmax_selective_f16_body(scores, mask_values, probs, log_sum_exp, params, unsafe {
-            &mut REDUCE
-        });
+        softmax_selective_f16_body(
+            scores,
+            mask_values,
+            probs,
+            log_sum_exp,
+            params,
+            stable_mask_horizon,
+            unsafe { &mut REDUCE },
+        );
     }
 
     #[kernel]

@@ -15,6 +15,16 @@ impl AttentionModule {
         &self,
         args: CausalAttentionTcArgs<'_, '_, '_>,
     ) -> Result<(), DriverError> {
+        let horizon = args.seq_len;
+        self.causal_attention_tc_with_stable_mask_horizon(args, horizon)
+    }
+
+    pub fn causal_attention_tc_with_stable_mask_horizon(
+        &self,
+        args: CausalAttentionTcArgs<'_, '_, '_>,
+        stable_mask_horizon: u32,
+    ) -> Result<(), DriverError> {
+        assert!(stable_mask_horizon >= args.seq_len);
         let params = args.params();
         let batch_head = args.batch_size * args.head_count;
         let scratch = args.scratch;
@@ -133,6 +143,7 @@ impl AttentionModule {
                     &mut *probs_half,
                     args.log_sum_exp,
                     params,
+                    stable_mask_horizon,
                 )?;
         } else {
             self.causal_attention_tc
@@ -144,6 +155,7 @@ impl AttentionModule {
                     &mut *probs_half,
                     args.log_sum_exp,
                     params,
+                    stable_mask_horizon,
                 )?;
         }
         if params.attention_window == args.seq_len {
