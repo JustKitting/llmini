@@ -35,8 +35,8 @@ pub(super) struct OuterScratch {
     shape: Shape,
     projection: TmaNvfp4DeviceScaleDescriptors,
     qkv_backward: LinearBackwardMsEdenScratchBuffers,
-    output_backward: LinearBackwardMsEdenScratchBuffers,
-    features: DeviceBuffer<f32>,
+    pub(super) output_backward: LinearBackwardMsEdenScratchBuffers,
+    pub(super) features: DeviceBuffer<f32>,
     qkv: DeviceBuffer<f32>,
     d_qkv: DeviceBuffer<f32>,
     row_amax: DeviceBuffer<f32>,
@@ -303,7 +303,6 @@ impl OuterTape<'_> {
         let stream = &runtime.stream;
         let width = shape.width as usize;
         let weights = self.weights;
-        let mut d_input = DeviceBuffer::zeroed(stream, features)?;
         if adjoints.qkv.len() != width * shape.qkv as usize
             || adjoints.output.len() != width * width
             || adjoints.norm_scale.len() != width
@@ -328,6 +327,7 @@ impl OuterTape<'_> {
             scale_seed,
             precomputed_e_amax_chunks: None,
         })?;
+        drop(self.mixed);
         let attention = attention.args();
         // Full-state correction reduces the active columns after their final
         // write. The unused projection columns stay zero.
@@ -370,6 +370,8 @@ impl OuterTape<'_> {
                     backward_mask_seed: 0,
                     backward_tile_budget: 0.0,
                 })?;
+        drop(self.qkv);
+        drop(self.chunk_states);
         runtime.linear.backward_ms_eden(LinearBackwardMsEdenArgs {
             stream,
             quant_module: &runtime.quant,
@@ -387,6 +389,8 @@ impl OuterTape<'_> {
             scale_seed: scale_seed.wrapping_add(1),
             precomputed_e_amax_chunks: Some(qkv_amax_chunks),
         })?;
+        drop(self.normalized);
+        let mut d_input = DeviceBuffer::zeroed(stream, features)?;
         runtime
             .layer_norm_backward
             .backward_params_xhat_f16(LayerNormBackwardParamArgs {

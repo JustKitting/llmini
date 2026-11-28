@@ -4,8 +4,7 @@ use rust_kernels_cuda::{
     f16_tc_matmul::F16ConvertArgs,
     hnet_stage::{StageBackward, StageShape},
     linear_backward::{
-        LinearBackwardInputTranspose, LinearBackwardMsEdenArgs, LinearBackwardMsEdenScratchBuffers,
-        LinearBackwardWeightTranspose,
+        LinearBackwardInputTranspose, LinearBackwardMsEdenArgs, LinearBackwardWeightTranspose,
     },
     lm_head::LmHeadTmaArgs,
     nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors,
@@ -13,6 +12,8 @@ use rust_kernels_cuda::{
 };
 
 use crate::{AppResult, training::runtime::Runtime, upload::UploadedNvfp4};
+
+use super::outer::OuterScratch;
 
 #[derive(Clone, Copy)]
 pub(super) struct StageWeights<'a> {
@@ -27,6 +28,10 @@ pub(super) struct StageProjections<'a> {
     pub query: DeviceBuffer<u16>,
     pub key: DeviceBuffer<u16>,
     pub residual: DeviceBuffer<f32>,
+    pub tape: StageProjectionTape<'a>,
+}
+
+pub(super) struct StageProjectionTape<'a> {
     saved: RowwiseNvfp4Buffers,
     weights: StageWeights<'a>,
 }
@@ -38,12 +43,12 @@ pub(super) struct StageParameterAdjoints {
     pub residual_bias: DeviceBuffer<f32>,
 }
 
+/// The router projections and outer blocks use the same feature workspace
+/// on the trainer stream. Each retains only its own forward tape.
 pub(super) struct StageProjectionScratch {
     rows: u32,
     width: u32,
     descriptors: TmaNvfp4DeviceScaleDescriptors,
-    linear: LinearBackwardMsEdenScratchBuffers,
-    intermediate: DeviceBuffer<f32>,
     row_amax: DeviceBuffer<f32>,
 }
 
@@ -68,9 +73,8 @@ impl StageProjectionScratch {
                 "H-Net router and residual projections need aligned outer rows and width".into(),
             );
         }
-        let values = rows
-            .checked_mul(width)
-            .ok_or("outer projection size overflows")? as usize;
+        rows.checked_mul(width)
+            .ok_or("outer projection size overflows")?;
         width
             .checked_mul(width)
             .ok_or("outer parameter size overflows")?;
@@ -79,13 +83,6 @@ impl StageProjectionScratch {
             rows,
             width,
             descriptors: TmaNvfp4DeviceScaleDescriptors::new(stream)?,
-            linear: LinearBackwardMsEdenScratchBuffers::new(
-                stream,
-                rows as usize,
-                width as usize,
-                width as usize,
-            )?,
-            intermediate: DeviceBuffer::zeroed(stream, values)?,
             row_amax: DeviceBuffer::zeroed(stream, rows as usize)?,
         })
     }
@@ -93,6 +90,7 @@ impl StageProjectionScratch {
     pub fn forward<'a>(
         &mut self,
         runtime: &Runtime,
+        outer: &mut OuterScratch,
         weights: StageWeights<'a>,
         encoded: &DeviceBuffer<f32>,
     ) -> AppResult<StageProjections<'a>> {
@@ -133,14 +131,14 @@ impl StageProjectionScratch {
                 descriptors: &mut self.descriptors,
                 input: saved.rowwise(),
                 weight: weight.device(),
-                logits: &mut self.intermediate,
+                logits: &mut outer.features,
                 token_count: self.rows,
                 input_dim: self.width,
                 vocab_size: self.width,
             })?;
             runtime.f16_tc_matmul.fp32_to_f16(F16ConvertArgs {
                 stream,
-                src: &self.intermediate,
+                src: &outer.features,
                 dst: output,
                 element_count: values,
             })?;
@@ -161,8 +159,7 @@ impl StageProjectionScratch {
             query,
             key,
             residual,
-            saved,
-            weights,
+            tape: StageProjectionTape { saved, weights },
         })
     }
 
@@ -170,7 +167,8 @@ impl StageProjectionScratch {
     pub fn backward(
         &mut self,
         runtime: &Runtime,
-        tape: StageProjections<'_>,
+        outer: &mut OuterScratch,
+        tape: StageProjectionTape<'_>,
         route: &StageBackward,
         d_skip: &DeviceBuffer<f32>,
         d_encoded: &mut DeviceBuffer<f32>,
@@ -181,7 +179,6 @@ impl StageProjectionScratch {
         if [d_skip, d_encoded, &route.d_queries, &route.d_keys]
             .iter()
             .any(|buffer| buffer.len() != values as usize)
-            || tape.encoded.len() != values as usize
         {
             return Err("H-Net projection adjoints have the wrong dimensions".into());
         }
@@ -216,8 +213,8 @@ impl StageProjectionScratch {
                 e: output_gradient,
                 weight_t: LinearBackwardWeightTranspose::Nvfp4(weight.device()),
                 input_t: LinearBackwardInputTranspose::RowwiseNvfp4(tape.saved.rowwise()),
-                scratch: self.linear.as_args(),
-                dinput: &mut self.intermediate,
+                scratch: outer.output_backward.as_args(),
+                dinput: &mut outer.features,
                 dweight: weight_gradient,
                 dbias,
                 token_count: self.rows,
@@ -231,7 +228,7 @@ impl StageProjectionScratch {
                 .residual
                 .grad_accumulate(ResidualGradAccumulateArgs {
                     stream,
-                    branch: &self.intermediate,
+                    branch: &outer.features,
                     out: d_encoded,
                     len: values,
                 })?;
