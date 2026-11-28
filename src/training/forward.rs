@@ -178,7 +178,7 @@ impl Trainer {
             mlp_route_scores: &mut buffers.mlp_route_scores,
             mlp_route_masks: &mut buffers.mlp_route_masks,
             logits: &mut buffers.logits,
-            tape: readout.then(|| buffers.tape.tape()),
+            tape: (readout && prepare_backward).then(|| buffers.tape.tape()),
         };
         let mut hook = |index: usize,
                         hidden: &mut gpt2_nvfp4::HiddenStateDevice<'_>|
