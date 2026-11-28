@@ -4,7 +4,7 @@ use gpt2_nvfp4::{
 };
 use rust_kernels_cuda::{
     attention::{CausalAttentionBackwardTcArgs, CausalAttentionTcArgs},
-    layer_norm::GptLayerNormSaveXhatF16Args,
+    layer_norm::{GptLayerNormArgs, GptLayerNormSaveXhatF16Args},
     layer_norm_backward::{LayerNormBackwardInputAddArgs, LayerNormBackwardParamArgs},
     linear_backward::{
         LinearBackwardInputTranspose, LinearBackwardMsEdenArgs, LinearBackwardMsEdenScratchBuffers,
@@ -44,6 +44,8 @@ pub(super) struct OuterScratch {
     qkv: DeviceBuffer<f32>,
     d_qkv: DeviceBuffer<f32>,
     row_amax: DeviceBuffer<f32>,
+    forward_mean: DeviceBuffer<f32>,
+    forward_inv_std: DeviceBuffer<f32>,
     log_sum_exp: DeviceBuffer<f32>,
     qk_norm_max: DeviceBuffer<f32>,
     unused_qk_scale_grad: DeviceBuffer<f32>,
@@ -62,6 +64,10 @@ pub(super) struct OuterTape<'a> {
     weights: OuterWeights<'a>,
     normalized: RowwiseNvfp4Buffers,
     mixed: RowwiseNvfp4Buffers,
+    saved: Option<SavedOuter>,
+}
+
+struct SavedOuter {
     xhat: DeviceBuffer<u16>,
     mean: DeviceBuffer<f32>,
     inv_std: DeviceBuffer<f32>,
@@ -166,6 +172,8 @@ impl OuterScratch {
             // unused columns at zero for the projection's weight adjoint.
             d_qkv: DeviceBuffer::zeroed(stream, qkv_values)?,
             row_amax: DeviceBuffer::zeroed(stream, rows as usize)?,
+            forward_mean: DeviceBuffer::zeroed(stream, rows as usize)?,
+            forward_inv_std: DeviceBuffer::zeroed(stream, rows as usize)?,
             log_sum_exp: DeviceBuffer::zeroed(stream, attention_rows)?,
             qk_norm_max: DeviceBuffer::zeroed(stream, 4 * heads as usize * OUTER_LAYERS)?,
             unused_qk_scale_grad: DeviceBuffer::zeroed(stream, heads as usize)?,
@@ -178,6 +186,7 @@ impl OuterScratch {
         attention: &mut AttentionCoreScratchBuffers,
         weights: OuterWeights<'a>,
         residual: &mut DeviceBuffer<f32>,
+        save_backward: bool,
     ) -> AppResult<OuterTape<'a>> {
         let shape = self.shape;
         let stream = &runtime.stream;
@@ -200,29 +209,52 @@ impl OuterScratch {
             weights,
             normalized: RowwiseNvfp4Buffers::new(stream, features, shape.rows as usize)?,
             mixed: RowwiseNvfp4Buffers::new(stream, features, shape.rows as usize)?,
-            xhat: DeviceBuffer::zeroed(stream, features)?,
-            mean: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
-            inv_std: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
-            qkv: DeviceBuffer::zeroed(stream, (shape.rows * shape.qkv) as usize)?,
-            chunk_states: DeviceBuffer::zeroed(stream, features)?,
+            saved: if save_backward {
+                Some(SavedOuter {
+                    xhat: DeviceBuffer::zeroed(stream, features)?,
+                    mean: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
+                    inv_std: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
+                    qkv: DeviceBuffer::zeroed(stream, (shape.rows * shape.qkv) as usize)?,
+                    chunk_states: DeviceBuffer::zeroed(stream, features)?,
+                })
+            } else {
+                None
+            },
         };
-        runtime
-            .layer_norm
-            .gpt_layer_norm_save_xhat_f16(GptLayerNormSaveXhatF16Args {
+        if let Some(saved) = tape.saved.as_mut() {
+            runtime
+                .layer_norm
+                .gpt_layer_norm_save_xhat_f16(GptLayerNormSaveXhatF16Args {
+                    stream,
+                    residual,
+                    weight: weights.norm_scale.device(),
+                    bias: weights.norm_bias.device(),
+                    normalized: &mut self.features,
+                    normalized_amax: &mut self.row_amax,
+                    xhat_f16: &mut saved.xhat,
+                    mean: &mut saved.mean,
+                    inv_std: &mut saved.inv_std,
+                    row_count: shape.rows,
+                    embedding_dim: shape.width,
+                    epsilon: GPT2_LAYER_NORM_EPSILON,
+                    output_scale: 1.0,
+                })?;
+        } else {
+            runtime.layer_norm.gpt_layer_norm(GptLayerNormArgs {
                 stream,
                 residual,
                 weight: weights.norm_scale.device(),
                 bias: weights.norm_bias.device(),
                 normalized: &mut self.features,
                 normalized_amax: &mut self.row_amax,
-                xhat_f16: &mut tape.xhat,
-                mean: &mut tape.mean,
-                inv_std: &mut tape.inv_std,
+                mean: &mut self.forward_mean,
+                inv_std: &mut self.forward_inv_std,
                 row_count: shape.rows,
                 embedding_dim: shape.width,
                 epsilon: GPT2_LAYER_NORM_EPSILON,
                 output_scale: 1.0,
             })?;
+        }
         tape.normalized.scratch().quantize_precomputed_amax(
             &runtime.quant,
             stream,
@@ -242,14 +274,20 @@ impl OuterScratch {
             input_dim: shape.width,
             vocab_size: shape.qkv,
         })?;
+        let (qkv_f16, attention_out_f16) = match tape.saved.as_mut() {
+            Some(SavedOuter {
+                qkv, chunk_states, ..
+            }) => (Some(qkv), Some(chunk_states)),
+            None => (None, None),
+        };
         runtime.attention.kda_attention_tc(CausalAttentionTcArgs {
             stream,
             tc_module: &runtime.f16_tc_matmul,
             qkv: &self.qkv,
             qk_scale: weights.norm_scale.device(),
             out: &mut self.features,
-            qkv_f16: Some(&mut tape.qkv),
-            attention_out_f16: Some(&mut tape.chunk_states),
+            qkv_f16,
+            attention_out_f16,
             forward_probs_f16: None,
             kda_v_new: None,
             kda_akk_inv: None,
@@ -321,6 +359,15 @@ impl OuterTape<'_> {
         if scratch.shape != shape || gradient.len() != features {
             return Err("H-Net outer gradient does not match the forward block shape".into());
         }
+        let SavedOuter {
+            xhat,
+            mean,
+            inv_std,
+            qkv,
+            chunk_states,
+        } = self
+            .saved
+            .ok_or("H-Net outer backward state was not saved")?;
         let stream = &runtime.stream;
         let width = shape.width as usize;
         let weights = self.weights;
@@ -361,8 +408,8 @@ impl OuterTape<'_> {
                     tc_module: &runtime.f16_tc_matmul,
                     reuse_forward_probs: false,
                     forward_probs_f16: None,
-                    qkv: &self.qkv,
-                    attention_out: &self.chunk_states,
+                    qkv: &qkv,
+                    attention_out: &chunk_states,
                     kda_v_new: None,
                     kda_akk_inv: None,
                     kda_w: None,
@@ -391,8 +438,8 @@ impl OuterTape<'_> {
                     backward_mask_seed: 0,
                     backward_tile_budget: 0.0,
                 })?;
-        drop(self.qkv);
-        drop(self.chunk_states);
+        drop(qkv);
+        drop(chunk_states);
         runtime.linear.backward_ms_eden(LinearBackwardMsEdenArgs {
             stream,
             quant_module: &runtime.quant,
@@ -416,10 +463,10 @@ impl OuterTape<'_> {
             .layer_norm_backward
             .backward_params_xhat_f16(LayerNormBackwardParamArgs {
                 stream,
-                residual: &self.xhat,
+                residual: &xhat,
                 d_normalized: &scratch.features,
-                mean: &self.mean,
-                inv_std: &self.inv_std,
+                mean: &mean,
+                inv_std: &inv_std,
                 d_weight: adjoints.norm_scale,
                 d_bias: adjoints.norm_bias,
                 output_scale: 1.0,
@@ -430,10 +477,10 @@ impl OuterTape<'_> {
             .layer_norm_backward
             .backward_input_add_xhat_f16(LayerNormBackwardInputAddArgs {
                 stream,
-                residual: &self.xhat,
+                residual: &xhat,
                 d_normalized: &scratch.features,
-                mean: &self.mean,
-                inv_std: &self.inv_std,
+                mean: &mean,
+                inv_std: &inv_std,
                 weight: weights.norm_scale.device(),
                 direct: gradient,
                 d_residual: &mut d_input,
@@ -477,9 +524,9 @@ mod tests {
         let input: Vec<_> = (0..features)
             .map(|_| (rng.next_u32() % 65) as f32 / 32.0 - 1.0)
             .collect();
-        let original = DeviceBuffer::from_host(stream, &input)?;
+        let mut original = DeviceBuffer::from_host(stream, &input)?;
         let mut in_place = DeviceBuffer::from_host(stream, &input)?;
-        let tape = scratch.forward(&runtime, &mut attention, weights, &mut in_place)?;
+        let tape = scratch.forward(&runtime, &mut attention, weights, &mut in_place, true)?;
         let mut separate = DeviceBuffer::zeroed(stream, features)?;
         runtime.lm_head.logits_tma(LmHeadTmaArgs {
             stream,
@@ -512,8 +559,20 @@ mod tests {
                 .zip(&expected)
                 .all(|(&new, &old)| new.is_finite() && new.to_bits() == old.to_bits())
         );
+        drop(expected);
+        drop(tape);
+        let forward_only =
+            scratch.forward(&runtime, &mut attention, weights, &mut original, false)?;
+        assert!(forward_only.saved.is_none());
+        assert!(
+            original
+                .to_host_vec(stream)?
+                .iter()
+                .zip(&got)
+                .all(|(&new, &old)| new.to_bits() == old.to_bits())
+        );
         println!(
-            "hnet_outer_residual_bitwise_match rows={} features={features}",
+            "hnet_outer_residual_and_forward_only_bitwise_match rows={} features={features}",
             shape.rows
         );
         Ok(())

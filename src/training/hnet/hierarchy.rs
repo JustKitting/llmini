@@ -351,7 +351,7 @@ impl Trainer {
             &projections.residual,
             weights.stage.residual_bias.device(),
         )?;
-        forward_stack(
+        propagate_stack(
             &self.runtime,
             &mut scratch.outer,
             &mut self.buffers.scratch.attention_core,
@@ -586,16 +586,14 @@ fn project_encoder<'a>(
     lengths: &DeviceBuffer<u32>,
     weights: &HierarchyWeights<'a>,
 ) -> AppResult<(StageProjections<'a>, RmsTape<'a>)> {
-    drop(
-        forward_stack(
-            runtime,
-            &mut scratch.outer,
-            attention,
-            weights.encoder,
-            embeddings,
-        )
-        .map_err(|error| format!("outer encoder: {error}"))?,
-    );
+    propagate_stack(
+        runtime,
+        &mut scratch.outer,
+        attention,
+        weights.encoder,
+        embeddings,
+    )
+    .map_err(|error| format!("outer encoder: {error}"))?;
     let (encoded, tape) = normalize_outer(
         &scratch.norms,
         runtime,
@@ -710,6 +708,22 @@ fn embed_byte_batch(
     })
 }
 
+fn propagate_stack(
+    runtime: &Runtime,
+    scratch: &mut OuterScratch,
+    attention: &mut AttentionCoreScratchBuffers,
+    weights: &[OuterWeights<'_>],
+    residual: &mut DeviceBuffer<f32>,
+) -> AppResult {
+    if weights.is_empty() {
+        return Err("H-Net outer stack has no blocks".into());
+    }
+    for &weight in weights {
+        scratch.forward(runtime, attention, weight, residual, false)?;
+    }
+    Ok(())
+}
+
 fn forward_stack<'a>(
     runtime: &Runtime,
     scratch: &mut OuterScratch,
@@ -722,7 +736,7 @@ fn forward_stack<'a>(
     }
     weights
         .iter()
-        .map(|&weight| scratch.forward(runtime, attention, weight, residual))
+        .map(|&weight| scratch.forward(runtime, attention, weight, residual, true))
         .collect()
 }
 
