@@ -140,6 +140,7 @@ impl CudaTrainingStrategy {
                         "bpb_before":before.val_bits_per_byte,
                         "bpb_after":after.val_bits_per_byte,
                         "eval_elapsed_s":before.eval_elapsed_s + after.eval_elapsed_s,
+                        "train_elapsed_s":wall_clock.elapsed_seconds(),
                     });
                     println!("depth_growth_transition={record}");
                 }
