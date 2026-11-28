@@ -160,15 +160,29 @@ fn pair(input: &[f32], gradient: &[f32], at: usize) -> Pair {
         gradient: gradient[at],
     }
 }
-struct FinishCoefficients {
-    pre: [f32; 4],
-    residual: [f32; 16],
+#[inline(always)]
+fn load_coefficient_quad(c: &[f32], start: usize) -> [f32; 4] {
+    let bits: u128;
+    unsafe {
+        cuda_device::ptx_asm!(
+            "{ .reg .b32 a,b,c,d; ldu.global.v4.b32 {a,b,c,d}, [%1]; mov.b128 %0, {a,b,c,d}; }",
+            out("=q") bits,
+            in("l") c.as_ptr().add(start) as u64,
+            options(register_only),
+        );
+    }
+    [
+        f32::from_bits(bits as u32),
+        f32::from_bits((bits >> 32) as u32),
+        f32::from_bits((bits >> 64) as u32),
+        f32::from_bits((bits >> 96) as u32),
+    ]
 }
 
 #[inline(always)]
 fn finish_cached_feature(
     out: *mut f32,
-    coefficients: &FinishCoefficients,
+    c: &[f32],
     branch_gradient: &[f32],
     row: u32,
     feature: u32,
@@ -181,6 +195,7 @@ fn finish_cached_feature(
     f: Pair,
 ) {
     let i = (row * 8192 + feature) as usize;
+    let cb = (row * 24) as usize;
     let (g0, g1, g2, g3) = if head {
         (0.0, 0.0, 0.0, 0.0)
     } else {
@@ -194,13 +209,16 @@ fn finish_cached_feature(
         }
     };
     let bg = branch_gradient[(row * 2048 + feature) as usize];
+    // The coefficient row and all of its quads are aligned and common to the warp.
+    let pre_coefficients = load_coefficient_quad(c, cb);
     macro_rules! write {
         ($stream:expr,$pair:ident) => {
-            let pre = coefficients.pre[$stream] * bg;
+            let pre = pre_coefficients[$stream] * bg;
             let direct = if head {
                 pre
             } else {
-                dot4(&coefficients.residual, $stream * 4, g0, g1, g2, g3) + pre
+                let residual = load_coefficient_quad(c, cb + 8 + $stream * 4);
+                dot4(&residual, 0, g0, g1, g2, g3) + pre
             };
             unsafe {
                 *out.add(i + $stream * 2048) = direct + inv * ($pair.gradient - $pair.input * mean);
@@ -264,39 +282,12 @@ fn finish_cached_2048(
     let total = crate::block_reduce::block_sum_shared_f32(unsafe { &mut SUM }, dot, t % 32, t / 32);
     let inv = inverse[row as usize];
     let mean = total * inv * inv / 8192.0;
-    let cb = (row * 24) as usize;
-    // The same row coefficients are used for all eight feature groups.
-    let coefficients = FinishCoefficients {
-        pre: [c[cb], c[cb + 1], c[cb + 2], c[cb + 3]],
-        residual: if head {
-            [0.0; 16]
-        } else {
-            [
-                c[cb + 8],
-                c[cb + 9],
-                c[cb + 10],
-                c[cb + 11],
-                c[cb + 12],
-                c[cb + 13],
-                c[cb + 14],
-                c[cb + 15],
-                c[cb + 16],
-                c[cb + 17],
-                c[cb + 18],
-                c[cb + 19],
-                c[cb + 20],
-                c[cb + 21],
-                c[cb + 22],
-                c[cb + 23],
-            ]
-        },
-    };
     let out = current.as_mut_ptr();
     macro_rules! finish {
         ($offset:expr,$a:ident,$b:ident,$e:ident,$f:ident) => {
             finish_cached_feature(
                 out,
-                &coefficients,
+                c,
                 branch_gradient,
                 row,
                 t + $offset,
@@ -381,7 +372,7 @@ pub mod kernels {
         if row >= n {
             return;
         }
-        if d == 2048 {
+        if d == 2048 && (c.as_ptr() as usize).is_multiple_of(16) {
             finish_cached_2048(
                 input,
                 inverse,
