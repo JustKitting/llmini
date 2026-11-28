@@ -6,9 +6,11 @@ use std::{fs, path::Path, time::Instant};
 mod answers;
 mod causality;
 mod input;
+mod ranked_choices;
 mod repeatability;
 mod replay_provenance;
 pub(in crate::training) use answers::run as run_answers;
+pub(in crate::training) use ranked_choices::run as run_ranked_choices;
 pub(in crate::training) use replay_provenance::expectation as replay_expectation;
 mod seen;
 #[cfg(test)]
