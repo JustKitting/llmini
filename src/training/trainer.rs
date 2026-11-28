@@ -84,7 +84,7 @@ impl Trainer {
         }
         let runtime = Runtime::new()?;
         let uploaded =
-            crate::checkpoint::load_uploaded_model_from_reader(&runtime.stream, checkpoint)?;
+            crate::checkpoint::load_uploaded_hnet_evaluation(&runtime.stream, checkpoint)?;
         if uploaded.engram.is_some() || uploaded.latent_feedback.is_some() {
             return Err(
                 "a routed backbone has neither token-indexed Engram nor token feedback".into(),

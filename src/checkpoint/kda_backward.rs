@@ -28,7 +28,26 @@ pub(super) fn write(w: &mut CheckpointWriter<impl Write>) -> AppResult {
     }
     Ok(())
 }
-pub(super) fn take_and_validate(tensors: &mut HashMap<String, CheckpointTensor>) -> AppResult {
+fn matches_descriptor(bytes: &[u8], expand_hnet_eval_capacity: bool) -> bool {
+    bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .zip(descriptor())
+        .enumerate()
+        .all(|(index, (stored, native))| {
+            stored == native
+                || (expand_hnet_eval_capacity
+                    && index == 3
+                    && stored > 0.0
+                    && stored < native
+                    && stored % gpt2_nvfp4::GPT2_MLP_ROUTE_TILE as f32 == 0.0)
+        })
+}
+
+pub(super) fn take_and_validate(
+    tensors: &mut HashMap<String, CheckpointTensor>,
+    expand_hnet_eval_capacity: bool,
+) -> AppResult {
     match tensors.remove("kda_backward.config") {
         None if !gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD => Ok(()),
         Some(t)
@@ -37,13 +56,32 @@ pub(super) fn take_and_validate(tensors: &mut HashMap<String, CheckpointTensor>)
                 && t.bytes.len() == 24
                 && t.scales.is_empty()
                 && t.global_scale == 1.
-                && t.bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .eq(descriptor()) =>
+                && matches_descriptor(&t.bytes, expand_hnet_eval_capacity) =>
         {
             Ok(())
         }
         _ => Err("checkpoint KDA backward semantics do not match this native executable".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hnet_evaluation_only_expands_the_saved_routed_capacity() {
+        let encode = |values: [f32; 6]| values.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let mut saved = descriptor();
+        let native_capacity = saved[3];
+        saved[3] -= gpt2_nvfp4::GPT2_MLP_ROUTE_TILE as f32;
+        if saved[3] > 0.0 {
+            assert!(matches_descriptor(&encode(saved), true));
+            assert!(!matches_descriptor(&encode(saved), false));
+            saved[0] += 1.0;
+            assert!(!matches_descriptor(&encode(saved), true));
+        }
+        saved = descriptor();
+        saved[3] = native_capacity + gpt2_nvfp4::GPT2_MLP_ROUTE_TILE as f32;
+        assert!(!matches_descriptor(&encode(saved), true));
     }
 }

@@ -160,7 +160,7 @@ pub(crate) fn prepare_reload<'a>(
     {
         return Ok(None);
     }
-    let (_, mut tensors) = super::read_tensors(File::open(path)?)?;
+    let (_, mut tensors) = super::read_tensors(File::open(path)?, false)?;
     let mut descriptors = vec![
         (
             "mhc.config".to_string(),
