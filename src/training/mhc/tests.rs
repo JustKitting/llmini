@@ -219,7 +219,15 @@ fn native_mhc_full_graph_gradients_checkpoint_and_causality() -> AppResult {
 #[test]
 #[ignore = "native full B8/L16/d2048 recomputation, all33 original-vs-rebuilt tapes, no training screen"]
 fn native_mhc_checkpoint_windows_preserve_every_forward_and_backward_operand() -> AppResult {
-    let mut t = if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC {
+    let composite = gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC;
+    // Engram writes between windows. Its module before block 8 needs
+    // a checkpoint at boundary 16 in addition to the regular starts.
+    let expected_starts: &[usize] = if composite {
+        &[0, 2, 6, 10, 14, 16, 18, 22, 26, 30]
+    } else {
+        &[0, 2, 6, 10, 14, 18, 22, 26, 30]
+    };
+    let mut t = if composite {
         Trainer::new_engram_mhc_with_options(
             0x47505432,
             crate::training::engram::MultistreamOptions {
@@ -234,7 +242,7 @@ fn native_mhc_checkpoint_windows_preserve_every_forward_and_backward_operand() -
     let mhc = t.mhc.as_mut().unwrap();
     assert_eq!(
         mhc.checkpoints.iter().map(|c| c.index).collect::<Vec<_>>(),
-        vec![0, 2, 6, 10, 14, 18, 22, 26, 30]
+        expected_starts
     );
     assert_eq!(mhc.replay_inputs.len(), super::WINDOW - 1);
     mhc.verify_recomputation();
@@ -264,7 +272,8 @@ fn native_mhc_checkpoint_windows_preserve_every_forward_and_backward_operand() -
         assert!(values.iter().any(|x| *x != 0.), "disconnected {name}");
     }
     println!(
-        "full_mhc_recomputation_verified checkpoints=9 workspace_tapes=3 original_and_rebuilt_tapes=33 input_quantization_inverse_raw_coefficients=bit_exact stochastic_backward_seed_order=unchanged all198_gradients=active updates=0"
+        "full_mhc_recomputation_verified checkpoints={} workspace_tapes=3 original_and_rebuilt_tapes=33 input_quantization_inverse_raw_coefficients=bit_exact stochastic_backward_seed_order=unchanged all198_gradients=active updates=0",
+        expected_starts.len()
     );
     Ok(())
 }
