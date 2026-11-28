@@ -249,7 +249,12 @@ fn check_four_stream_adjoint(dilation: usize) -> Result<(), Box<dyn Error>> {
         D as u32,
     )?;
     let mut dh = DeviceBuffer::from_host(&stream, &upstream)?;
-    let mut dk = DeviceBuffer::zeroed(&stream, N * S * D)?;
+    let mut d_keys = (0..S)
+        .map(|_| DeviceBuffer::zeroed(&stream, N * D))
+        .collect::<Result<Vec<_>, _>>()?;
+    let [dk0, dk1, dk2, dk3] = d_keys.as_mut_slice() else {
+        unreachable!()
+    };
     let mut dv = DeviceBuffer::zeroed(&stream, N * D)?;
     let mut dot = DeviceBuffer::zeroed(&stream, N * S)?;
     module.engram4_gate_backward_kernel(
@@ -263,7 +268,10 @@ fn check_four_stream_adjoint(dilation: usize) -> Result<(), Box<dyn Error>> {
         &stats,
         &du,
         &mut dh,
-        &mut dk,
+        dk0,
+        dk1,
+        dk2,
+        dk3,
         &mut dv,
         &mut dot,
         N as u32,
@@ -296,9 +304,19 @@ fn check_four_stream_adjoint(dilation: usize) -> Result<(), Box<dyn Error>> {
         SEQ as u32,
         dilation as u32,
     )?;
+    let key_streams = d_keys
+        .iter()
+        .map(|key| key.to_host_vec(&stream))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut interleaved_keys = Vec::with_capacity(N * S * D);
+    for token in 0..N {
+        for key in &key_streams {
+            interleaved_keys.extend_from_slice(&key[token * D..(token + 1) * D]);
+        }
+    }
     let actual = [
         dh.to_host_vec(&stream)?,
-        dk.to_host_vec(&stream)?,
+        interleaved_keys,
         dv.to_host_vec(&stream)?,
         dgh.to_host_vec(&stream)?,
         dgk.to_host_vec(&stream)?,

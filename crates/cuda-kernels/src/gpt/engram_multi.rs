@@ -315,7 +315,10 @@ pub mod kernels {
         stats: &[f32],
         du: &[f32],
         mut direct: DisjointSlice<f32>,
-        mut dk: DisjointSlice<f32>,
+        mut dk0: DisjointSlice<f32>,
+        mut dk1: DisjointSlice<f32>,
+        mut dk2: DisjointSlice<f32>,
+        mut dk3: DisjointSlice<f32>,
         mut dv: DisjointSlice<f32>,
         mut d_dot: DisjointSlice<f32>,
         n: u32,
@@ -332,6 +335,12 @@ pub mod kernels {
         // in stream order, then run its dense backward once at the host level.
         let mut stream = 0;
         while stream < 4 {
+            let dk = match stream {
+                0 => dk0.as_mut_ptr(),
+                1 => dk1.as_mut_ptr(),
+                2 => dk2.as_mut_ptr(),
+                _ => dk3.as_mut_ptr(),
+            };
             let r = token * 4 + stream;
             let b = (r * d) as usize;
             let gamma_base = (stream * d) as usize;
@@ -379,7 +388,8 @@ pub mod kernels {
                             * gk[gamma_base + j as usize]
                             * gh[gamma_base + j as usize]
                             - h[i] * mh);
-                    *dk.get_unchecked_mut(i) = ik
+                    // Each lane owns its features within this token/stream row.
+                    *dk.add(value_base + j as usize) = ik
                         * (g * h[i]
                             * ih
                             * gh[gamma_base + j as usize]

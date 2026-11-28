@@ -60,7 +60,7 @@ impl Module {
             &self.stats,
             &scratch.d_u,
             dres,
-            &mut scratch.d_key,
+            &mut scratch.d_keys[0],
             &mut scratch.d_value,
             &mut scratch.d_dot,
             n,
@@ -95,7 +95,7 @@ impl Module {
         for (wi, e, dx, dw, db, seed) in [
             (
                 1,
-                &scratch.d_key,
+                &scratch.d_keys[0],
                 &mut scratch.d_mem_key,
                 gkw,
                 gkb,

@@ -53,6 +53,9 @@ impl Module {
         )?;
         // One token block sums all four dV contributions before shared V's
         // only dense backward. Direct residual/query gradients add in place.
+        let [d_key0, d_key1, d_key2, d_key3] = scratch.d_keys.as_mut_slice() else {
+            return Err(DriverError(1));
+        };
         multi.engram4_gate_backward_kernel(
             s,
             rows(n),
@@ -64,7 +67,10 @@ impl Module {
             &self.stats,
             &scratch.d_u,
             dres,
-            &mut scratch.d_key,
+            d_key0,
+            d_key1,
+            d_key2,
+            d_key3,
             &mut scratch.d_value,
             &mut scratch.d_dot,
             n,
@@ -97,22 +103,10 @@ impl Module {
 
         for wi in self.cfg.projector_indices() {
             let is_value = wi == self.cfg.value_index();
-            if !is_value {
-                multi.engram4_stream_copy_kernel(
-                    s,
-                    grid(n * d),
-                    &scratch.d_key,
-                    &mut self.projection,
-                    n,
-                    d,
-                    ((wi - 1) / 2) as u32,
-                    true,
-                )?;
-            }
             let e = if is_value {
                 &scratch.d_value
             } else {
-                &self.projection
+                &scratch.d_keys[(wi - 1) / 2]
             };
             let sign_seed = self.rng.next_u32();
             let scale_seed = self.rng.next_u32();
