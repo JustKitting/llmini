@@ -60,7 +60,7 @@ impl Trainer {
         Self::new_architecture(seed, false, false, false)
     }
 
-    pub(in crate::training) fn new_hnet_backbone(seed: u64) -> AppResult<Self> {
+    pub(in crate::training) fn new_hnet_backbone(seed: u64, outer_layers: usize) -> AppResult<Self> {
         if !gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD {
             return Err("H-Net requires a GPT2_KDA_BACKWARD=full native build".into());
         }
@@ -70,7 +70,15 @@ impl Trainer {
         let runtime = Runtime::new()?;
         let mut model = Gpt2::new();
         model.init(seed);
-        let weights = model.weights().expect("Gpt2::init must create weights");
+        let weights = model.weights_mut().expect("Gpt2::init must create weights");
+        // H-Net counts one residual branch per outer mixer and two per
+        // backbone block. Initialize using the existing NVFP4 global scales.
+        let residual_branches = 2 * (outer_layers + weights.h.len());
+        let residual_scale = (residual_branches as f32).sqrt();
+        for block in &mut weights.h {
+            block.attn.c_proj.weight.global_scale /= residual_scale;
+            block.mlp.c_proj.weight.global_scale /= residual_scale;
+        }
         let uploaded = UploadedModel::new_with_engram(&runtime, weights, false)?;
         Self::with_uploaded_model(seed, runtime, model, uploaded, false)
     }

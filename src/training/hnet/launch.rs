@@ -88,7 +88,7 @@ pub(in crate::training) fn run(
     if pending.is_none() {
         return Err("the H-Net training file has no byte targets".into());
     }
-    let mut trainer = Trainer::new_hnet_backbone(config.seed)?;
+    let mut trainer = Trainer::new_hnet_backbone(config.seed, OUTER_LAYERS)?;
     let mut parameters = Parameters::new(
         &mut trainer,
         OUTER_LAYERS,

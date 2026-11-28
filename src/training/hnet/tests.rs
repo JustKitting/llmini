@@ -246,7 +246,7 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
     const WIDTH: usize = 512;
     const QKV: usize = 2176;
     let lengths = [113, 57];
-    let mut trainer = Trainer::new_hnet_backbone(0x484e4554)?;
+    let mut trainer = Trainer::new_hnet_backbone(0x484e4554, 1)?;
     let stream = trainer.runtime.stream.clone();
     let stream = stream.as_ref();
     let mut rng = Gpt2Rng::new(19);
@@ -415,12 +415,26 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
         snapshot::Snapshot,
     };
 
-    let mut trainer = Trainer::new_hnet_backbone(720)?;
+    let outer_layers = 1;
+    let mut trainer = Trainer::new_hnet_backbone(720, outer_layers)?;
     assert!(trainer.buffers.logits.is_empty());
     assert!(trainer.buffers.backward.dlogits.is_empty());
     assert!(trainer.buffers.next_latent.is_none());
     let stream = trainer.runtime.stream.clone();
-    let mut parameters = Parameters::new(&mut trainer, 1, 4.0, 92, None)?;
+    let branches = 2 * (outer_layers + gpt2_nvfp4::GPT2_N_LAYER);
+    let expected = 0.02 / (branches as f32).sqrt();
+    for block in &trainer.uploaded.blocks {
+        for projection in [&block.attn_c_proj, &block.mlp_down] {
+            assert_eq!(
+                projection.weight.global_scale.to_host_vec(&stream)?,
+                [expected]
+            );
+        }
+        for projection in [&block.attn_qkv, &block.mlp_up] {
+            assert_eq!(projection.weight.global_scale.to_host_vec(&stream)?, [0.02]);
+        }
+    }
+    let mut parameters = Parameters::new(&mut trainer, outer_layers, 4.0, 92, None)?;
     let tokens = DeviceBuffer::from_host(
         &stream,
         &[0, u32::from(b' '), u32::from(b'a'), BYTE_EOS, BYTE_BOS],
