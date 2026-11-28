@@ -89,7 +89,32 @@ pub(super) mod module {
             d_out,
         };
         let grads = KdaChunkwiseGrads { d_u, d_h_states };
-        with_kda_tiles!(backward chunkwise_kda_backward_body; inputs, grads, params);
+        with_kda_tiles!(backward chunkwise_kda_backward_body; inputs, grads, params, None);
+    }
+
+    #[kernel]
+    pub fn segmented_kda_backward_kernel(
+        qg: &[f32],
+        kg: &[f32],
+        d_u: DisjointSlice<u16>,
+        w: &[u16],
+        g: &[f32],
+        aqk: &[u16],
+        d_out: &[u16],
+        d_h_states: DisjointSlice<u16>,
+        ranges: &[u32],
+        params: CausalAttentionParams,
+    ) {
+        let inputs = KdaChunkwiseInputs {
+            qg,
+            kg,
+            w,
+            g,
+            aqk,
+            d_out,
+        };
+        let grads = KdaChunkwiseGrads { d_u, d_h_states };
+        with_kda_tiles!(backward chunkwise_kda_backward_body; inputs, grads, params, Some(ranges));
     }
 
     #[kernel]

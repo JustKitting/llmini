@@ -176,7 +176,21 @@ pub(super) mod module {
         chunk_states: DisjointSlice<u16>,
         params: CausalAttentionParams,
     ) {
-        with_kda_tiles!(state chunk_kda_state_save_body; KdaStateSaveInputs { kg, w, u, chunk_g_last }, v_new, chunk_states, params);
+        with_kda_tiles!(state chunk_kda_state_save_body; KdaStateSaveInputs { kg, w, u, chunk_g_last }, v_new, chunk_states, params, None);
+    }
+
+    #[kernel]
+    pub fn segmented_kda_state_save_kernel(
+        kg: &[u16],
+        v_new: DisjointSlice<u16>,
+        w: &[u16],
+        u: &[f32],
+        chunk_g_last: &[f32],
+        chunk_states: DisjointSlice<u16>,
+        ranges: &[u32],
+        params: CausalAttentionParams,
+    ) {
+        with_kda_tiles!(state chunk_kda_state_save_body; KdaStateSaveInputs { kg, w, u, chunk_g_last }, v_new, chunk_states, params, Some(ranges));
     }
 
     #[kernel]

@@ -1,8 +1,67 @@
-use cuda_core::{CudaStream, DeviceBuffer};
+use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 
 use crate::attention::CausalAttentionParams;
 use crate::f16_tc_matmul::F16TcMatmulModule;
+use crate::kda_launch::KDA_HEAD_DIM;
 use crate::nvfp4::Nvfp4DeviceTensor;
+
+const INVALID_RANGE: DriverError = DriverError(1);
+
+/// A complete, ordered partition of the physical batch into independent KDA
+/// recurrences. Ranges are half-open and expressed in flattened 64-token chunks.
+pub struct KdaSequenceRanges {
+    chunks: DeviceBuffer<u32>,
+    batch: u32,
+    sequence: u32,
+}
+
+impl KdaSequenceRanges {
+    pub fn from_host(
+        stream: &CudaStream,
+        batch: u32,
+        sequence: u32,
+        ranges: &[[u32; 2]],
+    ) -> Result<Self, DriverError> {
+        if batch == 0 || sequence == 0 || !sequence.is_multiple_of(KDA_HEAD_DIM) {
+            return Err(INVALID_RANGE);
+        }
+        let row_chunks = sequence / KDA_HEAD_DIM;
+        let total_chunks = batch.checked_mul(row_chunks).ok_or(INVALID_RANGE)?;
+        let mut next = 0;
+        for &[begin, end] in ranges {
+            if begin != next
+                || end <= begin
+                || end > total_chunks
+                || begin / row_chunks != (end - 1) / row_chunks
+            {
+                return Err(INVALID_RANGE);
+            }
+            next = end;
+        }
+        if next != total_chunks {
+            return Err(INVALID_RANGE);
+        }
+        Ok(Self {
+            chunks: DeviceBuffer::from_host(stream, ranges.as_flattened())?,
+            batch,
+            sequence,
+        })
+    }
+
+    pub(crate) fn dispatch(
+        &self,
+        batch: u32,
+        sequence: u32,
+        heads: u32,
+    ) -> Result<(u32, &DeviceBuffer<u32>), DriverError> {
+        if self.batch != batch || self.sequence != sequence || heads == 0 {
+            return Err(INVALID_RANGE);
+        }
+        let ranges = u32::try_from(self.chunks.len() / 2).map_err(|_| INVALID_RANGE)?;
+        let blocks = ranges.checked_mul(heads).ok_or(INVALID_RANGE)?;
+        Ok((blocks, &self.chunks))
+    }
+}
 
 pub struct CausalAttentionTcScratch<'a> {
     pub q: &'a mut DeviceBuffer<f32>,

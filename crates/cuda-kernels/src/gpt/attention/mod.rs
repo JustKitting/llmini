@@ -19,7 +19,7 @@ pub(crate) const QK_NORM_EPS: f32 = 1.0e-12;
 
 pub use causal::{CausalAttentionArgs, CausalAttentionParams};
 pub use causal_backward_tc::{CausalAttentionBackwardTcArgs, CausalAttentionBackwardTcScratch};
-pub use causal_tc::{CausalAttentionTcArgs, CausalAttentionTcScratch};
+pub use causal_tc::{CausalAttentionTcArgs, CausalAttentionTcScratch, KdaSequenceRanges};
 pub use headwise_gate::{
     AttentionOutputGate, ExclusiveSelfAttentionBackwardArgs, ExclusiveSelfAttentionForwardArgs,
     HeadwiseAttentionGateBackwardArgs, HeadwiseAttentionGateForwardArgs,

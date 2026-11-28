@@ -7,7 +7,7 @@ use cuda_device::{DisjointSlice, thread};
 use crate::attention::CausalAttentionParams;
 use crate::f16_tc_matmul::convert::cvt_rn_f16_f32;
 use crate::f16_tc_matmul::cta_tile::CtaTile;
-use crate::kda_common::KDA_MAX_HEAD_DIM;
+use crate::kda_common::{KDA_MAX_HEAD_DIM, recurrence_range};
 use crate::kda_tc::{CtaTiles, KdaDecayTile, KdaStateSaveTile};
 
 use phase::{compute_kg_vnew_add_state, compute_ws_to_vnew, decay_state};
@@ -53,17 +53,16 @@ pub(in super::super) fn chunk_kda_state_save_body(
     mut v_new: DisjointSlice<u16>,
     mut chunk_states: DisjointSlice<u16>,
     params: CausalAttentionParams,
+    ranges: Option<&[u32]>,
     state: &mut KdaStateSaveTile,
     decay: &mut KdaDecayTile,
     vnew_tile: &mut crate::kda_tc::KdaVNewTile,
     tiles: CtaTiles<'_>,
 ) {
     let (a_tile, b_tile) = tiles;
-    let bh = thread::blockIdx_x();
     let column_partition = thread::blockIdx_y();
     let tid = thread::threadIdx_x();
-    if bh >= params.batch_size * params.head_count
-        || column_partition >= KDA_STATE_COLUMN_PARTITIONS
+    if column_partition >= KDA_STATE_COLUMN_PARTITIONS
         || params.head_dim != KDA_STATE_DIM
         || params.chunk_size != KDA_STATE_DIM
     {
@@ -77,13 +76,16 @@ pub(in super::super) fn chunk_kda_state_save_body(
     if chunks == 0 {
         return;
     }
+    let Some((bh, first_chunk, end_chunk)) = recurrence_range(&params, chunks, ranges) else {
+        return;
+    };
     let kg = inputs.kg.as_ptr();
     let w = inputs.w.as_ptr();
     let u = inputs.u.as_ptr();
     let chunk_g_last = inputs.chunk_g_last.as_ptr();
     let v_new = v_new.as_mut_ptr();
     let chunk_states = chunk_states.as_mut_ptr();
-    let first_state_base = (bh * chunks * KDA_STATE_ELEMS) as usize;
+    let first_state_base = ((bh * chunks + first_chunk) * KDA_STATE_ELEMS) as usize;
     let mut linear = tid;
     while linear < partition_elems {
         let k_dim = linear / KDA_STATE_PARTITION_COLS;
@@ -98,8 +100,8 @@ pub(in super::super) fn chunk_kda_state_save_body(
     thread::sync_threads();
 
     let tile = CtaTile::from_column_partition(tid, column_start);
-    let mut chunk = 0;
-    while chunk < chunks {
+    let mut chunk = first_chunk;
+    while chunk < end_chunk {
         let start = chunk * KDA_STATE_DIM;
         let end = seq_len.min(start + KDA_STATE_DIM);
         let ctx = KdaStateCtx {
@@ -111,7 +113,7 @@ pub(in super::super) fn chunk_kda_state_save_body(
             chunks,
         };
 
-        if chunk != 0 {
+        if chunk != first_chunk {
             linear = tid;
             while linear < partition_elems {
                 let k_dim = linear / KDA_STATE_PARTITION_COLS;
@@ -139,7 +141,7 @@ pub(in super::super) fn chunk_kda_state_save_body(
 
         decay_state(state, decay, chunk_g_last, chunk, tid, ctx);
         compute_kg_vnew_add_state(kg, vnew_tile.as_mut_ptr(), state, a_tile, b_tile, ctx);
-        if chunk + 1 < chunks {
+        if chunk + 1 < end_chunk {
             thread::sync_threads();
         }
 

@@ -2,7 +2,7 @@ use cuda_core::DriverError;
 
 use super::gather::TC_FORWARD_THREADS_PER_BLOCK;
 use super::kda::KDA_STATE_COLUMN_PARTITIONS;
-use super::types::CausalAttentionTcArgs;
+use super::types::{CausalAttentionTcArgs, KdaSequenceRanges};
 use crate::attention::AttentionModule;
 use crate::f16_tc_matmul::cta_tile::CTA_WIDE_THREADS;
 use crate::kda_launch::{self, KDA_HEAD_DIM};
@@ -14,6 +14,22 @@ impl AttentionModule {
     pub fn kda_attention_tc(
         &self,
         args: CausalAttentionTcArgs<'_, '_, '_>,
+    ) -> Result<(), DriverError> {
+        self.kda_attention_tc_impl(args, None)
+    }
+
+    pub fn kda_attention_tc_segmented(
+        &self,
+        args: CausalAttentionTcArgs<'_, '_, '_>,
+        ranges: &KdaSequenceRanges,
+    ) -> Result<(), DriverError> {
+        self.kda_attention_tc_impl(args, Some(ranges))
+    }
+
+    fn kda_attention_tc_impl(
+        &self,
+        args: CausalAttentionTcArgs<'_, '_, '_>,
+        ranges: Option<&KdaSequenceRanges>,
     ) -> Result<(), DriverError> {
         assert_eq!(
             args.head_dim, KDA_HEAD_DIM,
@@ -27,16 +43,18 @@ impl AttentionModule {
             args.head_dim,
             params.chunk_size,
         );
+        let segmented = ranges
+            .map(|ranges| ranges.dispatch(args.batch_size, args.seq_len, args.head_count))
+            .transpose()?;
         let mm = kda_launch::MatmulRunner::new(args.stream, args.tc_module, dims.chunk_batch);
         let scratch = args.scratch;
         let kda = &self.causal_attention_tc.kda;
         let stream = args.stream;
         let threads = TC_FORWARD_THREADS_PER_BLOCK;
         let linear = |n| linear_config(n, threads);
-        let state_cfg = launch_config(
-            (dims.batch_head, KDA_STATE_COLUMN_PARTITIONS, 1),
-            CTA_WIDE_THREADS,
-        );
+        let state_cfg = |blocks| {
+            launch_config((blocks, KDA_STATE_COLUMN_PARTITIONS, 1), CTA_WIDE_THREADS)
+        };
         let tc_chunk_cfg =
             kda_launch::chunk_dim_config(dims.batch_head, dims.chunks, KDA_WIDE_THREADS_PER_BLOCK);
         macro_rules! kda_kernel {
@@ -115,7 +133,11 @@ impl AttentionModule {
         assert!(v_new.len() >= dims.compact_elems as usize);
         macro_rules! kda_output {
             ($chunk_states:expr) => {{
-                kda_kernel!(chunk_kda_state_save_kernel(state_cfg; &*kg, &mut *v_new, w, &*scratch.probs, &*args.log_sum_exp, &mut *$chunk_states));
+                if let Some((blocks, ranges)) = segmented {
+                    kda_kernel!(segmented_kda_state_save_kernel(state_cfg(blocks); &*kg, &mut *v_new, w, &*scratch.probs, &*args.log_sum_exp, &mut *$chunk_states, ranges));
+                } else {
+                    kda_kernel!(chunk_kda_state_save_kernel(state_cfg(dims.batch_head); &*kg, &mut *v_new, w, &*scratch.probs, &*args.log_sum_exp, &mut *$chunk_states));
+                }
                 kda_kernel!(chunk_kda_output_from_state_kernel(tc_chunk_cfg; &*qg, &*v_new, aqk, args.out, &*$chunk_states));
             }};
         }

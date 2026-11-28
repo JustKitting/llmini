@@ -3,7 +3,7 @@ mod phase;
 use crate::attention::CausalAttentionParams;
 use crate::f16_tc_matmul::convert::store_f16x2_global;
 use crate::f16_tc_matmul::cta_tile::CtaTile;
-use crate::kda_common::{batch_head, chunk_count, kda_tc_shape, state_elems};
+use crate::kda_common::{chunk_count, kda_tc_shape, recurrence_range, state_elems};
 use crate::kda_tc::{CompactTileCtx, CtaATile, CtaBTile, KdaStateTile};
 use cuda_device::{DisjointSlice, convert::cvt_f16x2_f32, thread};
 use phase::{compute_prev_dh_tc, finish_du, project_du_and_state_seed};
@@ -25,18 +25,21 @@ pub(crate) fn chunkwise_kda_backward_body(
     inputs: KdaChunkwiseInputs<'_>,
     mut grads: KdaChunkwiseGrads<'_>,
     params: CausalAttentionParams,
+    ranges: Option<&[u32]>,
     states: (&mut KdaStateTile, &mut KdaStateTile),
     tiles: (&mut CtaATile, &mut CtaATile, &mut CtaBTile),
 ) {
     let (mut d_h_next, mut d_h) = states;
     let (a_tile, q_tile, b_tile) = tiles;
-    let bh = thread::blockIdx_x();
     let tid = thread::threadIdx_x();
-    if bh >= batch_head(&params) || !kda_tc_shape(&params) {
+    if !kda_tc_shape(&params) || params.seq_len == 0 {
         return;
     }
     let state_elems = state_elems(&params);
     let chunks = chunk_count(&params);
+    let Some((bh, first_chunk, end_chunk)) = recurrence_range(&params, chunks, ranges) else {
+        return;
+    };
     let batch = bh / params.head_count;
     let head = bh - batch * params.head_count;
     let mut idx = tid;
@@ -46,8 +49,8 @@ pub(crate) fn chunkwise_kda_backward_body(
     }
     thread::sync_threads();
 
-    let mut remaining = chunks;
-    while remaining > 0 {
+    let mut remaining = end_chunk;
+    while remaining > first_chunk {
         let chunk = remaining - 1;
         let start = chunk * params.chunk_size;
         let end = params.seq_len.min(start + params.chunk_size);

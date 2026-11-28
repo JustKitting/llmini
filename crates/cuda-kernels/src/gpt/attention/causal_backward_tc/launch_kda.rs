@@ -3,7 +3,7 @@ use cuda_core::DriverError;
 use super::gather::TC_BACKWARD_THREADS_PER_BLOCK;
 use super::kda::KDA_INTRA_THREADS_PER_BLOCK;
 use super::types::{CausalAttentionBackwardTcArgs, CausalAttentionBackwardTcScratch};
-use crate::attention::AttentionModule;
+use crate::attention::{AttentionModule, KdaSequenceRanges};
 use crate::f16_tc_matmul::cta_tile::CTA_ULTRA_WIDE_THREADS;
 use crate::kda_launch::{self, KDA_HEAD_DIM};
 use crate::launch::{grid_x_config, linear_config};
@@ -17,7 +17,15 @@ impl AttentionModule {
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.kda_attention_backward_tc_impl(args, false)
+        self.kda_attention_backward_tc_impl(args, false, None)
+    }
+
+    pub fn kda_attention_backward_tc_segmented(
+        &self,
+        args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
+        ranges: &KdaSequenceRanges,
+    ) -> Result<u32, DriverError> {
+        self.kda_attention_backward_tc_impl(args, false, Some(ranges))
     }
 
     /// Runs the exact KDA backward inside each chunk while treating the saved
@@ -29,13 +37,14 @@ impl AttentionModule {
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.kda_attention_backward_tc_impl(args, true)
+        self.kda_attention_backward_tc_impl(args, true, None)
     }
 
     fn kda_attention_backward_tc_impl(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
         detach_chunk_state: bool,
+        ranges: Option<&KdaSequenceRanges>,
     ) -> Result<u32, DriverError> {
         assert_eq!(
             args.head_dim, KDA_HEAD_DIM,
@@ -47,6 +56,9 @@ impl AttentionModule {
             "KDA path requires full 64-token chunks"
         );
         let params = args.params();
+        let segmented = ranges
+            .map(|ranges| ranges.dispatch(args.batch_size, args.seq_len, args.head_count))
+            .transpose()?;
         let CausalAttentionBackwardTcArgs {
             reuse_forward_probs: _,
             forward_probs_f16: _,
@@ -125,7 +137,7 @@ impl AttentionModule {
         let bwd_tc = &self.causal_attention_backward_tc.kda_tc;
         let fwd = &self.causal_attention_tc.kda;
         let threads = TC_BACKWARD_THREADS_PER_BLOCK;
-        let chunkwise_cfg = grid_x_config(dims.batch_head, CTA_ULTRA_WIDE_THREADS);
+        let chunkwise_cfg = |blocks| grid_x_config(blocks, CTA_ULTRA_WIDE_THREADS);
         let intra_chunk_cfg =
             kda_launch::chunk_dim_config(dims.batch_head, dims.chunks, KDA_INTRA_THREADS_PER_BLOCK);
         let cumsum_cfg = kda_launch::chunk_dim_config(dims.batch_head, dims.chunks, KDA_HEAD_DIM);
@@ -228,7 +240,11 @@ impl AttentionModule {
             // across chunks and consume its native dU in the same CTA.
             launch!(bwd_tc.chunk_kda_project_du_dw_dqg_kernel(tc_chunk_cfg; aqk, &*dout_half, chunk_states, &mut *du_half, &mut *dw_half, kneg_vnew_dqg_dv));
         } else {
-            launch!(bwd_tc.chunkwise_kda_backward_kernel(chunkwise_cfg; qg, kg, &mut *du_half, w, g, aqk, &*dout_half, &mut *dh_half));
+            if let Some((blocks, ranges)) = segmented {
+                launch!(bwd_tc.segmented_kda_backward_kernel(chunkwise_cfg(blocks); qg, kg, &mut *du_half, w, g, aqk, &*dout_half, &mut *dh_half, ranges));
+            } else {
+                launch!(bwd_tc.chunkwise_kda_backward_kernel(chunkwise_cfg(dims.batch_head); qg, kg, &mut *du_half, w, g, aqk, &*dout_half, &mut *dh_half));
+            }
             // dG_last also receives the direct exp(G_last)*H_entry carry.
             // Preserve it before dH's arena becomes the inverse backprojection.
             let fix = self.full_state_decay_module()?;
