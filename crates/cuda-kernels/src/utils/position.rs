@@ -5,6 +5,75 @@ use cuda_device::{DisjointSlice, cuda_module, kernel, thread};
 use std::sync::{Arc, OnceLock};
 include!(concat!(env!("OUT_DIR"), "/position_config.rs"));
 
+pub(crate) const PAD_POSITION: u32 = u32::MAX;
+
+/// Document-relative geometry for a rectangular physical token batch.
+/// Pairs hold (position in document, document length), with empty padding.
+pub struct DocumentPositions {
+    rows: DeviceBuffer<u32>,
+    stride: u32,
+}
+
+impl DocumentPositions {
+    pub fn from_spans(
+        stream: &CudaStream,
+        batch: u32,
+        stride: u32,
+        spans: &[[u32; 2]],
+    ) -> Result<Self, DriverError> {
+        let rows = batch
+            .checked_mul(stride)
+            .filter(|&n| n > 0)
+            .ok_or(DriverError(1))?;
+        let mut previous_end = 0;
+        for &[start, end] in spans {
+            if start < previous_end
+                || end <= start
+                || end > rows
+                || start / stride != (end - 1) / stride
+            {
+                return Err(DriverError(1));
+            }
+            previous_end = end;
+        }
+        let mut layout = vec![[PAD_POSITION, 0]; rows as usize];
+        for &[start, end] in spans {
+            for (position, row) in layout[start as usize..end as usize].iter_mut().enumerate() {
+                *row = [position as u32, end - start];
+            }
+        }
+        Ok(Self {
+            rows: DeviceBuffer::from_host(stream, layout.as_flattened())?,
+            stride,
+        })
+    }
+
+    pub(crate) fn bind(
+        &self,
+        stream: &CudaStream,
+        rows: u32,
+        stride: u32,
+    ) -> Result<&DeviceBuffer<u32>, DriverError> {
+        if self.stride != stride
+            || self.rows.len() / 2 != rows as usize
+            || !Arc::ptr_eq(self.rows.context(), stream.context())
+        {
+            return Err(DriverError(1));
+        }
+        Ok(&self.rows)
+    }
+}
+
+#[inline(always)]
+pub(crate) fn document_position(layout: &[u32], row: u32) -> u32 {
+    layout[row as usize * 2]
+}
+
+#[inline(always)]
+pub(crate) fn document_length(layout: &[u32], row: u32) -> u32 {
+    layout[row as usize * 2 + 1]
+}
+
 #[inline(always)]
 pub const fn stationary_dim(dim: u32, head_dim: u32) -> bool {
     STATIONARY_ROPE && dim >= head_dim / 2

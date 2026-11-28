@@ -3,6 +3,7 @@ use cuda_device::{DisjointSlice, cuda_module, kernel, thread, warp};
 
 use crate::f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32};
 use crate::nvfp4::nvfp4_vector_value;
+use crate::position::document_position;
 use crate::warp_reduce::warp_sum_f32;
 
 pub(crate) const INVALID: u32 = u32::MAX;
@@ -614,7 +615,10 @@ pub mod kernels {
         let chunk = row_to_chunk[row];
         let position = row % outer_stride;
         let mut adjoint = 0.0;
-        if position != 0 && chunk != INVALID && (!segmented || layout[row] != 0) {
+        if position != 0
+            && chunk != INVALID
+            && (!segmented || document_position(layout, row as u32) != 0)
+        {
             let sequence = row / outer_stride;
             let chunk = chunk as usize;
             let is_boundary = chunk_to_row[sequence * outer_stride + chunk] as usize == position;

@@ -4,22 +4,22 @@ use cuda_device::{DisjointSlice, cuda_module, kernel, thread, warp};
 use crate::{
     f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32},
     float_ptx::{abs_f32, fma_f32, max_f32, sqrt_f32},
-    hnet_chunk::INVALID,
+    position::{PAD_POSITION, document_position},
     warp_reduce::warp_sum_f32,
 };
 
 const NORM_EPS: f32 = 1.0e-12;
 
 #[inline(always)]
-fn document_position(layout: &[u32], row: usize, stride: usize, segmented: bool) -> u32 {
+fn route_position(layout: &[u32], row: usize, stride: usize, segmented: bool) -> u32 {
     if segmented {
-        layout[row]
+        document_position(layout, row as u32)
     } else {
         let position = (row % stride) as u32;
         if position < layout[row / stride] {
             position
         } else {
-            INVALID
+            PAD_POSITION
         }
     }
 }
@@ -84,8 +84,8 @@ pub mod kernels {
         if row >= batch as usize * stride {
             return;
         }
-        let position = document_position(layout, row, stride, segmented);
-        let p = if position == INVALID {
+        let position = route_position(layout, row, stride, segmented);
+        let p = if position == PAD_POSITION {
             0.0
         } else if position == 0 {
             1.0
@@ -130,9 +130,9 @@ pub mod kernels {
         if row >= batch as usize * stride {
             return;
         }
-        let position = document_position(layout, row, stride, segmented);
+        let position = route_position(layout, row, stride, segmented);
         let current = row * width;
-        if position != 0 && position != INVALID {
+        if position != 0 && position != PAD_POSITION {
             let previous = (row - 1) * width;
             let (cosine, q_norm, k_norm) = vector_pair(q, k, previous, current, lane, width);
             let q_inv = 1.0 / max_f32(q_norm, NORM_EPS);
@@ -167,10 +167,15 @@ pub mod kernels {
                 unsafe { *d_k.get_unchecked_mut(current + feature) = 0.0 };
             }
         }
-        let document_ends = row % stride + 1 == stride
-            || document_position(layout, row + 1, stride, segmented) == INVALID
-            || document_position(layout, row + 1, stride, segmented) == 0;
-        if position == INVALID || document_ends {
+        let document_ends = if row % stride + 1 == stride {
+            true
+        } else {
+            matches!(
+                route_position(layout, row + 1, stride, segmented),
+                0 | PAD_POSITION
+            )
+        };
+        if position == PAD_POSITION || document_ends {
             for feature in (lane..width).step_by(32) {
                 unsafe { *d_q.get_unchecked_mut(current + feature) = 0.0 };
             }
@@ -208,7 +213,7 @@ pub mod kernels {
             };
             for position in (lane..length).step_by(32) {
                 let row = sequence * stride + position;
-                if !segmented || layout[row] != INVALID {
+                if !segmented || document_position(layout, row as u32) != PAD_POSITION {
                     p_sum += cvt_f32_f16(probability[row]);
                     valid += 1.0;
                 }

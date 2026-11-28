@@ -15,6 +15,7 @@ use crate::nvfp4_quant::kernels::four_six::helpers::{
     GROUP_SIZE, GROUP_THREADS, activation_grid_group_scale, four_six_global_scale, four_six_lane,
     store_four_six_payload_word,
 };
+use crate::position::{DocumentPositions, PAD_POSITION, document_length, document_position};
 use crate::warp_reduce::thread_lane_warp;
 
 const THREADS_PER_BLOCK: u32 = 256;
@@ -33,6 +34,16 @@ const CANON_QUANT_ROWS_ELEMS: usize = CANON_QUANT_ROWS_PER_BLOCK as usize * CANO
 #[inline(always)]
 fn canon_quant_shared_index(col: usize) -> usize {
     col + col / GROUP_SIZE
+}
+
+macro_rules! launch_canon {
+    ($module:expr, $legacy:ident, $documents:ident, $positions:expr, $stream:expr, $config:expr; $($arg:expr),+ $(,)?) => {{
+        if let Some(positions) = $positions {
+            $module.$documents($stream, $config, $($arg,)+ positions)
+        } else {
+            $module.$legacy($stream, $config, $($arg),+)
+        }
+    }};
 }
 
 pub struct CanonForwardArgs<'a, 'out> {
@@ -87,6 +98,22 @@ impl CanonModule {
     }
 
     pub fn forward(&self, args: CanonForwardArgs<'_, '_>) -> Result<(), DriverError> {
+        self.forward_impl(args, None)
+    }
+
+    pub fn forward_documents(
+        &self,
+        args: CanonForwardArgs<'_, '_>,
+        positions: &DocumentPositions,
+    ) -> Result<(), DriverError> {
+        self.forward_impl(args, Some(positions))
+    }
+
+    fn forward_impl(
+        &self,
+        args: CanonForwardArgs<'_, '_>,
+        positions: Option<&DocumentPositions>,
+    ) -> Result<(), DriverError> {
         let element_count = args.row_count * args.width;
         assert!(args.input.len() >= element_count as usize);
         assert!(args.weight.len() >= (args.width * CANON_KERNEL_SIZE) as usize);
@@ -94,9 +121,13 @@ impl CanonModule {
         assert!(args.seq_len > 0);
         assert_eq!(args.row_count % args.seq_len, 0);
 
-        self.module.canon_forward_f32_kernel(
+        let positions = positions
+            .map(|p| p.bind(args.stream, args.row_count, args.seq_len))
+            .transpose()?;
+        launch_canon!(
+            self.module, canon_forward_f32_kernel, canon_forward_documents_f32_kernel, positions,
             args.stream,
-            linear_config(element_count, THREADS_PER_BLOCK),
+            linear_config(element_count, THREADS_PER_BLOCK);
             args.input,
             args.weight,
             args.output,
@@ -107,6 +138,22 @@ impl CanonModule {
     }
 
     pub fn forward_quantized(&self, args: CanonQuantizeArgs<'_, '_>) -> Result<(), DriverError> {
+        self.forward_quantized_impl(args, None)
+    }
+
+    pub fn forward_quantized_documents(
+        &self,
+        args: CanonQuantizeArgs<'_, '_>,
+        positions: &DocumentPositions,
+    ) -> Result<(), DriverError> {
+        self.forward_quantized_impl(args, Some(positions))
+    }
+
+    fn forward_quantized_impl(
+        &self,
+        args: CanonQuantizeArgs<'_, '_>,
+        positions: Option<&DocumentPositions>,
+    ) -> Result<(), DriverError> {
         let element_count = args.row_count * args.width;
         assert!(args.input.len() >= element_count as usize);
         assert!(args.weight.len() >= (args.width * CANON_KERNEL_SIZE) as usize);
@@ -125,12 +172,17 @@ impl CanonModule {
         assert!(args.width as usize <= CANON_QUANT_MAX_WIDTH);
         assert!(args.width.is_multiple_of(GROUP_SIZE as u32));
 
-        self.module.canon_forward_quantized_f32_kernel(
+        let positions = positions
+            .map(|p| p.bind(args.stream, args.row_count, args.seq_len))
+            .transpose()?;
+        launch_canon!(
+            self.module, canon_forward_quantized_f32_kernel, canon_forward_quantized_documents_f32_kernel,
+            positions,
             args.stream,
             grid_x_config(
                 args.row_count.div_ceil(CANON_QUANT_ROWS_PER_BLOCK),
                 THREADS_PER_BLOCK,
-            ),
+            );
             args.input,
             args.weight,
             args.amax,
@@ -144,6 +196,22 @@ impl CanonModule {
     }
 
     pub fn backward(&self, args: CanonBackwardArgs<'_, '_>) -> Result<(), DriverError> {
+        self.backward_impl(args, None)
+    }
+
+    pub fn backward_documents(
+        &self,
+        args: CanonBackwardArgs<'_, '_>,
+        positions: &DocumentPositions,
+    ) -> Result<(), DriverError> {
+        self.backward_impl(args, Some(positions))
+    }
+
+    fn backward_impl(
+        &self,
+        args: CanonBackwardArgs<'_, '_>,
+        positions: Option<&DocumentPositions>,
+    ) -> Result<(), DriverError> {
         let element_count = args.row_count * args.width;
         let weight_count = args.width * CANON_KERNEL_SIZE;
         assert!(args.residual_f16.len() >= element_count as usize);
@@ -156,6 +224,9 @@ impl CanonModule {
         assert!(args.seq_len > 0);
         assert_eq!(args.row_count % args.seq_len, 0);
 
+        let positions = positions
+            .map(|p| p.bind(args.stream, args.row_count, args.seq_len))
+            .transpose()?;
         unsafe {
             memory::memset_d8_async(
                 args.d_weight.cu_deviceptr(),
@@ -164,12 +235,14 @@ impl CanonModule {
                 args.stream.cu_stream(),
             )?;
         }
-        self.module.canon_backward_weight_f32_kernel(
+        launch_canon!(
+            self.module, canon_backward_weight_f32_kernel, canon_backward_documents_f32_kernel,
+            positions,
             args.stream,
             grid_x_config(
                 args.width.div_ceil(WARP_SIZE) * WEIGHT_ROW_PARTITIONS,
                 THREADS_PER_BLOCK,
-            ),
+            );
             args.residual_f16,
             args.mean,
             args.inv_std,
@@ -209,14 +282,57 @@ mod kernels {
     static mut CANON_QUANT_AMAX_1: SharedArray<f32, { WARPS_PER_BLOCK as usize }> =
         SharedArray::UNINIT;
 
+    #[inline(always)]
+    fn position(row: u32, seq_len: u32, documents: Option<&[u32]>) -> u32 {
+        if let Some(documents) = documents {
+            document_position(documents, row)
+        } else {
+            row % seq_len
+        }
+    }
+
     #[kernel]
     pub fn canon_forward_f32_kernel(
+        input: &[f32],
+        weight: &[f32],
+        output: DisjointSlice<f32>,
+        row_count: u32,
+        seq_len: u32,
+        width: u32,
+    ) {
+        forward_body(input, weight, output, row_count, seq_len, width, None);
+    }
+
+    #[kernel]
+    pub fn canon_forward_documents_f32_kernel(
+        input: &[f32],
+        weight: &[f32],
+        output: DisjointSlice<f32>,
+        row_count: u32,
+        seq_len: u32,
+        width: u32,
+        documents: &[u32],
+    ) {
+        forward_body(
+            input,
+            weight,
+            output,
+            row_count,
+            seq_len,
+            width,
+            Some(documents),
+        );
+    }
+
+    #[inline(always)]
+    fn forward_body(
         input: &[f32],
         weight: &[f32],
         mut output: DisjointSlice<f32>,
         row_count: u32,
         seq_len: u32,
         width: u32,
+        documents: Option<&[u32]>,
     ) {
         let index = thread::blockIdx_x() * THREADS_PER_BLOCK + thread::threadIdx_x();
         let element_count = row_count * width;
@@ -226,7 +342,11 @@ mod kernels {
 
         let row = index / width;
         let col = index % width;
-        let position = row % seq_len;
+        let position = position(row, seq_len, documents);
+        if position == PAD_POSITION {
+            unsafe { *output.get_unchecked_mut(index as usize) = 0.0 };
+            return;
+        }
         let row_base = row as usize * width as usize;
         let weight_base = col as usize * CANON_KERNEL_SIZE as usize;
         let mut value = input[row_base + col as usize];
@@ -249,6 +369,59 @@ mod kernels {
     pub fn canon_forward_quantized_f32_kernel(
         input: &[f32],
         weight: &[f32],
+        amax: DisjointSlice<f32>,
+        out_fp4: DisjointSlice<u8>,
+        out_scales: DisjointSlice<u8>,
+        out_global_scale: DisjointSlice<f32>,
+        row_count: u32,
+        seq_len: u32,
+        width: u32,
+    ) {
+        forward_quantized_body(
+            input,
+            weight,
+            amax,
+            out_fp4,
+            out_scales,
+            out_global_scale,
+            row_count,
+            seq_len,
+            width,
+            None,
+        );
+    }
+
+    #[kernel]
+    pub fn canon_forward_quantized_documents_f32_kernel(
+        input: &[f32],
+        weight: &[f32],
+        amax: DisjointSlice<f32>,
+        out_fp4: DisjointSlice<u8>,
+        out_scales: DisjointSlice<u8>,
+        out_global_scale: DisjointSlice<f32>,
+        row_count: u32,
+        seq_len: u32,
+        width: u32,
+        documents: &[u32],
+    ) {
+        forward_quantized_body(
+            input,
+            weight,
+            amax,
+            out_fp4,
+            out_scales,
+            out_global_scale,
+            row_count,
+            seq_len,
+            width,
+            Some(documents),
+        );
+    }
+
+    #[inline(always)]
+    fn forward_quantized_body(
+        input: &[f32],
+        weight: &[f32],
         mut amax: DisjointSlice<f32>,
         mut out_fp4: DisjointSlice<u8>,
         mut out_scales: DisjointSlice<u8>,
@@ -256,6 +429,7 @@ mod kernels {
         row_count: u32,
         seq_len: u32,
         width: u32,
+        documents: Option<&[u32]>,
     ) {
         let row_0 = thread::blockIdx_x() * CANON_QUANT_ROWS_PER_BLOCK;
         let row_1 = row_0 + 1;
@@ -265,8 +439,14 @@ mod kernels {
         }
 
         let has_row_1 = row_1 < row_count;
-        let position_0 = row_0 % seq_len;
-        let position_1 = row_1 % seq_len;
+        let position_0 = position(row_0, seq_len, documents);
+        let position_1 = if has_row_1 {
+            position(row_1, seq_len, documents)
+        } else {
+            PAD_POSITION
+        };
+        let active_0 = position_0 != PAD_POSITION;
+        let active_1 = position_1 != PAD_POSITION;
         let row_base_0 = row_0 as usize * width as usize;
         let row_base_1 = row_1 as usize * width as usize;
         let mut local_amax_0 = 0.0f32;
@@ -279,27 +459,31 @@ mod kernels {
             let weight_2 = weight[weight_base + 2];
             let weight_3 = weight[weight_base + 3];
             let col_usize = col as usize;
-            let input_0 = input[row_base_0 + col_usize];
+            let input_0 = if active_0 {
+                input[row_base_0 + col_usize]
+            } else {
+                0.0
+            };
             let mut value_0 = input_0;
             value_0 += weight_0 * input_0;
 
-            let input_m1 = if position_0 >= 1 {
+            let input_m1 = if active_0 && position_0 >= 1 {
                 input[row_base_0 - width as usize + col_usize]
             } else {
                 0.0
             };
-            if position_0 >= 1 {
+            if active_0 && position_0 >= 1 {
                 value_0 += weight_1 * input_m1;
             }
-            let input_m2 = if position_0 >= 2 {
+            let input_m2 = if active_0 && position_0 >= 2 {
                 input[row_base_0 - 2 * width as usize + col_usize]
             } else {
                 0.0
             };
-            if position_0 >= 2 {
+            if active_0 && position_0 >= 2 {
                 value_0 += weight_2 * input_m2;
             }
-            if position_0 >= 3 {
+            if active_0 && position_0 >= 3 {
                 let input_m3 = input[row_base_0 - 3 * width as usize + col_usize];
                 value_0 += weight_3 * input_m3;
             }
@@ -311,16 +495,20 @@ mod kernels {
             local_amax_0 = max_f32(local_amax_0, abs_f32(value_0));
 
             if has_row_1 {
-                let input_1 = input[row_base_1 + col_usize];
+                let input_1 = if active_1 {
+                    input[row_base_1 + col_usize]
+                } else {
+                    0.0
+                };
                 let mut value_1 = input_1;
                 value_1 += weight_0 * input_1;
-                if position_1 >= 1 {
+                if active_1 && position_1 >= 1 {
                     value_1 += weight_1 * input_0;
                 }
-                if position_1 >= 2 {
+                if active_1 && position_1 >= 2 {
                     value_1 += weight_2 * input_m1;
                 }
-                if position_1 >= 3 {
+                if active_1 && position_1 >= 3 {
                     value_1 += weight_3 * input_m2;
                 }
                 unsafe {
@@ -458,12 +646,98 @@ mod kernels {
         norm_bias_global_scale: &[f32],
         d_output: &[f32],
         canon_weight: &[f32],
+        d_input: DisjointSlice<f32>,
+        d_weight: DisjointSlice<f32>,
+        row_count: u32,
+        seq_len: u32,
+        width: u32,
+        norm_output_scale: f32,
+    ) {
+        backward_body(
+            residual_f16,
+            mean,
+            inv_std,
+            norm_weight_bytes,
+            norm_weight_scales,
+            norm_bias_bytes,
+            norm_bias_scales,
+            norm_weight_global_scale,
+            norm_bias_global_scale,
+            d_output,
+            canon_weight,
+            d_input,
+            d_weight,
+            row_count,
+            seq_len,
+            width,
+            norm_output_scale,
+            None,
+        );
+    }
+
+    #[kernel]
+    pub fn canon_backward_documents_f32_kernel(
+        residual_f16: &[u16],
+        mean: &[f32],
+        inv_std: &[f32],
+        norm_weight_bytes: &[u8],
+        norm_weight_scales: &[u8],
+        norm_bias_bytes: &[u8],
+        norm_bias_scales: &[u8],
+        norm_weight_global_scale: &[f32],
+        norm_bias_global_scale: &[f32],
+        d_output: &[f32],
+        canon_weight: &[f32],
+        d_input: DisjointSlice<f32>,
+        d_weight: DisjointSlice<f32>,
+        row_count: u32,
+        seq_len: u32,
+        width: u32,
+        norm_output_scale: f32,
+        documents: &[u32],
+    ) {
+        backward_body(
+            residual_f16,
+            mean,
+            inv_std,
+            norm_weight_bytes,
+            norm_weight_scales,
+            norm_bias_bytes,
+            norm_bias_scales,
+            norm_weight_global_scale,
+            norm_bias_global_scale,
+            d_output,
+            canon_weight,
+            d_input,
+            d_weight,
+            row_count,
+            seq_len,
+            width,
+            norm_output_scale,
+            Some(documents),
+        );
+    }
+
+    #[inline(always)]
+    fn backward_body(
+        residual_f16: &[u16],
+        mean: &[f32],
+        inv_std: &[f32],
+        norm_weight_bytes: &[u8],
+        norm_weight_scales: &[u8],
+        norm_bias_bytes: &[u8],
+        norm_bias_scales: &[u8],
+        norm_weight_global_scale: &[f32],
+        norm_bias_global_scale: &[f32],
+        d_output: &[f32],
+        canon_weight: &[f32],
         mut d_input: DisjointSlice<f32>,
         mut d_weight: DisjointSlice<f32>,
         row_count: u32,
         seq_len: u32,
         width: u32,
         norm_output_scale: f32,
+        documents: Option<&[u32]>,
     ) {
         let block = thread::blockIdx_x();
         let partition = block % WEIGHT_ROW_PARTITIONS;
@@ -518,25 +792,6 @@ mod kernels {
                         break;
                     }
                     let source_base = source_row as usize * width as usize;
-                    let residual = f16_column(residual_f16, source_base, col, width);
-                    let row_mean = warp::shuffle_f32(
-                        if lane == 0 {
-                            mean[source_row as usize]
-                        } else {
-                            0.0
-                        },
-                        0,
-                    );
-                    let row_inv_std = warp::shuffle_f32(
-                        if lane == 0 {
-                            inv_std[source_row as usize]
-                        } else {
-                            0.0
-                        },
-                        0,
-                    );
-                    let normalized = ((residual - row_mean) * row_inv_std * norm_gamma + norm_beta)
-                        * norm_output_scale;
                     let d_3_row = source_row + 3;
                     let d_3 = if d_3_row < row_count {
                         d_output[(d_3_row * width + col) as usize]
@@ -544,21 +799,49 @@ mod kernels {
                         0.0
                     };
                     let d_base = source_base + col as usize;
-                    let mut input_grad = d_0 + canon_weight_0 * d_0;
-                    grad_0 += d_0 * normalized;
-                    let position = source_row % seq_len;
-                    if position + 1 < seq_len {
-                        input_grad += canon_weight_1 * d_1;
-                        grad_1 += d_1 * normalized;
-                    }
-                    if position + 2 < seq_len {
-                        input_grad += canon_weight_2 * d_2;
-                        grad_2 += d_2 * normalized;
-                    }
-                    if position + 3 < seq_len {
-                        input_grad += canon_weight_3 * d_3;
-                        grad_3 += d_3 * normalized;
-                    }
+                    let position = position(source_row, seq_len, documents);
+                    let input_grad = if position == PAD_POSITION {
+                        0.0
+                    } else {
+                        let length =
+                            documents.map_or(seq_len, |layout| document_length(layout, source_row));
+                        let remaining = length - position;
+                        let residual = f16_column(residual_f16, source_base, col, width);
+                        let row_mean = warp::shuffle_f32(
+                            if lane == 0 {
+                                mean[source_row as usize]
+                            } else {
+                                0.0
+                            },
+                            0,
+                        );
+                        let row_inv_std = warp::shuffle_f32(
+                            if lane == 0 {
+                                inv_std[source_row as usize]
+                            } else {
+                                0.0
+                            },
+                            0,
+                        );
+                        let normalized = ((residual - row_mean) * row_inv_std * norm_gamma
+                            + norm_beta)
+                            * norm_output_scale;
+                        let mut input_grad = d_0 + canon_weight_0 * d_0;
+                        grad_0 += d_0 * normalized;
+                        if remaining > 1 {
+                            input_grad += canon_weight_1 * d_1;
+                            grad_1 += d_1 * normalized;
+                        }
+                        if remaining > 2 {
+                            input_grad += canon_weight_2 * d_2;
+                            grad_2 += d_2 * normalized;
+                        }
+                        if remaining > 3 {
+                            input_grad += canon_weight_3 * d_3;
+                            grad_3 += d_3 * normalized;
+                        }
+                        input_grad
+                    };
                     unsafe {
                         *d_input.get_unchecked_mut(d_base) = input_grad;
                     }

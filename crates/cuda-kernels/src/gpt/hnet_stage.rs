@@ -138,12 +138,18 @@ impl StagePlan<'_> {
         }
     }
 
-    fn outer_layout(&self) -> (&DeviceBuffer<u32>, bool) {
-        self.documents
-            .as_ref()
-            .map_or((self.lengths, false), |documents| {
-                (&documents.outer.positions, true)
-            })
+    fn outer_layout(&self) -> Result<(&DeviceBuffer<u32>, bool), DriverError> {
+        if let Some(documents) = &self.documents {
+            let stride = self.shape.outer_stride;
+            let positions =
+                documents
+                    .outer
+                    .positions
+                    .bind(self.stream, self.batch() * stride, stride)?;
+            Ok((positions, true))
+        } else {
+            Ok((self.lengths, false))
+        }
     }
 
     fn outer_values(&self) -> u32 {
@@ -242,8 +248,10 @@ impl HnetStage {
             {
                 return Err(DriverError(1));
             }
-            require(stream, &documents.positions, outer_rows)?;
-            (&documents.positions, true)
+            (
+                documents.positions.bind(stream, outer_rows, outer_stride)?,
+                true,
+            )
         } else {
             (lengths, false)
         };
@@ -622,7 +630,7 @@ impl HnetStage {
                 features,
             )?;
         }
-        let (layout, segmented) = plan.outer_layout();
+        let (layout, segmented) = plan.outer_layout()?;
         let warp_grid = linear_config(outer_rows * 32, THREADS);
         self.chunk.hnet_lift_probability_backward_kernel(
             stream,
