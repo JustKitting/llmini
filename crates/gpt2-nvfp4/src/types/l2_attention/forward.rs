@@ -160,7 +160,7 @@ pub(super) fn forward_impl<'a, 'scratch>(
         head_count: dims.head_count,
         head_dim: dims.head_dim,
         attention_window: if args.use_full_attention {
-            GPT2_FULL_ATTENTION_WINDOW as u32
+            (GPT2_FULL_ATTENTION_WINDOW as u32).min(hidden.seq_len)
         } else {
             hidden.seq_len
         },
