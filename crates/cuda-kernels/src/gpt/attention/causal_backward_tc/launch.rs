@@ -7,11 +7,12 @@ use super::launch_grads::{
     run_grad_matmuls, run_grad_matmuls_sparse, run_qk_grad_matmuls_sparse, run_v_grad_matmul,
 };
 use super::launch_scores::{run_ds_scores, run_ds_scores_sparse, run_pair_scores};
-use super::matmul::AttentionTcMatmulContext;
+use super::matmul::{AttentionTcMatmulContext, run_tc_matmul};
 use super::selective::{
     SELECTIVE_BACKWARD_KEYS_PER_BLOCK, SELECTIVE_BACKWARD_THREADS_PER_BLOCK,
     SELECTIVE_ROW_SUM_THREADS_PER_BLOCK, SELECTIVE_TILE_ACTIVATE_THREADS_PER_BLOCK,
 };
+use super::softmax_d::CENTER_THREADS;
 use super::sparse_probs::SPARSE_PROB_THREADS_PER_BLOCK;
 use super::types::CausalAttentionBackwardTcArgs;
 use crate::attention::AttentionModule;
@@ -24,20 +25,30 @@ impl AttentionModule {
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.causal_attention_backward_tc_impl(args, false)
+        self.causal_attention_backward_tc_impl(args, false, false)
     }
 
     pub fn causal_attention_backward_tc_dense_value(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.causal_attention_backward_tc_impl(args, true)
+        self.causal_attention_backward_tc_impl(args, true, false)
+    }
+
+    pub fn causal_attention_backward_tc_centered(
+        &self,
+        args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
+        dense_value_gradient: bool,
+    ) -> Result<u32, DriverError> {
+        assert!(args.reuse_forward_probs);
+        self.causal_attention_backward_tc_impl(args, dense_value_gradient, true)
     }
 
     fn causal_attention_backward_tc_impl(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
         dense_value_gradient: bool,
+        center_scores: bool,
     ) -> Result<u32, DriverError> {
         let params = args.params();
         let CausalAttentionBackwardTcArgs {
@@ -101,14 +112,16 @@ impl AttentionModule {
         let linear = |n| linear_config(n, TC_BACKWARD_THREADS_PER_BLOCK);
         let kernels = &self.causal_attention_backward_tc.base;
 
-        kernels.softmax_d_f16_kernel(
-            stream,
-            attention_config(seq_len, head_count, batch_size),
-            attention_out,
-            d_out,
-            softmax_d,
-            params,
-        )?;
+        if !center_scores {
+            kernels.softmax_d_f16_kernel(
+                stream,
+                attention_config(seq_len, head_count, batch_size),
+                attention_out,
+                d_out,
+                softmax_d,
+                params,
+            )?;
+        }
         if head_dim == 64 {
             kernels.gather_qkv_dout_norms_kernel(
                 stream,
@@ -153,7 +166,8 @@ impl AttentionModule {
         }
         if reuse_forward_probs {
             let probs_half = forward_probs_f16.unwrap_or(&*scratch.p_half);
-            if backward_tile_budget > 0.0 {
+            let sampled = backward_tile_budget > 0.0;
+            if sampled {
                 let tiles = seq_len.div_ceil(CTA_M);
                 kernels.sparsify_attention_probs_f16_kernel(
                     stream,
@@ -164,6 +178,31 @@ impl AttentionModule {
                     backward_tile_budget,
                     params,
                 )?;
+            }
+            if center_scores {
+                // The saved probabilities make the forward score buffer reusable.
+                run_tc_matmul(
+                    stream,
+                    tc_module,
+                    &*scratch.d_out,
+                    &*scratch.v,
+                    &mut *scratch.scores,
+                    batch_head,
+                    seq_len,
+                    seq_len,
+                    head_dim,
+                )?;
+                kernels.centered_attention_ds_kernel(
+                    stream,
+                    launch_config((seq_len, head_count, batch_size), CENTER_THREADS),
+                    probs_half,
+                    &*scratch.scores,
+                    &*scratch.p,
+                    &mut *scratch.ds_half,
+                    u32::from(sampled),
+                    params,
+                )?;
+            } else if sampled {
                 run_ds_scores_sparse(
                     &tc_ctx,
                     &*scratch.d_out,
@@ -173,6 +212,17 @@ impl AttentionModule {
                     &*scratch.p,
                     &mut *scratch.ds_half,
                 )?;
+            } else {
+                run_ds_scores(
+                    &tc_ctx,
+                    &*scratch.d_out,
+                    &*scratch.v,
+                    probs_half,
+                    softmax_d,
+                    &mut *scratch.ds_half,
+                )?;
+            }
+            if sampled {
                 if selective_attention {
                     assert!(
                         scratch.ds.len() >= packed_selective_scores as usize,
@@ -242,14 +292,6 @@ impl AttentionModule {
                     )?;
                 }
             } else {
-                run_ds_scores(
-                    &tc_ctx,
-                    &*scratch.d_out,
-                    &*scratch.v,
-                    probs_half,
-                    softmax_d,
-                    &mut *scratch.ds_half,
-                )?;
                 if selective_attention {
                     assert!(
                         scratch.ds.len() >= packed_selective_scores as usize,

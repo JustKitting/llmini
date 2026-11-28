@@ -59,13 +59,9 @@ pub fn causal_attention_backward(
         },
     };
     if args.use_full_attention {
-        if crate::GPT2_FULL_ATTN_DENSE_DV {
-            args.module
-                .causal_attention_backward_tc_dense_value(tc_args)
-                .map(Some)
-        } else {
-            args.module.causal_attention_backward_tc(tc_args).map(Some)
-        }
+        args.module
+            .causal_attention_backward_tc_centered(tc_args, crate::GPT2_FULL_ATTN_DENSE_DV)
+            .map(Some)
     } else if crate::GPT2_KDA_FULL_STATE_BACKWARD {
         args.module.kda_attention_backward_tc(tc_args).map(Some)
     } else {

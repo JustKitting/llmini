@@ -8,7 +8,7 @@ use super::super::selective::{
     selective_attention_backward_dense_body, selective_attention_backward_sparse_body,
     selective_attention_row_sums_dense_body, selective_attention_row_sums_sparse_body,
 };
-use super::super::softmax_d::softmax_d_f16_body;
+use super::super::softmax_d::{CENTER_WARPS, centered_ds_body, softmax_d_f16_body};
 use super::super::sparse_probs::sparsify_attention_probs_f16_body;
 use crate::attention::CausalAttentionParams;
 use crate::block_reduce::block_max_store_f32;
@@ -27,6 +27,21 @@ pub(super) mod module {
     ) {
         static mut REDUCE: SharedArray<f32, 2> = SharedArray::UNINIT;
         softmax_d_f16_body(out, d_out, softmax_d, params, unsafe { &mut REDUCE });
+    }
+
+    #[kernel]
+    pub fn centered_attention_ds_kernel(
+        probs: &[u16],
+        dot: &[f32],
+        tile_scales: &[f32],
+        ds: DisjointSlice<u16>,
+        sampled: u32,
+        params: CausalAttentionParams,
+    ) {
+        static mut REDUCE: SharedArray<f32, CENTER_WARPS> = SharedArray::UNINIT;
+        centered_ds_body(probs, dot, tile_scales, ds, sampled, params, unsafe {
+            &mut REDUCE
+        });
     }
 
     #[kernel]

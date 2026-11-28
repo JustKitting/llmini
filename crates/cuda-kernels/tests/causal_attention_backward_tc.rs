@@ -49,8 +49,14 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
     let (_, stream, ptx) = common::cuda_test_context()?;
     let attention = AttentionModule::from_module(ptx.clone())?;
     let tc = F16TcMatmulModule::from_module(ptx)?;
-    let qkv_values = selective_qkv(SEQ, HEADS, HEAD_DIM);
-    let d_out_values = selective_d_out(SEQ, HEADS, HEAD_DIM);
+    let mut qkv_values = selective_qkv(SEQ, HEADS, HEAD_DIM);
+    let mut d_out_values = selective_d_out(SEQ, HEADS, HEAD_DIM);
+    // Single visible value at row zero. The legacy delta uses the unrounded
+    // dO, while the dP matmul rounds this component to one.
+    qkv_values[2 * EMBEDDING..2 * EMBEDDING + HEAD_DIM].fill(0.0);
+    qkv_values[2 * EMBEDDING] = 1.0;
+    d_out_values[..HEAD_DIM].fill(0.0);
+    d_out_values[0] = 1.0 + 1.0 / 4096.0;
     let qkv = DeviceBuffer::from_host(&stream, &qkv_values)?;
     let (active_qkv_f16, _) = f16::saved_f16(&stream, &tc, &qkv_values)?;
     let mut qkv_tape_values = active_qkv_f16.to_host_vec(&stream)?;
@@ -95,7 +101,7 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
         stable_mask_gamma: 0.0,
     })?;
 
-    let run_backward = |tile_budget: f32, dense_value: bool| -> Result<Vec<f32>, Box<dyn Error>> {
+    let run_backward = |tile_budget, dense_value, centered| -> Result<Vec<f32>, Box<dyn Error>> {
         let mut softmax_d = DeviceBuffer::<f32>::zeroed(&stream, HEADS * SEQ)?;
         let mut qk_norm_max = DeviceBuffer::<f32>::zeroed(&stream, 2 * HEADS)?;
         let mut d_qkv = DeviceBuffer::<f32>::zeroed(&stream, SEQ * QKV_DIM)?;
@@ -137,20 +143,33 @@ fn selective_attention_backward_matches_finite_difference_and_dense_sparse_paths
             backward_mask_seed: 0x1234_5678,
             backward_tile_budget: tile_budget,
         };
-        if dense_value {
-            attention.causal_attention_backward_tc_dense_value(args)?;
+        if centered {
+            attention.causal_attention_backward_tc_centered(args, dense_value)?;
         } else {
             attention.causal_attention_backward_tc(args)?;
+        }
+        let score_gradients = backward_scratch.args().ds_half.to_host_vec(&stream)?;
+        if centered {
+            for head in 0..HEADS {
+                let singleton = score_gradients[head * SEQ * SEQ];
+                assert_eq!(singleton & 0x7fff, 0, "singleton attention score gradient");
+            }
+        } else {
+            assert_eq!(
+                score_gradients[0], 0x8c00,
+                "legacy singleton score gradient"
+            );
         }
         Ok(d_qkv.to_host_vec(&stream)?)
     };
 
-    let dense_gradients = run_backward(0.0, false)?;
-    let all_tiles_sparse_gradients = run_backward(100.0, false)?;
+    run_backward(0.0, false, false)?;
+    let dense_gradients = run_backward(0.0, false, true)?;
+    let all_tiles_sparse_gradients = run_backward(100.0, false, true)?;
     common::assert_slice_close(&all_tiles_sparse_gradients, &dense_gradients, 2.0e-5);
     // With this seed and subunit budget, one head's tile drops and one stays.
-    let sampled_gradients = run_backward(0.75, false)?;
-    let sampled_qk_dense_v = run_backward(0.75, true)?;
+    let sampled_gradients = run_backward(0.75, false, true)?;
+    let sampled_qk_dense_v = run_backward(0.75, true, true)?;
     let mut sampled_value_changed = false;
     for row in 0..SEQ {
         let qk = row * QKV_DIM..row * QKV_DIM + 2 * EMBEDDING;

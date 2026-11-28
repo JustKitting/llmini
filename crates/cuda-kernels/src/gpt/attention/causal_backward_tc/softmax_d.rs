@@ -2,8 +2,75 @@ use cuda_device::{DisjointSlice, SharedArray, thread, warp};
 
 use crate::attention::CausalAttentionParams;
 use crate::attention::layout::{hidden_index, row_index};
-use crate::f16_tc_matmul::convert::cvt_f32_f16;
+use crate::block_reduce::block_sum_shared_f32;
+use crate::f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32};
+use crate::f16_tc_matmul::cta_tile::{CTA_M, CTA_N};
 use crate::warp_reduce::warp_sum_f32;
+
+pub(super) const CENTER_WARPS: usize = 4;
+pub(super) const CENTER_THREADS: u32 = 32 * CENTER_WARPS as u32;
+
+/// Center with the same represented probabilities and dP that produce dS.
+/// Normalize their saved mass, and apply importance weights only after centering.
+pub(super) fn centered_ds_body(
+    probs: &[u16],
+    dot: &[f32],
+    tile_scales: &[f32],
+    mut ds: DisjointSlice<u16>,
+    sampled: u32,
+    params: CausalAttentionParams,
+    reduce: &mut SharedArray<f32, CENTER_WARPS>,
+) {
+    let query = thread::blockIdx_x();
+    let head = thread::blockIdx_y();
+    let batch = thread::blockIdx_z();
+    let tid = thread::threadIdx_x();
+    let lane = warp::lane_id();
+    let warp_index = tid / 32;
+    let batch_head = batch * params.head_count + head;
+    let row_base = ((batch_head * params.seq_len + query) * params.seq_len) as usize;
+    let first_key = params.first_visible_key(query);
+    let valid = batch * params.seq_len + query < params.row_count;
+    let anchor = if valid {
+        dot[row_base + first_key as usize]
+    } else {
+        0.0
+    };
+
+    let mut mass = 0.0;
+    let mut weighted = 0.0;
+    let mut key = first_key + tid;
+    if valid {
+        while key <= query {
+            let index = row_base + key as usize;
+            let p = cvt_f32_f16(probs[index]);
+            mass += p;
+            weighted += p * (dot[index] - anchor);
+            key += CENTER_THREADS;
+        }
+    }
+    let mass = block_sum_shared_f32(reduce, mass, lane, warp_index);
+    let weighted = block_sum_shared_f32(reduce, weighted, lane, warp_index);
+    let center = if mass == 0.0 { 0.0 } else { weighted / mass };
+    let tiles = params.seq_len.div_ceil(CTA_M);
+    let query_tile = query / CTA_M;
+    key = first_key + tid;
+    while key <= query {
+        let index = row_base + key as usize;
+        let scale = if sampled != 0 {
+            tile_scales[((batch_head * tiles + query_tile) * tiles + key / CTA_N) as usize]
+        } else {
+            1.0
+        };
+        let gradient = if valid && scale != 0.0 {
+            cvt_f32_f16(probs[index]) * ((dot[index] - anchor) - center) * scale
+        } else {
+            0.0
+        };
+        unsafe { *ds.get_unchecked_mut(index) = cvt_rn_f16_f32(gradient) };
+        key += CENTER_THREADS;
+    }
+}
 
 #[inline(always)]
 fn value(
