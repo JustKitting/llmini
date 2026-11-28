@@ -35,7 +35,6 @@ impl Module {
         }
         self.n = n;
         self.seq = seq;
-        copy(s, residual, &self.hidden, (n * d * streams) as usize)?;
         let hash_heads = w.cfg.primes.len() as u32;
         macro_rules! launch_hash {
             ($module:expr, $kernel:ident) => {
@@ -145,29 +144,23 @@ impl Module {
             }
         }
         if let Some(multi) = &self.multi {
-            multi.engram4_gate_kernel(
+            multi.engram4_gate_norm_kernel(
                 s,
                 rows(n * 4),
-                &self.hidden,
+                residual,
                 &self.key,
                 &self.value,
                 &w.fp[0].weight,
                 &w.fp[1].weight,
+                &w.fp[2].weight,
+                &mut self.hidden,
                 &mut self.stats,
                 &mut self.gated,
-                n,
-                d,
-                w.cfg.gate_rms_epsilon(),
-            )?;
-            multi.engram4_norm_kernel(
-                s,
-                rows(n * 4),
-                &self.gated,
-                &w.fp[2].weight,
                 &mut self.normalized,
                 &mut self.inv_u,
                 n,
                 d,
+                w.cfg.gate_rms_epsilon(),
             )?;
             return multi.engram4_conv_add_kernel(
                 s,
@@ -183,6 +176,7 @@ impl Module {
                 self.cfg.convolution_dilation,
             );
         }
+        copy(s, residual, &self.hidden, (n * d) as usize)?;
         self.module.engram_gate_kernel(
             s,
             rows(n),

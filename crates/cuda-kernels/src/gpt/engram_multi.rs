@@ -20,35 +20,33 @@ fn sum(s: &mut SharedArray<f32, 8>, x: f32) -> f32 {
 pub mod kernels {
     use super::*;
     static mut REDUCE: SharedArray<f32, 8> = SharedArray::UNINIT;
-    #[kernel]
-    pub fn engram4_gate_kernel(
+    #[inline(always)]
+    fn gate_row<const SAVE_HIDDEN: bool>(
         h: &[f32],
         k: &[f32],
-        v: &[f32],
         gh: &[f32],
         gk: &[f32],
-        mut stats: DisjointSlice<f32>,
-        mut u: DisjointSlice<f32>,
-        n: u32,
+        stats: &mut DisjointSlice<f32>,
+        hidden: *mut f32,
         d: u32,
         gate_rms_epsilon: f32,
-    ) {
+    ) -> f32 {
         let r = thread::blockIdx_x();
-        if r >= n * 4 {
-            return;
-        }
         let t = thread::threadIdx_x();
         let base = (r * d) as usize;
         let gamma_base = (r % 4 * d) as usize;
-        let value_base = (r / 4 * d) as usize;
         let s = unsafe { &mut REDUCE };
         let mut sh = 0.;
         let mut sk = 0.;
         let mut dot = 0.;
         let mut j = t;
         while j < d {
-            let x = h[base + j as usize];
-            let y = k[base + j as usize];
+            let i = base + j as usize;
+            let x = h[i];
+            let y = k[i];
+            if SAVE_HIDDEN {
+                unsafe { *hidden.add(i) = x };
+            }
             sh += x * x;
             sk += y * y;
             dot += x * gh[gamma_base + j as usize] * y * gk[gamma_base + j as usize];
@@ -73,10 +71,99 @@ pub mod kernels {
                 *stats.get_unchecked_mut((r * 4 + 3) as usize) = g;
             }
         }
-        j = t;
+        g
+    }
+    #[kernel]
+    pub fn engram4_gate_kernel(
+        h: &[f32],
+        k: &[f32],
+        v: &[f32],
+        gh: &[f32],
+        gk: &[f32],
+        mut stats: DisjointSlice<f32>,
+        mut u: DisjointSlice<f32>,
+        n: u32,
+        d: u32,
+        gate_rms_epsilon: f32,
+    ) {
+        let r = thread::blockIdx_x();
+        if r >= n * 4 {
+            return;
+        }
+        let g = gate_row::<false>(
+            h,
+            k,
+            gh,
+            gk,
+            &mut stats,
+            core::ptr::null_mut(),
+            d,
+            gate_rms_epsilon,
+        );
+        let base = (r * d) as usize;
+        let value_base = (r / 4 * d) as usize;
+        let mut j = thread::threadIdx_x();
         while j < d {
             unsafe {
                 *u.get_unchecked_mut(base + j as usize) = g * v[value_base + j as usize];
+            }
+            j += T;
+        }
+    }
+    #[kernel]
+    pub fn engram4_gate_norm_kernel(
+        h: &[f32],
+        k: &[f32],
+        v: &[f32],
+        gh: &[f32],
+        gk: &[f32],
+        gu: &[f32],
+        mut hidden: DisjointSlice<f32>,
+        mut stats: DisjointSlice<f32>,
+        mut u: DisjointSlice<f32>,
+        mut normalized: DisjointSlice<f32>,
+        mut inv: DisjointSlice<f32>,
+        n: u32,
+        d: u32,
+        gate_rms_epsilon: f32,
+    ) {
+        let r = thread::blockIdx_x();
+        if r >= n * 4 {
+            return;
+        }
+        let t = thread::threadIdx_x();
+        let base = (r * d) as usize;
+        let gamma_base = (r % 4 * d) as usize;
+        let value_base = (r / 4 * d) as usize;
+        let g = gate_row::<true>(
+            h,
+            k,
+            gh,
+            gk,
+            &mut stats,
+            hidden.as_mut_ptr(),
+            d,
+            gate_rms_epsilon,
+        );
+        let mut a = 0.;
+        let mut j = t;
+        while j < d {
+            let value = g * v[value_base + j as usize];
+            a += value * value;
+            unsafe { *u.get_unchecked_mut(base + j as usize) = value };
+            j += T;
+        }
+        let s = unsafe { &mut REDUCE };
+        let iv = 1. / sqrt_f32(sum(s, a) / d as f32 + 1e-5);
+        if t == 0 {
+            unsafe { *inv.get_unchecked_mut(r as usize) = iv };
+        }
+        j = t;
+        while j < d {
+            let value = g * v[value_base + j as usize];
+            unsafe {
+                *normalized.get_unchecked_mut(base + j as usize) =
+                    value * iv * gu[gamma_base + j as usize];
             }
             j += T;
         }

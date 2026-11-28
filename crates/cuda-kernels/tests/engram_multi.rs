@@ -155,6 +155,48 @@ fn check_four_stream_adjoint(dilation: usize) -> Result<(), Box<dyn Error>> {
         N as u32,
         D as u32,
     )?;
+    let split = [&stats, &u, &un, &inv]
+        .map(|buffer| buffer.to_host_vec(&stream))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut hidden = DeviceBuffer::zeroed(&stream, N * S * D)?;
+    module.engram4_gate_norm_kernel(
+        &stream,
+        rows(N * S),
+        &residual,
+        &b[1],
+        &b[2],
+        &b[3],
+        &b[4],
+        &b[5],
+        &mut hidden,
+        &mut stats,
+        &mut u,
+        &mut un,
+        &mut inv,
+        N as u32,
+        D as u32,
+        f32::EPSILON,
+    )?;
+    for ((name, buffer), reference) in [
+        ("gate stats", &stats),
+        ("gated", &u),
+        ("normalized", &un),
+        ("inverse RMS", &inv),
+        ("saved residual", &hidden),
+    ]
+    .into_iter()
+    .zip(split.iter().chain(std::iter::once(&host[0])))
+    {
+        let actual = buffer.to_host_vec(&stream)?;
+        assert!(
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(reference.iter().map(|x| x.to_bits())),
+            "{name} changed with gate and normalization fusion"
+        );
+    }
     module.engram4_conv_add_kernel(
         &stream,
         grid(N * S * D),
@@ -213,7 +255,7 @@ fn check_four_stream_adjoint(dilation: usize) -> Result<(), Box<dyn Error>> {
     module.engram4_gate_backward_kernel(
         &stream,
         rows(N),
-        &b[0],
+        &hidden,
         &b[1],
         &b[2],
         &b[3],
@@ -234,7 +276,7 @@ fn check_four_stream_adjoint(dilation: usize) -> Result<(), Box<dyn Error>> {
     module.engram4_parameter_backward_kernel(
         &stream,
         grid(S * D * 16),
-        &b[0],
+        &hidden,
         &b[1],
         &b[3],
         &b[4],
