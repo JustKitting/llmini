@@ -28,9 +28,9 @@ pub(super) struct TrainArgs {
     #[arg(long, conflicts_with_all=["inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
     latent_feedback: bool,
 
-    /// Train four-stream mHC with independent attention/MLP mixers and a learned HyperHead.
+    /// Train four-stream mHC, using the compiled backbone when paired with --full-kda-backward.
     #[arg(long, conflicts_with_all=["latent_feedback","inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
-    mhc: bool,
+    pub(super) mhc: bool,
     /// Train complete four-stream Engram with32 mHC boundaries and learned HyperHead.
     #[arg(long, conflicts_with_all=["mhc","latent_feedback","inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
     engram_mhc: bool,
@@ -67,8 +67,8 @@ pub(super) struct TrainArgs {
     #[arg(long, conflicts_with_all=["bounded_swiglu","engram_mhc","mhc","latent_feedback","inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
     pub(super) value_rms: bool,
 
-    /// Train full recurrent KDA credit, optionally with --engram-mhc; matching native build required.
-    #[arg(long, conflicts_with_all=["value_rms","bounded_swiglu","mhc","latent_feedback","inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
+    /// Train full recurrent KDA credit; matching native build required.
+    #[arg(long, conflicts_with_all=["value_rms","bounded_swiglu","latent_feedback","inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
     pub(super) full_kda_backward: bool,
 
     /// Train half-truncated base1024 RoPE with stationary-half key offset; matching build required.

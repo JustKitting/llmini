@@ -20,11 +20,9 @@ pub fn save_uploaded_model(stream: &CudaStream, model: &UploadedModel, path: &Pa
 
 fn validate_graph(model: &UploadedModel) -> AppResult {
     if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC
-        && !(model.engram.is_some() && model.mhc.is_some() && model.latent_feedback.is_none())
+        && !(model.mhc.is_some() && model.latent_feedback.is_none())
     {
-        return Err(
-            "composite full-credit checkpoint requires the complete Engram/mHC graph".into(),
-        );
+        return Err("composite full-credit checkpoint requires four-stream mHC".into());
     }
     if ((gpt2_nvfp4::GPT2_BOUNDED_SWIGLU && !gpt2_nvfp4::GPT2_BOUNDED_SWIGLU_ENGRAM_MHC)
         || (gpt2_nvfp4::GPT2_VALUE_RMS && !gpt2_nvfp4::GPT2_VALUE_RMS_ENGRAM_MHC)
@@ -34,12 +32,9 @@ fn validate_graph(model: &UploadedModel) -> AppResult {
         return Err("this numerical/backward checkpoint encodes a separate native trial".into());
     }
     if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD
-        && (model.engram.is_some() || model.mhc.is_some() || model.latent_feedback.is_some())
-        && !(model.engram.is_some() && model.mhc.is_some() && model.latent_feedback.is_none())
+        && (model.latent_feedback.is_some() || (model.engram.is_some() && model.mhc.is_none()))
     {
-        return Err(
-            "full-credit auxiliary checkpoint requires the complete Engram/mHC graph".into(),
-        );
+        return Err("full-credit checkpoints support Engram only with four-stream mHC".into());
     }
     if model.mhc.is_some() && model.latent_feedback.is_some() {
         return Err("mHC and latent feedback are separate native checkpoint graphs".into());

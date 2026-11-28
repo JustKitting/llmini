@@ -31,6 +31,9 @@ fn supported_graph_tensor_count(block_count: usize, count: u32) -> bool {
     count == base
         || count == base + 1 // Explicit standalone numerical or backward-graph descriptor.
         || count == base + mhc
+        || (gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD
+            && count == base + mhc + super::kda_backward::extra_tensors() + super::mlp::extra_tensors()
+                + super::value_rms::extra_tensors() + super::stationary_rope::extra_tensors())
         || count == base + mhc + four_stream_engram
         || count == base + mhc + four_stream_engram + 1 // Full KDA credit descriptor.
         || (gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && count == base + mhc + four_stream_engram + 2)
@@ -86,6 +89,13 @@ mod tests {
     }
     #[test]
     fn full_credit_combined_header_matches_the_real_writer_count() {
+        let descriptors = super::super::kda_backward::extra_tensors()
+            + super::super::mlp::extra_tensors()
+            + super::super::value_rms::extra_tensors()
+            + super::super::stationary_rope::extra_tensors();
+        if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD {
+            assert!(supported_tensor_count(16, 252 + 100 + descriptors));
+        }
         //252 backbone +100 mHC +35 Engram +1 KDA semantic descriptor.
         assert!(
             supported_tensor_count(16, 388),

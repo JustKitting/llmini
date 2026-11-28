@@ -51,9 +51,26 @@ fn full_credit_combined_report_keeps_memory_active() {
 }
 
 #[test]
+fn full_credit_standalone_mhc_cli_uses_the_matched_backbone() {
+    let args = TrainArgs::try_parse_from(["rust-kernels", "--mhc", "--full-kda-backward"])
+        .expect("standalone mHC should accept the compiled full-credit backbone");
+    assert!(args.mhc && args.full_kda_backward);
+    assert!(args.config().mhc);
+    assert!(
+        TrainArgs::try_parse_from([
+            "rust-kernels",
+            "--mhc",
+            "--full-kda-backward",
+            "--engram-table-params",
+            "500000000",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
 fn full_credit_keeps_other_unverified_graph_combinations_rejected() {
     for other in [
-        "--mhc",
         "--latent-feedback",
         "--bounded-swiglu",
         "--value-rms",

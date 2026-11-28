@@ -67,16 +67,21 @@ pub(crate) fn launch_from_args() -> AppResult {
         );
     }
     let config = args.config();
-    if args.bounded_swiglu_engram_mhc != gpt2_nvfp4::GPT2_BOUNDED_SWIGLU_ENGRAM_MHC {
+    let mhc_only = args.mhc && args.full_kda_backward;
+    if mhc_only && config.engram_mhc {
+        return Err("use TRAIN_ENGRAM_MHC=0 for standalone full-credit mHC".into());
+    }
+    if !mhc_only && args.bounded_swiglu_engram_mhc != gpt2_nvfp4::GPT2_BOUNDED_SWIGLU_ENGRAM_MHC {
         return Err("select --bounded-swiglu-engram-mhc --full-kda-backward with the matching GPT2_MLP_KIND=bounded-swiglu GPT2_KDA_BACKWARD=full native build".into());
     }
-    if args.value_rms_engram_mhc != gpt2_nvfp4::GPT2_VALUE_RMS_ENGRAM_MHC {
+    if !mhc_only && args.value_rms_engram_mhc != gpt2_nvfp4::GPT2_VALUE_RMS_ENGRAM_MHC {
         return Err("select --value-rms-engram-mhc --full-kda-backward with the matching GPT2_VALUE_RMS=1 GPT2_KDA_BACKWARD=full native build".into());
     }
-    if args.stationary_rope_engram_mhc != gpt2_nvfp4::GPT2_STATIONARY_ROPE_ENGRAM_MHC {
+    if !mhc_only && args.stationary_rope_engram_mhc != gpt2_nvfp4::GPT2_STATIONARY_ROPE_ENGRAM_MHC {
         return Err("select --stationary-rope-engram-mhc --full-kda-backward with the matching GPT2_POSITION_KIND=stationary-rope GPT2_KDA_BACKWARD=full native build".into());
     }
-    if (args.stationary_rope || args.stationary_rope_engram_mhc) != gpt2_nvfp4::GPT2_STATIONARY_ROPE
+    if !mhc_only
+        && (args.stationary_rope || args.stationary_rope_engram_mhc) != gpt2_nvfp4::GPT2_STATIONARY_ROPE
     {
         return Err("select --stationary-rope with the matching GPT2_POSITION_KIND=stationary-rope native build".into());
     }
@@ -115,14 +120,14 @@ pub(crate) fn launch_from_args() -> AppResult {
     if args.full_kda_backward
         && (config.latent_feedback
             || (!config.engram_mhc
-                && (config.mhc || std::env::var("TRAIN_ENGRAM").is_ok_and(|s| s == "1"))))
+                && ((!mhc_only && config.mhc) || std::env::var("TRAIN_ENGRAM").is_ok_and(|s| s == "1"))))
     {
-        return Err("full recurrent KDA credit supports the standalone backbone or complete --engram-mhc graph".into());
+        return Err("select --mhc or --engram-mhc explicitly for a full-credit auxiliary graph".into());
     }
     if args.full_kda_backward && super::config::load_model_path().is_some() {
         return Err("full recurrent KDA trial requires fresh model, optimizer, RNG and warmup state; TRAIN_LOAD_MODEL is not a continuation".into());
     }
-    if (args.value_rms || args.value_rms_engram_mhc) != gpt2_nvfp4::GPT2_VALUE_RMS {
+    if !mhc_only && (args.value_rms || args.value_rms_engram_mhc) != gpt2_nvfp4::GPT2_VALUE_RMS {
         return Err("select --value-rms with the matching GPT2_VALUE_RMS=1 native build".into());
     }
     if args.value_rms
@@ -133,7 +138,9 @@ pub(crate) fn launch_from_args() -> AppResult {
     {
         return Err("value RMS selects a separate complete native architecture trial".into());
     }
-    if (args.bounded_swiglu || args.bounded_swiglu_engram_mhc) != gpt2_nvfp4::GPT2_BOUNDED_SWIGLU {
+    if !mhc_only
+        && (args.bounded_swiglu || args.bounded_swiglu_engram_mhc) != gpt2_nvfp4::GPT2_BOUNDED_SWIGLU
+    {
         return Err("select --bounded-swiglu with a GPT2_MLP_KIND=bounded-swiglu native build; the default build and graph use ReLU-squared".into());
     }
     if args.bounded_swiglu

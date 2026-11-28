@@ -20,18 +20,18 @@ use crate::training::{Trainer, debug_metrics};
 
 impl TrainConfig {
     pub(in crate::training) fn create_trainer(&self) -> AppResult<Trainer> {
-        if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && !self.engram_mhc {
+        if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && !self.mhc {
             return Err(
-                "this composite full-credit build requires the complete Engram/mHC factory".into(),
+                "this composite full-credit build requires the four-stream mHC factory".into(),
             );
         }
-        if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD
-            && (self.latent_feedback || (self.mhc && !self.engram_mhc))
-        {
-            return Err("full recurrent KDA credit supports the standalone backbone or complete four-stream Engram/mHC graph".into());
+        if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD && self.latent_feedback {
+            return Err("full recurrent KDA credit is unavailable for latent feedback".into());
         }
         if self.engram_mhc {
             Trainer::new_engram_mhc_with_options(self.seed, self.engram_options())
+        } else if self.mhc {
+            Trainer::new_mhc(self.seed)
         } else if gpt2_nvfp4::GPT2_STATIONARY_ROPE {
             Trainer::new_stationary_rope(self.seed)
         } else if gpt2_nvfp4::GPT2_VALUE_RMS {
@@ -40,8 +40,6 @@ impl TrainConfig {
             Trainer::new_bounded_swiglu(self.seed)
         } else if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD {
             Trainer::new_full_kda(self.seed)
-        } else if self.mhc {
-            Trainer::new_mhc(self.seed)
         } else if self.latent_feedback {
             Trainer::new_feedback(self.seed)
         } else {

@@ -119,8 +119,8 @@ impl Trainer {
         engram_options: MultistreamOptions,
     ) -> AppResult<Self> {
         let bounded_combined = gpt2_nvfp4::GPT2_BOUNDED_SWIGLU_ENGRAM_MHC;
-        if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && !(use_mhc && multi_memory && !feedback) {
-            return Err("the composite full-credit build requires the complete four-stream Engram/mHC graph".into());
+        if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && !use_mhc {
+            return Err("the composite full-credit build requires four-stream mHC".into());
         }
         if ((!bounded_combined && gpt2_nvfp4::GPT2_BOUNDED_SWIGLU)
             || (gpt2_nvfp4::GPT2_VALUE_RMS && !gpt2_nvfp4::GPT2_VALUE_RMS_ENGRAM_MHC)
@@ -133,10 +133,9 @@ impl Trainer {
             return Err("bounded SwiGLU, value RMS and stationary RoPE each select separate complete native trials".into());
         }
         if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD
-            && (feedback || use_mhc || multi_memory || super::engram::enabled())
-            && !(use_mhc && multi_memory && !feedback)
+            && (feedback || (!use_mhc && (multi_memory || super::engram::enabled())))
         {
-            return Err("full recurrent KDA credit supports the standalone backbone or complete four-stream Engram/mHC graph".into());
+            return Err("full recurrent KDA credit supports the standalone backbone or four-stream mHC".into());
         }
         if feedback && super::engram::multistream_enabled() {
             return Err(

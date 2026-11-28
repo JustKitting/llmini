@@ -42,46 +42,23 @@ fn read_tensors(path: &Path) -> AppResult<(u32, HashMap<String, super::format::C
     super::kda_backward::take_and_validate(&mut tensors)?;
     super::kda_output_gate::take_and_validate(&mut tensors)?;
     super::stationary_rope::take_and_validate(&mut tensors)?;
-    if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC
-        && !(tensors.contains_key("mhc.config")
-            && tensors.contains_key("engram.layers")
-            && !tensors.contains_key("latent_feedback.config"))
-    {
-        return Err(
-            "composite full-credit checkpoint requires the complete Engram/mHC graph".into(),
-        );
+    let mhc = tensors.contains_key("mhc.config");
+    let legacy_engram = tensors.contains_key("engram.config");
+    let engram = legacy_engram || tensors.contains_key("engram.layers");
+    let feedback = tensors.contains_key("latent_feedback.config");
+    if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && (!mhc || feedback || legacy_engram) {
+        return Err("composite full-credit checkpoint requires four-stream mHC".into());
     }
     if ((gpt2_nvfp4::GPT2_VALUE_RMS && !gpt2_nvfp4::GPT2_VALUE_RMS_ENGRAM_MHC)
         || (gpt2_nvfp4::GPT2_STATIONARY_ROPE && !gpt2_nvfp4::GPT2_STATIONARY_ROPE_ENGRAM_MHC))
-        && [
-            "mhc.config",
-            "engram.config",
-            "engram.layers",
-            "latent_feedback.config",
-        ]
-        .iter()
-        .any(|key| tensors.contains_key(*key))
+        && (mhc || engram || feedback)
     {
         return Err(
             "this numerical/backward checkpoint must encode its separate native trial".into(),
         );
     }
-    if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD
-        && [
-            "mhc.config",
-            "engram.config",
-            "engram.layers",
-            "latent_feedback.config",
-        ]
-        .iter()
-        .any(|key| tensors.contains_key(*key))
-        && !(tensors.contains_key("mhc.config")
-            && (tensors.contains_key("engram.config") || tensors.contains_key("engram.layers"))
-            && !tensors.contains_key("latent_feedback.config"))
-    {
-        return Err(
-            "full-credit auxiliary checkpoint requires the complete Engram/mHC graph".into(),
-        );
+    if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD && (feedback || (engram && !mhc)) {
+        return Err("full-credit checkpoints support Engram only with four-stream mHC".into());
     }
     Ok((tensor_count, tensors))
 }

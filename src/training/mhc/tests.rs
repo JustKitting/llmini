@@ -11,7 +11,7 @@ use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_N_EMBD, GPT2_N_LAYER, GPT2_SEQ_LEN};
 #[test]
 #[ignore = "native full mHC B8/L16/d2048 graph, all32 boundaries, readout and lifecycle"]
 fn native_mhc_full_graph_gradients_checkpoint_and_causality() -> AppResult {
-    let mut t = Trainer::new(0x47505432)?;
+    let mut t = Trainer::new_mhc(0x47505432)?;
     assert!(
         t.engram.is_none() && t.latent_feedback.is_none(),
         "this gate is a separate full mHC trial"
@@ -19,7 +19,7 @@ fn native_mhc_full_graph_gradients_checkpoint_and_causality() -> AppResult {
     let state = t
         .mhc
         .as_ref()
-        .expect("TRAIN_MHC=1 must select the actual full graph");
+        .expect("the standalone mHC constructor must select the full graph");
     let named = state.named_gradients();
     let weights = t.uploaded.mhc.as_ref().unwrap();
     assert_eq!(weights.initialization_version, 2);
