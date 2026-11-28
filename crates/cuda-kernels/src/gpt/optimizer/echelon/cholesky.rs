@@ -280,20 +280,13 @@ mod kernels {
                 col += FACTOR_GROUPS;
             }
         }
-        thread::sync_threads();
         let shift = mean * DIAGONAL_SHIFT;
+        if tid == 0 {
+            unsafe { LOWER[0] = checked_root(LOWER[0] + shift) };
+        }
+        thread::sync_threads();
         for k in 0..rank {
             let pivot_index = packed_index(rank, k, k);
-            if tid == k {
-                let pivot = unsafe { LOWER[pivot_index] } + shift;
-                let factor = if pivot > 0.0 && pivot < f32::INFINITY {
-                    sqrt_f32(pivot)
-                } else {
-                    0.0
-                };
-                unsafe { LOWER[pivot_index] = factor };
-            }
-            thread::sync_threads();
             let factor = unsafe { LOWER[pivot_index] };
             if factor == 0.0 {
                 if tid == 0 {
@@ -321,6 +314,12 @@ mod kernels {
                     trailing += FACTOR_GROUPS;
                 }
             }
+            // Group zero owns the next diagonal element. Its writer can
+            // prepare the next pivot before the trailing update barrier.
+            if tid == k + 1 && tid < rank {
+                let next_index = packed_index(rank, tid, tid);
+                unsafe { LOWER[next_index] = checked_root(LOWER[next_index] + shift) };
+            }
             thread::sync_threads();
         }
         if row < rank {
@@ -333,6 +332,15 @@ mod kernels {
         }
         if tid == 0 {
             unsafe { *status = 1 };
+        }
+    }
+
+    #[inline(always)]
+    fn checked_root(value: f32) -> f32 {
+        if value > 0.0 && value < f32::INFINITY {
+            sqrt_f32(value)
+        } else {
+            0.0
         }
     }
 
