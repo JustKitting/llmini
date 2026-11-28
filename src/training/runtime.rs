@@ -72,6 +72,12 @@ impl Runtime {
         rust_kernels_cuda::hnet_optimizer::CompactAdamModule::from_module(self.cuda_module.clone())
     }
 
+    pub(in crate::training) fn hnet_qk_clip_module(
+        &self,
+    ) -> Result<rust_kernels_cuda::hnet_optimizer::CompactQkClipModule, cuda_core::DriverError> {
+        rust_kernels_cuda::hnet_optimizer::CompactQkClipModule::from_module(self.cuda_module.clone())
+    }
+
     pub(in crate::training) fn hnet_rms_norm_module(
         &self,
     ) -> Result<rust_kernels_cuda::hnet_rms_norm::RmsNormModule, cuda_core::DriverError> {

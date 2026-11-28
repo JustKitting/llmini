@@ -82,6 +82,10 @@ impl OuterScratch {
         self.shape.rows = self.shape.batch * stride;
     }
 
+    pub(super) fn qk_norm_max(&self) -> &DeviceBuffer<f32> {
+        &self.qk_norm_max
+    }
+
     pub(super) fn qk_norm_report(&self, runtime: &Runtime) -> AppResult<Value> {
         let heads = self.shape.heads as usize;
         let norms = self.qk_norm_max.to_host_vec(&runtime.stream)?;

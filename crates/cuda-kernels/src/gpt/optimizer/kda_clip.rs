@@ -1,6 +1,6 @@
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, thread};
 
-mod score;
+pub(super) mod score;
 
 use crate::block_reduce::block_max_pair_shared_f32;
 use crate::float_ptx::sqrt_f32;

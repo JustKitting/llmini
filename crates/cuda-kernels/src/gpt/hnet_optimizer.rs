@@ -8,11 +8,21 @@ use crate::{
     float_ptx::sqrt_f32,
     launch::linear_config,
     nvfp4::{Nvfp4DeviceTensor, nvfp4_value},
+    optimizer::{KDA_QK_CLIP_TAU, kda_qk_clip_factor},
 };
 
 const THREADS: u32 = 256;
 
 pub struct CompactAdamModule(kernels::LoadedModule);
+
+pub struct CompactQkClipModule(qk_clip::LoadedModule);
+
+#[derive(Clone, Copy)]
+pub struct CompactQkLayout {
+    pub width: u32,
+    pub head_dim: u32,
+    pub norm_offset: u32,
+}
 
 pub struct CompactAdamState {
     z: DeviceBuffer<u16>,
@@ -37,6 +47,53 @@ pub struct CompactAdamStep {
 }
 
 unsafe impl DeviceCopy for CompactAdamStep {}
+
+impl CompactQkClipModule {
+    pub fn from_module(module: Arc<CudaModule>) -> Result<Self, DriverError> {
+        Ok(Self(qk_clip::from_module(module)?))
+    }
+
+    pub fn clip(
+        &self,
+        stream: &CudaStream,
+        state: &mut CompactAdamState,
+        norms: &DeviceBuffer<f32>,
+        layout: CompactQkLayout,
+        seed: u32,
+    ) -> Result<(), DriverError> {
+        let CompactQkLayout {
+            width,
+            head_dim,
+            norm_offset,
+        } = layout;
+        if width == 0 || head_dim == 0 || !width.is_multiple_of(head_dim) {
+            return Err(DriverError(1));
+        }
+        let values = width
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(DriverError(1))?;
+        let heads = width / head_dim;
+        let norm_end = norm_offset.checked_add(2 * heads).ok_or(DriverError(1))?;
+        if values as usize > state.z.len() || norm_end as usize > norms.len() {
+            return Err(DriverError(1));
+        }
+        self.0.hnet_adam_clip_qk_kernel(
+            stream,
+            linear_config(values, THREADS),
+            &mut state.z,
+            &mut state.x,
+            &mut state.first,
+            &mut state.second,
+            norms,
+            width,
+            head_dim,
+            norm_offset,
+            values,
+            seed,
+        )
+    }
+}
 
 impl CompactAdamModule {
     pub fn from_module(module: Arc<CudaModule>) -> Result<Self, DriverError> {
@@ -145,6 +202,54 @@ fn hash(mut value: u32) -> u32 {
 }
 
 #[cuda_module]
+mod qk_clip {
+    use super::*;
+
+    #[inline(always)]
+    fn scale_state(state: &mut u16, factor: f32, random: u32) {
+        *state = stochastic_bfloat16(cvt_f32_bf16(*state) * factor, random);
+    }
+
+    #[kernel]
+    pub fn hnet_adam_clip_qk_kernel(
+        mut z: DisjointSlice<u16>,
+        mut x: DisjointSlice<u16>,
+        mut first: DisjointSlice<u16>,
+        mut second: DisjointSlice<u16>,
+        norms: &[f32],
+        width: u32,
+        head_dim: u32,
+        norm_offset: u32,
+        values: u32,
+        seed: u32,
+    ) {
+        let index = thread::blockIdx_x() * THREADS + thread::threadIdx_x();
+        if index >= values {
+            return;
+        }
+        // Q and K occupy the first two full row-major matrices.
+        let head = (index / width % width) / head_dim;
+        let q = norms[(norm_offset + head) as usize];
+        let k = norms[(norm_offset + width / head_dim + head) as usize];
+        let score = q * k / sqrt_f32(head_dim as f32);
+        let factor = kda_qk_clip_factor(score, KDA_QK_CLIP_TAU);
+        if factor == 1.0 {
+            return;
+        }
+        let key = hash(seed ^ index ^ 0x749b_8c23);
+        let at = index as usize;
+        // Apply the same scale to both parameter views and transform the
+        // Adam moments in their first- and second-order units.
+        unsafe {
+            scale_state(z.get_unchecked_mut(at), factor, hash(key ^ 0x607d_1ea1));
+            scale_state(x.get_unchecked_mut(at), factor, hash(key ^ 0x95ca_8ca0));
+            scale_state(first.get_unchecked_mut(at), factor, hash(key ^ 0x244d_4aca));
+            scale_state(second.get_unchecked_mut(at), factor * factor, hash(key ^ 0xc5a6_24fd));
+        }
+    }
+}
+
+#[cuda_module]
 mod kernels {
     use super::*;
 
@@ -230,7 +335,48 @@ mod kernels {
 
 #[cfg(test)]
 mod tests {
-    use super::stochastic_bfloat16;
+    use super::{CompactAdamState, CompactQkClipModule, CompactQkLayout, DeviceBuffer, stochastic_bfloat16};
+
+    #[test]
+    #[ignore = "checks native CUDA clipping of represented H-Net Adam state"]
+    fn native_outer_qk_clip_changes_only_the_selected_head() -> Result<(), Box<dyn std::error::Error>> {
+        const WIDTH: usize = 128;
+        let values = 3 * WIDTH * WIDTH;
+        let context = cuda_core::CudaContext::new(0)?;
+        let stream = context.new_stream()?;
+        let ptx = std::env::var("CUDA_OXIDE_PTX_PATH")?;
+        let module = CompactQkClipModule::from_module(context.load_module_from_file(&ptx)?)?;
+        let mut state = CompactAdamState {
+            z: DeviceBuffer::from_host(&stream, &vec![0x3f80; values])?,
+            x: DeviceBuffer::from_host(&stream, &vec![0xbf80; values])?,
+            first: DeviceBuffer::from_host(&stream, &vec![0x4000; values])?,
+            second: DeviceBuffer::from_host(&stream, &vec![0x4080; values])?,
+        };
+        let norms = DeviceBuffer::from_host(
+            &stream, &[0.0, 0.0, 0.0, 0.0, 40.0, 2.0, 80.0, 3.0],
+        )?;
+        module.clip(
+            &stream, &mut state, &norms,
+            CompactQkLayout { width: WIDTH as u32, head_dim: 64, norm_offset: 4 },
+            123,
+        )?;
+        for (buffer, clipped, unchanged) in [
+            (&state.z, 0x3f00, 0x3f80),
+            (&state.x, 0xbf00, 0xbf80),
+            (&state.first, 0x3f80, 0x4000),
+            (&state.second, 0x3f80, 0x4080),
+        ] {
+            for (index, value) in buffer.to_host_vec(&stream)?.iter().copied().enumerate() {
+                let expected = if index / WIDTH < 2 * WIDTH && index / WIDTH % WIDTH < 64 {
+                    clipped
+                } else {
+                    unchanged
+                };
+                assert_eq!(value, expected, "QKV state at index {index}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn hnet_stochastic_rounding_keeps_the_expected_low_precision_state() {

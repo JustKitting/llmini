@@ -99,7 +99,7 @@ impl Trainer {
             .update_hnet_backbone(adjoints.backbone_rows, Some(loss))
             .map_err(|error| format!("routed backbone update: {error}"))?;
         parameters
-            .update(&self.runtime, step, &result, rng)
+            .update(&self.runtime, step, &result, scratch.outer.qk_norm_max(), rng)
             .map_err(|error| format!("outer weight update: {error}"))?;
         Ok(HnetStep {
             backbone_rows: adjoints.backbone_rows,

@@ -100,6 +100,7 @@ pub(in crate::training) fn run(
         HierarchyScratch::new(&trainer.runtime, batch_size, stride, OUTER_WIDTH as u32)?;
     let mut rng = Gpt2Rng::new(config.seed ^ 0x5f4e_4554);
     println!("run_dir={}", output.display());
+    println!("hnet_outer_qk_clip={}", parameters.outer_qk_clip_enabled());
     println!(
         "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} ratio_loss_weight={} outer_adam_lr={} seed={} steps={}",
         training.display(),

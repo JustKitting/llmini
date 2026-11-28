@@ -1,6 +1,6 @@
 use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 use gpt2_nvfp4::{AttentionDims, uses_full_attention};
-use rust_kernels_cuda::optimizer::KdaMuonClipFactorArgs;
+use rust_kernels_cuda::optimizer::{KDA_QK_CLIP_TAU, KdaMuonClipFactorArgs};
 
 use crate::training::runtime::Runtime;
 
@@ -9,8 +9,6 @@ use super::super::optimizer::OptimizerScratch;
 use super::super::tape::ForwardTapeBuffers;
 use super::timed_ms;
 use crate::AppResult;
-
-const KDA_QK_CLIP_TAU: f32 = 100.0;
 
 pub(super) fn prepare_kda_muon_clip_factors(
     stream: &CudaStream,

@@ -39,7 +39,7 @@ fn qkv_index(row: u32, head: u32, dim: u32, section_offset: u32, params: ClipPar
 }
 
 #[allow(clippy::eq_op)]
-pub(super) fn clip_factor(score: f32, tau: f32) -> f32 {
+pub(crate) fn clip_factor(score: f32, tau: f32) -> f32 {
     if score == score && score > tau {
         sqrt_f32(tau / (score + KDA_DENOM_EPS))
     } else {

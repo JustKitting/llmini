@@ -5,13 +5,15 @@ use gpt2_nvfp4::{GPT2_N_EMBD, Gpt2Rng, KDA_CHUNK_SIZE};
 use rust_kernels_cuda::{
     f16_tc_matmul::F16ConvertArgs,
     hnet_byte_head::{BYTE_BOS, BYTE_LOGIT_STRIDE},
-    hnet_optimizer::{CompactAdamModule, CompactAdamState, CompactAdamStep},
+    hnet_optimizer::{
+        CompactAdamModule, CompactAdamState, CompactAdamStep, CompactQkClipModule, CompactQkLayout,
+    },
     nvfp4::{Nvfp4DecodeTransposeArgs, csf},
     optimizer::ScheduleFreeMaterializeArgs,
 };
 
 use super::{
-    Trainer,
+    OUTER_LAYERS, Trainer,
     hierarchy::{HierarchyAdjoints, HierarchyWeights, OuterGradients},
     outer::{OuterBlockGradients, OuterWeights},
     projection::StageWeights,
@@ -64,6 +66,7 @@ struct OuterBlock {
 
 pub(super) struct Parameters {
     optimizer: CompactAdamModule,
+    qk_clip: Option<CompactQkClipModule>,
     outer_lr_multiplier: f32,
     outer_adam_lr: Option<f32>,
     encoder: Vec<OuterBlock>,
@@ -176,6 +179,10 @@ impl Parameters {
         let runtime = &trainer.runtime;
         let stream = &runtime.stream;
         let optimizer = runtime.hnet_optimizer_module()?;
+        let qk_clip = crate::training::env::env_bool("TRAIN_HNET_OUTER_QK_CLIP")
+            .unwrap_or(false)
+            .then(|| runtime.hnet_qk_clip_module())
+            .transpose()?;
         let width = OUTER_WIDTH;
         let added = added_width()?;
         let packed_qkv = packed_qkv_width();
@@ -355,6 +362,7 @@ impl Parameters {
         )?;
         let parameters = Self {
             optimizer,
+            qk_clip,
             outer_lr_multiplier,
             outer_adam_lr,
             encoder,
@@ -519,11 +527,16 @@ impl Parameters {
         })
     }
 
+    pub(super) fn outer_qk_clip_enabled(&self) -> bool {
+        self.qk_clip.is_some()
+    }
+
     pub fn update(
         &mut self,
         runtime: &Runtime,
         step: u32,
         result: &WeightUpdateResult,
+        outer_qk_norm_max: &DeviceBuffer<f32>,
         rng: &mut Gpt2Rng,
     ) -> AppResult {
         if result.trace.update_skipped {
@@ -534,24 +547,39 @@ impl Parameters {
             || adam.learning_rate * self.outer_lr_multiplier,
             |peak| peak * warmup_multiplier(step),
         );
-        for parameter in self
+        let width = OUTER_WIDTH as u32;
+        let head_dim = KDA_CHUNK_SIZE as u32;
+        let heads = width / head_dim;
+        let blocks = self
             .encoder
             .iter_mut()
-            .chain(&mut self.decoder)
-            .flat_map(OuterBlock::parameters_mut)
-            .chain([
-                &mut self.encoder_norm,
-                &mut self.backbone_norm,
-                &mut self.decoder_norm,
-                &mut self.embedding,
-                &mut self.readout,
-                &mut self.query,
-                &mut self.key,
-                &mut self.residual,
-                &mut self.residual_bias,
-                &mut self.padding,
-            ])
-        {
+            .enumerate()
+            .chain(self.decoder.iter_mut().enumerate().map(|(layer, block)| {
+                (OUTER_LAYERS + layer, block)
+            }))
+            .flat_map(|(layer, block)| {
+                let [qkv, output, scale, bias] = block.parameters_mut();
+                [
+                    (qkv, Some(2 * heads * layer as u32)),
+                    (output, None),
+                    (scale, None),
+                    (bias, None),
+                ]
+            });
+        let other = [
+            &mut self.encoder_norm,
+            &mut self.backbone_norm,
+            &mut self.decoder_norm,
+            &mut self.embedding,
+            &mut self.readout,
+            &mut self.query,
+            &mut self.key,
+            &mut self.residual,
+            &mut self.residual_bias,
+            &mut self.padding,
+        ];
+        for (parameter, norm_offset) in blocks.chain(other.into_iter().map(|p| (p, None))) {
+            let seed = rng.next_u32();
             self.optimizer.update(
                 &runtime.stream,
                 &mut parameter.state,
@@ -573,9 +601,22 @@ impl Parameters {
                     eps: adam.eps,
                     average: result.average_coefficient,
                     grad_scale: result.grad_scale,
-                    seed: rng.next_u32(),
+                    seed,
                 },
             )?;
+            if let (Some(clip), Some(norm_offset)) = (&self.qk_clip, norm_offset) {
+                clip.clip(
+                    &runtime.stream,
+                    &mut parameter.state,
+                    outer_qk_norm_max,
+                    CompactQkLayout {
+                        width,
+                        head_dim,
+                        norm_offset,
+                    },
+                    seed,
+                )?;
+            }
         }
         Ok(())
     }
