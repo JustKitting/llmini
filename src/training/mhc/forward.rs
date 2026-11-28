@@ -36,11 +36,9 @@ impl Mhc {
                     n,
                     d,
                 )?;
-            } else if index == BOUNDARIES {
-                copy(s, &self.current, input, n as usize * WIDTH)?;
             } else {
-                // A new window saves this buffer directly. The displaced
-                // checkpoint or replay buffer becomes the next post destination.
+                // Save the incoming streams by exchanging buffers. At the
+                // head, reverse finish writes the recycled buffer from scratch.
                 std::mem::swap(&mut self.current, input);
             }
             self.prepare_tape(index, r, w, false)?;
