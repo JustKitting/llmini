@@ -512,7 +512,27 @@ mod kernels {
         let column = thread::blockIdx_x() * TAIL_TRANSPOSE_THREADS + thread::threadIdx_x();
         if column < shape.long {
             let mut sum = 0.0;
-            for row in 0..shape.short {
+            let mut row = 0;
+            while shape.short - row >= 4 {
+                let offset = (row * shape.long + column) as usize;
+                let stride = shape.long as usize;
+                let x0 = residual[offset];
+                let x1 = residual[offset + stride];
+                let x2 = residual[offset + 2 * stride];
+                let x3 = residual[offset + 3 * stride];
+                let offset = row as usize;
+                let w0 = w[offset];
+                let w1 = w[offset + 1];
+                let w2 = w[offset + 2];
+                let w3 = w[offset + 3];
+                // Issue independent loads together. Keep the original FMA order.
+                sum = fma_f32(x0, w0, sum);
+                sum = fma_f32(x1, w1, sum);
+                sum = fma_f32(x2, w2, sum);
+                sum = fma_f32(x3, w3, sum);
+                row += 4;
+            }
+            for row in row..shape.short {
                 sum = fma_f32(
                     residual[(row * shape.long + column) as usize],
                     w[row as usize],
