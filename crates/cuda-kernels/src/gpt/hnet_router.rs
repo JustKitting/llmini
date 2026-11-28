@@ -4,10 +4,25 @@ use cuda_device::{DisjointSlice, cuda_module, kernel, thread, warp};
 use crate::{
     f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32},
     float_ptx::{abs_f32, fma_f32, max_f32, sqrt_f32},
+    hnet_chunk::INVALID,
     warp_reduce::warp_sum_f32,
 };
 
 const NORM_EPS: f32 = 1.0e-12;
+
+#[inline(always)]
+fn document_position(layout: &[u32], row: usize, stride: usize, segmented: bool) -> u32 {
+    if segmented {
+        layout[row]
+    } else {
+        let position = (row % stride) as u32;
+        if position < layout[row / stride] {
+            position
+        } else {
+            INVALID
+        }
+    }
+}
 
 #[inline(always)]
 fn ratio_loss(selected: f32, mean_probability: f32, target_ratio: f32) -> (f32, f32) {
@@ -55,11 +70,12 @@ pub mod kernels {
     pub fn hnet_route_cosine_kernel(
         q: &[u16],
         k: &[u16],
-        lengths: &[u32],
+        layout: &[u32],
         mut probability: DisjointSlice<u16>,
         batch: u32,
         stride: u32,
         width: u32,
+        segmented: bool,
     ) {
         let thread = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         let lane = warp::lane_id() as usize;
@@ -68,9 +84,8 @@ pub mod kernels {
         if row >= batch as usize * stride {
             return;
         }
-        let sequence = row / stride;
-        let position = row % stride;
-        let p = if position >= lengths[sequence] as usize {
+        let position = document_position(layout, row, stride, segmented);
+        let p = if position == INVALID {
             0.0
         } else if position == 0 {
             1.0
@@ -97,7 +112,7 @@ pub mod kernels {
     pub fn hnet_route_cosine_backward_kernel(
         q: &[u16],
         k: &[u16],
-        lengths: &[u32],
+        layout: &[u32],
         d_probability: &[f32],
         ratio_gradient: &[f32],
         mut d_q: DisjointSlice<f32>,
@@ -105,6 +120,7 @@ pub mod kernels {
         batch: u32,
         stride: u32,
         width: u32,
+        segmented: bool,
     ) {
         let thread = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         let lane = warp::lane_id() as usize;
@@ -114,11 +130,9 @@ pub mod kernels {
         if row >= batch as usize * stride {
             return;
         }
-        let sequence = row / stride;
-        let position = row % stride;
-        let valid = (lengths[sequence] as usize).min(stride);
+        let position = document_position(layout, row, stride, segmented);
         let current = row * width;
-        if position != 0 && position < valid {
+        if position != 0 && position != INVALID {
             let previous = (row - 1) * width;
             let (cosine, q_norm, k_norm) = vector_pair(q, k, previous, current, lane, width);
             let q_inv = 1.0 / max_f32(q_norm, NORM_EPS);
@@ -153,7 +167,10 @@ pub mod kernels {
                 unsafe { *d_k.get_unchecked_mut(current + feature) = 0.0 };
             }
         }
-        if position + 1 >= valid {
+        let document_ends = row % stride + 1 == stride
+            || document_position(layout, row + 1, stride, segmented) == INVALID
+            || document_position(layout, row + 1, stride, segmented) == 0;
+        if position == INVALID || document_ends {
             for feature in (lane..width).step_by(32) {
                 unsafe { *d_q.get_unchecked_mut(current + feature) = 0.0 };
             }
@@ -165,7 +182,7 @@ pub mod kernels {
     #[kernel]
     pub fn hnet_ratio_loss_kernel(
         probability: &[u16],
-        lengths: &[u32],
+        layout: &[u32],
         counts: &[u32],
         mut loss: DisjointSlice<f32>,
         mut gradient: DisjointSlice<f32>,
@@ -173,6 +190,7 @@ pub mod kernels {
         stride: u32,
         target_ratio: f32,
         weight: f32,
+        segmented: bool,
     ) {
         if thread::blockIdx_x() != 0 || thread::threadIdx_x() >= 32 {
             return;
@@ -183,16 +201,24 @@ pub mod kernels {
         let mut valid = 0.0;
         let mut retained = 0.0;
         for sequence in 0..batch as usize {
-            let length = (lengths[sequence] as usize).min(stride);
+            let length = if segmented {
+                stride
+            } else {
+                (layout[sequence] as usize).min(stride)
+            };
             for position in (lane..length).step_by(32) {
-                p_sum += cvt_f32_f16(probability[sequence * stride + position]);
+                let row = sequence * stride + position;
+                if !segmented || layout[row] != INVALID {
+                    p_sum += cvt_f32_f16(probability[row]);
+                    valid += 1.0;
+                }
             }
             if lane == 0 {
-                valid += length as f32;
                 retained += counts[sequence] as f32;
             }
         }
         let p_sum = warp_sum_f32(p_sum);
+        let valid = warp_sum_f32(valid);
         if lane == 0 {
             let (value, derivative) = if valid == 0.0 {
                 (0.0, 0.0)

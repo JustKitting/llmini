@@ -6,9 +6,15 @@ use cuda_core::{CudaModule, CudaStream, DeviceBuffer, DriverError};
 use crate::{
     hnet_chunk::kernels as chunk,
     hnet_router::kernels as router,
+    kda_launch::KDA_HEAD_DIM,
     launch::{grid_x_config, linear_config},
     nvfp4::Nvfp4DeviceTensor,
 };
+
+#[path = "hnet_stage/documents.rs"]
+mod documents;
+use documents::DocumentRoutes;
+pub use documents::HnetDocumentSpans;
 
 const THREADS: u32 = 128;
 
@@ -46,6 +52,7 @@ pub struct StagePlan<'a> {
     chunk_to_row: DeviceBuffer<u32>,
     ratio_loss: DeviceBuffer<f32>,
     ratio_gradient: DeviceBuffer<f32>,
+    documents: Option<DocumentRoutes<'a>>,
 }
 
 pub struct SmoothedChunks<'plan, 'a> {
@@ -103,6 +110,14 @@ impl StagePlan<'_> {
         self.routed_chunks
     }
 
+    /// Active, unpadded document spans in the flattened inner batch.
+    pub fn read_inner_document_spans(&self) -> Result<Option<Vec<[u32; 2]>>, DriverError> {
+        self.documents
+            .as_ref()
+            .map(|documents| documents.read(self.stream, self.inner_stride))
+            .transpose()
+    }
+
     pub fn ratio_loss(&self) -> &DeviceBuffer<f32> {
         &self.ratio_loss
     }
@@ -113,6 +128,22 @@ impl StagePlan<'_> {
 
     fn inner_values(&self) -> u32 {
         self.shape.batch * self.inner_stride * self.shape.features
+    }
+
+    fn inner_layout(&self) -> (&DeviceBuffer<u32>, u32) {
+        if self.documents.is_some() {
+            (&self.chunk_to_row, self.shape.outer_stride)
+        } else {
+            (&self.valid_chunks, 0)
+        }
+    }
+
+    fn outer_layout(&self) -> (&DeviceBuffer<u32>, bool) {
+        self.documents
+            .as_ref()
+            .map_or((self.lengths, false), |documents| {
+                (&documents.outer.positions, true)
+            })
     }
 
     fn outer_values(&self) -> u32 {
@@ -147,6 +178,40 @@ impl HnetStage {
         shape: StageShape,
         objective: RatioObjective,
     ) -> Result<StagePlan<'a>, DriverError> {
+        self.route_impl(stream, queries, keys, lengths, shape, objective, None)
+    }
+
+    pub fn route_documents<'a>(
+        &self,
+        stream: &'a CudaStream,
+        queries: &'a DeviceBuffer<u16>,
+        keys: &'a DeviceBuffer<u16>,
+        lengths: &'a DeviceBuffer<u32>,
+        shape: StageShape,
+        objective: RatioObjective,
+        documents: &'a HnetDocumentSpans,
+    ) -> Result<StagePlan<'a>, DriverError> {
+        self.route_impl(
+            stream,
+            queries,
+            keys,
+            lengths,
+            shape,
+            objective,
+            Some(documents),
+        )
+    }
+
+    fn route_impl<'a>(
+        &self,
+        stream: &'a CudaStream,
+        queries: &'a DeviceBuffer<u16>,
+        keys: &'a DeviceBuffer<u16>,
+        lengths: &'a DeviceBuffer<u32>,
+        shape: StageShape,
+        objective: RatioObjective,
+        documents: Option<&'a HnetDocumentSpans>,
+    ) -> Result<StagePlan<'a>, DriverError> {
         let StageShape {
             batch,
             outer_stride,
@@ -170,6 +235,18 @@ impl HnetStage {
         {
             return Err(DriverError(1));
         }
+        let (positions, segmented) = if let Some(documents) = documents {
+            if documents.batch != batch
+                || documents.stride != outer_stride
+                || !inner_alignment.is_multiple_of(KDA_HEAD_DIM)
+            {
+                return Err(DriverError(1));
+            }
+            require(stream, &documents.positions, outer_rows)?;
+            (&documents.positions, true)
+        } else {
+            (lengths, false)
+        };
 
         let mut probability = DeviceBuffer::zeroed(stream, outer_rows as usize)?;
         let mut row_to_chunk = DeviceBuffer::zeroed(stream, outer_rows as usize)?;
@@ -182,41 +259,71 @@ impl HnetStage {
             linear_config(warp_work, THREADS),
             queries,
             keys,
-            lengths,
+            positions,
             &mut probability,
             batch,
             outer_stride,
             router_width,
+            segmented,
         )?;
-        self.chunk.hnet_causal_layout_kernel(
-            stream,
-            linear_config(batch, THREADS),
-            &probability,
-            lengths,
-            &mut row_to_chunk,
-            &mut chunk_to_row,
-            &mut valid_chunks,
-            batch,
-            outer_stride,
-        )?;
+        let layout_grid = linear_config(batch, THREADS);
+        let mut selected_counts;
+        let (documents, selected) = if let Some(outer) = documents {
+            let mut inner = DeviceBuffer::zeroed(stream, outer.spans.len() * 2)?;
+            selected_counts = DeviceBuffer::zeroed(stream, batch as usize)?;
+            self.chunk.hnet_document_layout_kernel(
+                stream,
+                layout_grid,
+                &probability,
+                &outer.device_spans,
+                &mut row_to_chunk,
+                &mut chunk_to_row,
+                &mut inner,
+                &mut valid_chunks,
+                &mut selected_counts,
+                batch,
+                outer_stride,
+                KDA_HEAD_DIM,
+            )?;
+            (Some(DocumentRoutes { outer, inner }), &selected_counts)
+        } else {
+            self.chunk.hnet_causal_layout_kernel(
+                stream,
+                layout_grid,
+                &probability,
+                lengths,
+                &mut row_to_chunk,
+                &mut chunk_to_row,
+                &mut valid_chunks,
+                batch,
+                outer_stride,
+            )?;
+            (None, &valid_chunks)
+        };
         let counts = valid_chunks.to_host_vec(stream)?;
         let maximum = counts.iter().copied().max().unwrap_or(0);
         if maximum == 0 || maximum > outer_stride {
             return Err(DriverError(1));
         }
         let inner_stride = maximum.next_multiple_of(inner_alignment);
+        let routed_chunks = if segmented {
+            selected.to_host_vec(stream)?.into_iter().sum()
+        } else {
+            counts.into_iter().sum()
+        };
         self.router.hnet_ratio_loss_kernel(
             stream,
             grid_x_config(1, 32),
             &probability,
-            lengths,
-            &valid_chunks,
+            positions,
+            selected,
             &mut ratio_loss,
             &mut ratio_gradient,
             batch,
             outer_stride,
             objective.target,
             objective.weight,
+            segmented,
         )?;
         Ok(StagePlan {
             shape,
@@ -225,13 +332,14 @@ impl HnetStage {
             keys,
             lengths,
             valid_chunks,
-            routed_chunks: counts.into_iter().sum(),
+            routed_chunks,
             inner_stride,
             probability,
             row_to_chunk,
             chunk_to_row,
             ratio_loss,
             ratio_gradient,
+            documents,
         })
     }
 
@@ -286,17 +394,19 @@ impl HnetStage {
         {
             return Err(DriverError(1));
         }
+        let (layout, map_stride) = plan.inner_layout();
         self.chunk.hnet_inner_to_residual_kernel(
             plan.stream,
             linear_config(values, THREADS),
             represented,
             padding,
-            &plan.valid_chunks,
+            layout,
             residual,
             values,
             plan.inner_stride,
             plan.shape.features,
             inner_width,
+            map_stride,
         )
     }
 
@@ -313,16 +423,18 @@ impl HnetStage {
             return Err(DriverError(1));
         }
         let mut represented = DeviceBuffer::zeroed(plan.stream, values as usize)?;
+        let (layout, map_stride) = plan.inner_layout();
         self.chunk.hnet_residual_to_inner_kernel(
             plan.stream,
             linear_config(values, THREADS),
             residual,
-            &plan.valid_chunks,
+            layout,
             &mut represented,
             values,
             plan.inner_stride,
             plan.shape.features,
             inner_width,
+            map_stride,
         )?;
         Ok(represented)
     }
@@ -336,16 +448,18 @@ impl HnetStage {
         require(plan.stream, d_represented, plan.inner_values())?;
         let values = plan.residual_values(inner_width)?;
         let mut output = DeviceBuffer::zeroed(plan.stream, values as usize)?;
+        let (layout, map_stride) = plan.inner_layout();
         self.chunk.hnet_widen_output_adjoint_kernel(
             plan.stream,
             linear_config(values, THREADS),
             d_represented,
-            &plan.valid_chunks,
+            layout,
             &mut output,
             values,
             plan.inner_stride,
             plan.shape.features,
             inner_width,
+            map_stride,
         )?;
         Ok(output)
     }
@@ -363,16 +477,18 @@ impl HnetStage {
         }
         let values = plan.inner_values();
         let mut d_features = DeviceBuffer::zeroed(plan.stream, values as usize)?;
+        let (layout, map_stride) = plan.inner_layout();
         self.chunk.hnet_split_input_adjoint_kernel(
             plan.stream,
             linear_config(values, THREADS),
             d_residual,
-            &plan.valid_chunks,
+            layout,
             &mut d_features,
             values,
             plan.inner_stride,
             plan.shape.features,
             inner_width,
+            map_stride,
         )?;
         let width = inner_width - plan.shape.features;
         let d_padding = if width == 0 {
@@ -383,12 +499,13 @@ impl HnetStage {
                 plan.stream,
                 linear_config(width, THREADS),
                 d_residual,
-                &plan.valid_chunks,
+                layout,
                 &mut gradient,
                 plan.batch(),
                 plan.inner_stride,
                 plan.shape.features,
                 inner_width,
+                map_stride,
             )?;
             Some(gradient)
         };
@@ -413,19 +530,35 @@ impl HnetStage {
         let inner_values = plan.inner_values();
         require(stream, inner, inner_values)?;
         let mut values = DeviceBuffer::zeroed(stream, inner_values as usize)?;
-        self.chunk.hnet_smooth_chunk_kernel(
-            stream,
-            linear_config(batch * features, THREADS),
-            inner,
-            &plan.probability,
-            &plan.chunk_to_row,
-            &plan.valid_chunks,
-            &mut values,
-            batch,
-            outer_stride,
-            plan.inner_stride,
-            features,
-        )?;
+        if let Some(documents) = &plan.documents {
+            self.chunk.hnet_smooth_documents_kernel(
+                stream,
+                linear_config(documents.outer.spans.len() as u32 * features, THREADS),
+                inner,
+                &plan.probability,
+                &plan.chunk_to_row,
+                &documents.outer.device_spans,
+                &documents.inner,
+                &mut values,
+                outer_stride,
+                plan.inner_stride,
+                features,
+            )?;
+        } else {
+            self.chunk.hnet_smooth_chunk_kernel(
+                stream,
+                linear_config(batch * features, THREADS),
+                inner,
+                &plan.probability,
+                &plan.chunk_to_row,
+                &plan.valid_chunks,
+                &mut values,
+                batch,
+                outer_stride,
+                plan.inner_stride,
+                features,
+            )?;
+        }
         Ok(SmoothedChunks {
             plan,
             inner,
@@ -457,21 +590,39 @@ impl HnetStage {
         let mut d_probability = DeviceBuffer::zeroed(stream, outer_rows as usize)?;
         let mut d_queries = DeviceBuffer::zeroed(stream, (outer_rows * router_width) as usize)?;
         let mut d_keys = DeviceBuffer::zeroed(stream, d_queries.len())?;
-        self.chunk.hnet_smooth_chunk_backward_kernel(
-            stream,
-            linear_config(batch * features, THREADS),
-            d_expanded,
-            &plan.probability,
-            &plan.chunk_to_row,
-            &plan.valid_chunks,
-            plan.lengths,
-            &mut d_smoothed,
-            &mut d_inner,
-            batch,
-            outer_stride,
-            plan.inner_stride,
-            features,
-        )?;
+        if let Some(documents) = &plan.documents {
+            self.chunk.hnet_smooth_documents_backward_kernel(
+                stream,
+                linear_config(documents.outer.spans.len() as u32 * features, THREADS),
+                d_expanded,
+                &plan.probability,
+                &plan.chunk_to_row,
+                &documents.outer.device_spans,
+                &documents.inner,
+                &mut d_smoothed,
+                &mut d_inner,
+                outer_stride,
+                plan.inner_stride,
+                features,
+            )?;
+        } else {
+            self.chunk.hnet_smooth_chunk_backward_kernel(
+                stream,
+                linear_config(batch * features, THREADS),
+                d_expanded,
+                &plan.probability,
+                &plan.chunk_to_row,
+                &plan.valid_chunks,
+                plan.lengths,
+                &mut d_smoothed,
+                &mut d_inner,
+                batch,
+                outer_stride,
+                plan.inner_stride,
+                features,
+            )?;
+        }
+        let (layout, segmented) = plan.outer_layout();
         let warp_grid = linear_config(outer_rows * 32, THREADS);
         self.chunk.hnet_lift_probability_backward_kernel(
             stream,
@@ -483,18 +634,20 @@ impl HnetStage {
             &plan.probability,
             &plan.row_to_chunk,
             &plan.chunk_to_row,
+            layout,
             &mut d_probability,
             batch,
             outer_stride,
             plan.inner_stride,
             features,
+            segmented,
         )?;
         self.router.hnet_route_cosine_backward_kernel(
             stream,
             warp_grid,
             plan.queries,
             plan.keys,
-            plan.lengths,
+            layout,
             &d_probability,
             &plan.ratio_gradient,
             &mut d_queries,
@@ -502,6 +655,7 @@ impl HnetStage {
             batch,
             outer_stride,
             router_width,
+            segmented,
         )?;
         Ok(StageBackward {
             d_inner,
@@ -557,10 +711,9 @@ impl HnetStage {
         self.chunk.hnet_decoder_input_adjoint_kernel(
             plan.stream,
             linear_config(values, THREADS),
-            plan.lengths,
+            &plan.row_to_chunk,
             gradient,
             values,
-            plan.shape.outer_stride,
             plan.shape.features,
         )
     }

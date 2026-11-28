@@ -1,5 +1,5 @@
-use cuda_core::DeviceBuffer;
-use rust_kernels_cuda::hnet_stage::{HnetStage, RatioObjective, StageShape};
+use cuda_core::{CudaStream, DeviceBuffer};
+use rust_kernels_cuda::hnet_stage::{HnetDocumentSpans, HnetStage, RatioObjective, StageShape};
 
 mod common;
 
@@ -15,6 +15,238 @@ fn fp16(values: &[i8]) -> Vec<u16> {
             HALF_INTEGERS[value.unsigned_abs() as usize] | if value < 0 { 1 << 15 } else { 0 }
         })
         .collect()
+}
+
+const DOC_WIDTH: usize = 16;
+const ROUTER_WIDTH: usize = 4;
+
+struct DocumentInput {
+    queries: Vec<u16>,
+    keys: Vec<u16>,
+    encoded: Vec<u16>,
+    d_expanded: Vec<f32>,
+}
+
+impl DocumentInput {
+    fn new(rows: usize) -> Self {
+        Self {
+            queries: vec![0x7e00; rows * ROUTER_WIDTH],
+            keys: vec![0x7e00; rows * ROUTER_WIDTH],
+            encoded: vec![0x7e00; rows * DOC_WIDTH],
+            d_expanded: vec![f32::NAN; rows * DOC_WIDTH],
+        }
+    }
+
+    fn fill(&mut self, begin: usize, length: usize, document: usize) {
+        for position in 0..length {
+            let row = begin + position;
+            let route = row * ROUTER_WIDTH;
+            let data = row * DOC_WIDTH;
+            self.queries[route..route + ROUTER_WIDTH].copy_from_slice(&fp16(&[1, 0, 0, 0]));
+            let key = match position % 4 {
+                0 => [1, 0, 0, 0],
+                1 => [1, 2, 0, 0],
+                _ => [-1, 1, 0, 0],
+            };
+            self.keys[route..route + ROUTER_WIDTH].copy_from_slice(&fp16(&key));
+            self.encoded[data..data + DOC_WIDTH]
+                .copy_from_slice(&fp16(&[(document + position + 1) as i8; DOC_WIDTH]));
+            self.d_expanded[data..data + DOC_WIDTH]
+                .fill((2 * document + position + 1) as f32 / 8.0);
+        }
+    }
+}
+
+struct DocumentResult {
+    stride: usize,
+    spans: Vec<[u32; 2]>,
+    selected: usize,
+    ratio: f32,
+    gathered: Vec<u16>,
+    expanded: Vec<f32>,
+    d_inner: Vec<f32>,
+    d_encoded: Vec<f32>,
+    d_queries: Vec<f32>,
+    d_keys: Vec<f32>,
+}
+
+fn run_documents(
+    stream: &CudaStream,
+    stage: &HnetStage,
+    input: &DocumentInput,
+    stride: usize,
+    lengths: &[u32],
+    spans: Option<&[[u32; 2]]>,
+) -> Result<DocumentResult, Box<dyn std::error::Error>> {
+    use rust_kernels_cuda::nvfp4::{Nvfp4DeviceTensor, csf};
+
+    let shape = StageShape {
+        batch: lengths.len() as u32,
+        outer_stride: stride as u32,
+        features: DOC_WIDTH as u32,
+        router_width: ROUTER_WIDTH as u32,
+        inner_alignment: if spans.is_some() { 128 } else { 1 },
+    };
+    let objective = RatioObjective {
+        target: 4.0,
+        weight: 0.3,
+    };
+    let lengths = DeviceBuffer::from_host(stream, lengths)?;
+    let q = DeviceBuffer::from_host(stream, &input.queries)?;
+    let k = DeviceBuffer::from_host(stream, &input.keys)?;
+    let encoded = DeviceBuffer::from_host(stream, &input.encoded)?;
+    let d_expanded = DeviceBuffer::from_host(stream, &input.d_expanded)?;
+    let documents = spans
+        .map(|spans| HnetDocumentSpans::from_host(stream, shape.batch, shape.outer_stride, spans))
+        .transpose()?;
+    let plan = if let Some(documents) = &documents {
+        stage.route_documents(stream, &q, &k, &lengths, shape, objective, documents)?
+    } else {
+        stage.route(stream, &q, &k, &lengths, shape, objective)?
+    };
+    let inner = stage.gather(&plan, &encoded)?;
+    let smoothed = stage.smooth_chunks(&plan, &inner)?;
+    let reverse = stage.backward(&smoothed, &d_expanded)?;
+
+    let skip = DeviceBuffer::zeroed(stream, input.encoded.len())?;
+    let biases = DeviceBuffer::zeroed(stream, DOC_WIDTH / 2)?;
+    let scales = DeviceBuffer::from_host(stream, &csf::encode_host(&[0x38], 1, DOC_WIDTH))?;
+    let global = DeviceBuffer::from_host(stream, &[1.0_f32])?;
+    let expanded = stage.decoder_input(
+        &smoothed,
+        &skip,
+        Nvfp4DeviceTensor::new(&biases, &scales, &global),
+    )?;
+    let d_encoded = stage.scatter(&plan, &reverse.d_inner)?;
+    let inner_stride = plan.inner_stride() as usize;
+    let spans = if let Some(spans) = plan.read_inner_document_spans()? {
+        spans
+    } else {
+        plan.inner_lengths()
+            .to_host_vec(stream)?
+            .into_iter()
+            .enumerate()
+            .map(|(row, length)| {
+                let first = (row * inner_stride) as u32;
+                [first, first + length]
+            })
+            .collect()
+    };
+    let padded_rows = lengths.len() * inner_stride;
+    let width = DOC_WIDTH + 2;
+    let padding = DeviceBuffer::from_host(stream, &fp16(&[3, 5]))?;
+    let poison = vec![f32::NAN; padded_rows * width];
+    let mut residual = DeviceBuffer::from_host(stream, &poison)?;
+    stage.write_residual(&plan, &inner, width as u32, Some(&padding), &mut residual)?;
+    let residual = residual.to_host_vec(stream)?;
+    let d_residual = DeviceBuffer::from_host(stream, &vec![1.0f32; padded_rows * width])?;
+    let width_adj = stage.split_input_adjoint(&plan, &d_residual, width as u32)?;
+    let d_features = width_adj.d_features.to_host_vec(stream)?;
+    for row in 0..padded_rows {
+        let active = spans
+            .iter()
+            .any(|&[lo, hi]| (lo..hi).contains(&(row as u32)));
+        let expected_pad = if active { [3.0, 5.0] } else { [0.0, 0.0] };
+        assert_eq!(
+            residual[row * width + DOC_WIDTH..(row + 1) * width],
+            expected_pad
+        );
+        assert_eq!(
+            d_features[row * DOC_WIDTH..(row + 1) * DOC_WIDTH],
+            [f32::from(u8::from(active)); DOC_WIDTH]
+        );
+    }
+    assert_eq!(
+        width_adj.d_padding.unwrap().to_host_vec(stream)?,
+        [plan.routed_chunks() as f32; 2]
+    );
+
+    Ok(DocumentResult {
+        stride: inner_stride,
+        spans,
+        selected: plan.routed_chunks() as usize,
+        ratio: plan.ratio_loss().to_host_vec(stream)?[0],
+        gathered: inner.to_host_vec(stream)?,
+        expanded: expanded.to_host_vec(stream)?,
+        d_inner: reverse.d_inner.to_host_vec(stream)?,
+        d_encoded: d_encoded.to_host_vec(stream)?,
+        d_queries: reverse.d_queries.to_host_vec(stream)?,
+        d_keys: reverse.d_keys.to_host_vec(stream)?,
+    })
+}
+
+#[test]
+#[ignore = "uses native H-Net document routing and dechunking on sm_120a"]
+fn packed_hnet_routing_matches_independent_documents() -> Result<(), Box<dyn std::error::Error>> {
+    let (_, stream, stage) = common::cuda_test_module(HnetStage::from_module)?;
+    const PACKED_STRIDE: usize = 256;
+    const SEPARATE_STRIDE: usize = 8;
+    let spans = [[0, 5], [64, 68], [128, 129], [256, 262], [384, 391]];
+    let lengths = spans.map(|[lo, hi]| hi - lo);
+    let mut packed_inputs = DocumentInput::new(2 * PACKED_STRIDE);
+    let mut separate_inputs = DocumentInput::new(spans.len() * SEPARATE_STRIDE);
+    for (doc, &[lo, hi]) in spans.iter().enumerate() {
+        packed_inputs.fill(lo as usize, (hi - lo) as usize, doc);
+        separate_inputs.fill(doc * SEPARATE_STRIDE, (hi - lo) as usize, doc);
+    }
+    let packed = run_documents(
+        &stream,
+        &stage,
+        &packed_inputs,
+        PACKED_STRIDE,
+        &[129, 135],
+        Some(&spans),
+    )?;
+    let separate = run_documents(
+        &stream,
+        &stage,
+        &separate_inputs,
+        SEPARATE_STRIDE,
+        &lengths,
+        None,
+    )?;
+    assert_eq!(packed.stride, 256);
+    assert_eq!(packed.selected, separate.selected);
+    assert_eq!(packed.ratio, separate.ratio);
+    assert!(packed.d_queries.iter().any(|&x| x != 0.0));
+    assert!(packed.d_keys.iter().any(|&x| x != 0.0));
+    for (doc, &[lo, hi]) in spans.iter().enumerate() {
+        let lo = lo as usize;
+        let hi = hi as usize;
+        let sep = doc * SEPARATE_STRIDE;
+        for (a, b, width) in [
+            (&packed.expanded, &separate.expanded, DOC_WIDTH),
+            (&packed.d_encoded, &separate.d_encoded, DOC_WIDTH),
+            (&packed.d_queries, &separate.d_queries, ROUTER_WIDTH),
+            (&packed.d_keys, &separate.d_keys, ROUTER_WIDTH),
+        ] {
+            assert_eq!(
+                a[lo * width..hi * width],
+                b[sep * width..(sep + hi - lo) * width]
+            );
+        }
+        let [begin, end] = packed.spans[doc].map(|row| row as usize * DOC_WIDTH);
+        let [a, b] = separate.spans[doc].map(|row| row as usize * DOC_WIDTH);
+        assert_eq!(packed.gathered[begin..end], separate.gathered[a..b]);
+        assert_eq!(packed.d_inner[begin..end], separate.d_inner[a..b]);
+    }
+    for row in 0..2 * PACKED_STRIDE {
+        for (values, width, active) in [
+            (&packed.expanded, DOC_WIDTH, &spans[..]),
+            (&packed.d_inner, DOC_WIDTH, &packed.spans[..]),
+            (&packed.d_encoded, DOC_WIDTH, &spans[..]),
+            (&packed.d_queries, ROUTER_WIDTH, &spans[..]),
+            (&packed.d_keys, ROUTER_WIDTH, &spans[..]),
+        ] {
+            if !active
+                .iter()
+                .any(|&[lo, hi]| (lo..hi).contains(&(row as u32)))
+            {
+                assert_eq!(values[row * width..(row + 1) * width], vec![0.0; width]);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

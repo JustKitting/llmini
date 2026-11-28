@@ -5,9 +5,20 @@ use crate::f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32};
 use crate::nvfp4::nvfp4_vector_value;
 use crate::warp_reduce::warp_sum_f32;
 
-const INVALID: u32 = u32::MAX;
+pub(crate) const INVALID: u32 = u32::MAX;
 const EMA_MIN_PROBABILITY: f32 = 1.0e-4;
 const EMA_MAX_PROBABILITY: f32 = 1.0 - EMA_MIN_PROBABILITY;
+
+#[inline(always)]
+fn inner_valid(layout: &[u32], row: u32, stride: u32, map_stride: u32) -> bool {
+    let sequence = row / stride;
+    let position = row % stride;
+    if map_stride == 0 {
+        position < layout[sequence as usize]
+    } else {
+        layout[(sequence * map_stride + position) as usize] != INVALID
+    }
+}
 
 #[inline(always)]
 fn ema_probability(raw: f32) -> (f32, bool) {
@@ -79,15 +90,14 @@ pub mod kernels {
 
     #[kernel]
     pub fn hnet_decoder_input_adjoint_kernel(
-        valid_lengths: &[u32],
+        row_to_chunk: &[u32],
         mut gradient: DisjointSlice<f32>,
         values: u32,
-        stride: u32,
         width: u32,
     ) {
         let i = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         let row = i / width;
-        if i < values && row % stride >= valid_lengths[(row / stride) as usize] {
+        if i < values && row_to_chunk[row as usize] == INVALID {
             unsafe { *gradient.get_unchecked_mut(i as usize) = 0.0 };
         }
     }
@@ -96,18 +106,19 @@ pub mod kernels {
     pub fn hnet_inner_to_residual_kernel(
         represented: &[u16],
         learned_padding: &[u16],
-        lengths: &[u32],
+        layout: &[u32],
         mut residual: DisjointSlice<f32>,
         values: u32,
         stride: u32,
         outer_width: u32,
         inner_width: u32,
+        map_stride: u32,
     ) {
         let index = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         if index < values {
             let row = index / inner_width;
             let column = index % inner_width;
-            let valid = row % stride < lengths[(row / stride) as usize];
+            let valid = inner_valid(layout, row, stride, map_stride);
             let value = if valid {
                 let bits = if column < outer_width {
                     represented[(row * outer_width + column) as usize]
@@ -125,18 +136,19 @@ pub mod kernels {
     #[kernel]
     pub fn hnet_residual_to_inner_kernel(
         residual: &[f32],
-        lengths: &[u32],
+        layout: &[u32],
         mut represented: DisjointSlice<u16>,
         values: u32,
         stride: u32,
         outer_width: u32,
         inner_width: u32,
+        map_stride: u32,
     ) {
         let index = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         if index < values {
             let row = index / outer_width;
             let column = index % outer_width;
-            let valid = row % stride < lengths[(row / stride) as usize];
+            let valid = inner_valid(layout, row, stride, map_stride);
             let value = if valid {
                 cvt_rn_f16_f32(residual[(row * inner_width + column) as usize])
             } else {
@@ -149,18 +161,19 @@ pub mod kernels {
     #[kernel]
     pub fn hnet_widen_output_adjoint_kernel(
         d_represented: &[f32],
-        lengths: &[u32],
+        layout: &[u32],
         mut d_residual: DisjointSlice<f32>,
         values: u32,
         stride: u32,
         outer_width: u32,
         inner_width: u32,
+        map_stride: u32,
     ) {
         let index = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         if index < values {
             let row = index / inner_width;
             let column = index % inner_width;
-            let valid = row % stride < lengths[(row / stride) as usize];
+            let valid = inner_valid(layout, row, stride, map_stride);
             let value = if valid && column < outer_width {
                 d_represented[(row * outer_width + column) as usize]
             } else {
@@ -173,18 +186,19 @@ pub mod kernels {
     #[kernel]
     pub fn hnet_split_input_adjoint_kernel(
         d_residual: &[f32],
-        lengths: &[u32],
+        layout: &[u32],
         mut d_represented: DisjointSlice<f32>,
         values: u32,
         stride: u32,
         outer_width: u32,
         inner_width: u32,
+        map_stride: u32,
     ) {
         let index = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         if index < values {
             let row = index / outer_width;
             let column = index % outer_width;
-            let valid = row % stride < lengths[(row / stride) as usize];
+            let valid = inner_valid(layout, row, stride, map_stride);
             let value = if valid {
                 d_residual[(row * inner_width + column) as usize]
             } else {
@@ -197,12 +211,13 @@ pub mod kernels {
     #[kernel]
     pub fn hnet_padding_adjoint_kernel(
         d_residual: &[f32],
-        lengths: &[u32],
+        layout: &[u32],
         mut d_padding: DisjointSlice<f32>,
         batch: u32,
         stride: u32,
         outer_width: u32,
         inner_width: u32,
+        map_stride: u32,
     ) {
         let column = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         if column >= inner_width - outer_width {
@@ -211,8 +226,15 @@ pub mod kernels {
         let mut gradient = 0.0;
         for sequence in 0..batch {
             let offset = (sequence * stride * inner_width + outer_width + column) as usize;
-            for row in 0..lengths[sequence as usize] {
-                gradient += d_residual[offset + (row * inner_width) as usize];
+            let rows = if map_stride == 0 {
+                layout[sequence as usize]
+            } else {
+                stride
+            };
+            for row in 0..rows {
+                if map_stride == 0 || layout[(sequence * map_stride + row) as usize] != INVALID {
+                    gradient += d_residual[offset + (row * inner_width) as usize];
+                }
             }
         }
         unsafe { *d_padding.get_unchecked_mut(column as usize) = gradient };
@@ -254,6 +276,82 @@ pub mod kernels {
             for chunk in count..outer_stride {
                 *chunk_to_row.get_unchecked_mut(offset + chunk as usize) = INVALID;
             }
+        }
+    }
+
+    /// Pack hard routes in the same physical batch row, with one independently
+    /// aligned span of routed slots per document. Active inner spans omit padding.
+    #[kernel]
+    pub fn hnet_document_layout_kernel(
+        probability: &[u16],
+        outer_spans: &[u32],
+        mut row_to_chunk: DisjointSlice<u32>,
+        mut chunk_to_row: DisjointSlice<u32>,
+        mut inner_spans: DisjointSlice<u32>,
+        mut row_counts: DisjointSlice<u32>,
+        mut selected_counts: DisjointSlice<u32>,
+        batch: u32,
+        outer_stride: u32,
+        alignment: u32,
+    ) {
+        let row = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+        if row >= batch {
+            return;
+        }
+        let start = (row * outer_stride) as usize;
+        let end = start + outer_stride as usize;
+        // Write holes and the tail as we visit them. Each physical row has a
+        // single writer, and each descriptor belongs to that same writer.
+        let mut outer_next = start;
+        let mut inner_next = 0u32;
+        let mut selected = 0u32;
+        for entry in 0..outer_spans.len() / 2 {
+            let lo = outer_spans[entry * 2] as usize;
+            if lo < start {
+                continue;
+            }
+            if lo >= end {
+                break;
+            }
+            let hi = outer_spans[entry * 2 + 1] as usize;
+            for gap in outer_next..lo {
+                unsafe { *row_to_chunk.get_unchecked_mut(gap) = INVALID };
+            }
+            let first = inner_next;
+            let count = causal_layout(
+                (hi - lo) as u32,
+                |pos| cvt_f32_f16(probability[lo + pos as usize]),
+                |pos, chunk, boundary| unsafe {
+                    let chunk = first + chunk;
+                    let outer = lo + pos as usize;
+                    *row_to_chunk.get_unchecked_mut(outer) = chunk;
+                    if boundary {
+                        *chunk_to_row.get_unchecked_mut(start + chunk as usize) =
+                            (outer - start) as u32;
+                    }
+                },
+            );
+            let active_end = first + count;
+            inner_next = active_end.next_multiple_of(alignment);
+            for gap in active_end..inner_next {
+                unsafe { *chunk_to_row.get_unchecked_mut(start + gap as usize) = INVALID };
+            }
+            unsafe {
+                *inner_spans.get_unchecked_mut(entry * 2) = first;
+                *inner_spans.get_unchecked_mut(entry * 2 + 1) = active_end;
+            }
+            selected += count;
+            outer_next = hi;
+        }
+        for gap in outer_next..end {
+            unsafe { *row_to_chunk.get_unchecked_mut(gap) = INVALID };
+        }
+        for gap in start + inner_next as usize..end {
+            unsafe { *chunk_to_row.get_unchecked_mut(gap) = INVALID };
+        }
+        unsafe {
+            *row_counts.get_unchecked_mut(row as usize) = inner_next;
+            *selected_counts.get_unchecked_mut(row as usize) = selected;
         }
     }
 
@@ -359,6 +457,40 @@ pub mod kernels {
         }
     }
 
+    #[kernel]
+    pub fn hnet_smooth_documents_kernel(
+        inner: &[u16],
+        probability: &[u16],
+        chunk_to_row: &[u32],
+        outer_spans: &[u32],
+        inner_spans: &[u32],
+        mut smoothed: DisjointSlice<u16>,
+        outer_stride: u32,
+        inner_stride: u32,
+        features: u32,
+    ) {
+        let i = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
+        let width = features as usize;
+        let entry = (i / width) * 2;
+        if entry >= inner_spans.len() {
+            return;
+        }
+        let stride = outer_stride as usize;
+        let sequence = outer_spans[entry] as usize / stride;
+        let outer = sequence * stride;
+        let inner_base = sequence * inner_stride as usize * width + i % width;
+        let mut previous = 0;
+        for chunk in inner_spans[entry] as usize..inner_spans[entry + 1] as usize {
+            let index = inner_base + chunk * width;
+            let row = chunk_to_row[outer + chunk] as usize;
+            let (p, _) = ema_probability(cvt_f32_f16(probability[outer + row]));
+            let value =
+                cvt_rn_f16_f32(p * cvt_f32_f16(inner[index]) + (1.0 - p) * cvt_f32_f16(previous));
+            unsafe { *smoothed.get_unchecked_mut(index) = value };
+            previous = value;
+        }
+    }
+
     /// Backpropagate repeat and EMA. Each lane owns one feature and visits
     /// each outer row once. The local EMA adjoint is reused by the router.
     #[kernel]
@@ -411,6 +543,48 @@ pub mod kernels {
         }
     }
 
+    #[kernel]
+    pub fn hnet_smooth_documents_backward_kernel(
+        d_decoder_input: &[f32],
+        probability: &[u16],
+        chunk_to_row: &[u32],
+        outer_spans: &[u32],
+        inner_spans: &[u32],
+        mut d_smoothed: DisjointSlice<f32>,
+        mut d_inner: DisjointSlice<f32>,
+        outer_stride: u32,
+        inner_stride: u32,
+        features: u32,
+    ) {
+        let i = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
+        let width = features as usize;
+        let entry = (i / width) * 2;
+        if entry >= inner_spans.len() {
+            return;
+        }
+        let stride = outer_stride as usize;
+        let sequence = outer_spans[entry] as usize / stride;
+        let outer = sequence * stride;
+        let inner_base = sequence * inner_stride as usize * width + i % width;
+        let mut end = outer_spans[entry + 1] as usize - outer;
+        let mut carry = 0.0;
+        for chunk in (inner_spans[entry] as usize..inner_spans[entry + 1] as usize).rev() {
+            let row = chunk_to_row[outer + chunk] as usize;
+            let mut adjoint = carry;
+            for pos in row..end {
+                adjoint += d_decoder_input[(outer + pos) * width + i % width];
+            }
+            let (p, _) = ema_probability(cvt_f32_f16(probability[outer + row]));
+            let index = inner_base + chunk * width;
+            unsafe {
+                *d_smoothed.get_unchecked_mut(index) = adjoint;
+                *d_inner.get_unchecked_mut(index) = p * adjoint;
+            }
+            carry = (1.0 - p) * adjoint;
+            end = row;
+        }
+    }
+
     /// Probability VJP from both confidence STE and the represented EMA.
     /// Launch with a whole number of warps per block, one warp per outer row.
     #[kernel]
@@ -422,11 +596,13 @@ pub mod kernels {
         probability: &[u16],
         row_to_chunk: &[u32],
         chunk_to_row: &[u32],
+        layout: &[u32],
         mut d_probability: DisjointSlice<f32>,
         batch: u32,
         outer_stride: u32,
         inner_stride: u32,
         features: u32,
+        segmented: bool,
     ) {
         let thread = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
         let lane = warp::lane_id() as usize;
@@ -438,7 +614,7 @@ pub mod kernels {
         let chunk = row_to_chunk[row];
         let position = row % outer_stride;
         let mut adjoint = 0.0;
-        if position != 0 && chunk != INVALID {
+        if position != 0 && chunk != INVALID && (!segmented || layout[row] != 0) {
             let sequence = row / outer_stride;
             let chunk = chunk as usize;
             let is_boundary = chunk_to_row[sequence * outer_stride + chunk] as usize == position;
