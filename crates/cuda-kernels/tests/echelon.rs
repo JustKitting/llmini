@@ -86,6 +86,54 @@ fn echelon_rank_128_frames_stay_orthogonal() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
+#[ignore = "compares full-width cooperative and single-block QR recovery on CUDA"]
+fn echelon_cooperative_qr_preserves_rank_deficient_frames_bitwise()
+-> Result<(), Box<dyn std::error::Error>> {
+    const RANK: u32 = 128;
+    let (_, stream, module) = common::cuda_test_module(FrameModule::from_module)?;
+    let mut cooperative = FrameScratch::new(&stream, 1, RANK, 8320)?;
+    let mut single_block = FrameScratch::new(&stream, 2, RANK, 8320)?;
+    for width in [2048, 8320] {
+        let elements = (RANK * width) as usize;
+        // Repeated rows force recovery, while dense columns exercise each
+        // independent reflector application and the inter-block barriers.
+        let input: Vec<_> = (0..elements)
+            .map(|index| {
+                let row = (index as u32 / width) % 29;
+                let col = index as u32 % width;
+                let sample = (row * 1973 + col * 16807) ^ (col >> (row % 13));
+                (sample % 257) as f32 / 128.0 - 1.0
+            })
+            .collect();
+        let mut factors = DeviceBuffer::from_host(&stream, &input)?;
+        let mut frames = DeviceBuffer::zeroed(&stream, elements)?;
+        let mut reference_factors = DeviceBuffer::from_host(&stream, &input.repeat(2))?;
+        let mut reference_frames = DeviceBuffer::zeroed(&stream, 2 * elements)?;
+        module.orthonormalize(
+            &stream, &mut factors, &mut frames, &mut cooperative, 1, RANK, width,
+        )?;
+        module.orthonormalize(
+            &stream, &mut reference_factors, &mut reference_frames, &mut single_block, 2, RANK,
+            width,
+        )?;
+        let factors = factors.to_host_vec(&stream)?;
+        let reference_factors = reference_factors.to_host_vec(&stream)?;
+        assert_ne!(factors, input, "recovery must run for width {width}");
+        let frames = frames.to_host_vec(&stream)?;
+        let reference_frames = reference_frames.to_host_vec(&stream)?;
+        for ((actual, expected), name) in [
+            ((factors, reference_factors), "reflectors"),
+            ((frames, reference_frames), "frames"),
+        ] {
+            for (index, (value, original)) in actual.iter().zip(expected).enumerate() {
+                assert_eq!(value.to_bits(), original.to_bits(), "{name} at width {width}, {index}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "runs the native Echelon tail operations on CUDA"]
 fn echelon_tail_removes_the_head_and_reuses_its_warm_vector()
 -> Result<(), Box<dyn std::error::Error>> {
