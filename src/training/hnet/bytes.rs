@@ -33,6 +33,32 @@ pub(super) struct ByteBatch {
     pub raw_bytes: u32,
 }
 
+impl ByteBatch {
+    fn compact_stride(&mut self, alignment: u32) -> io::Result<()> {
+        let active = self
+            .lengths
+            .iter()
+            .copied()
+            .max()
+            .and_then(|length| length.checked_next_multiple_of(alignment))
+            .filter(|&active| active > 0 && active <= self.stride)
+            .ok_or_else(|| invalid_data("H-Net batch has an invalid aligned stride"))?;
+        if active < self.stride {
+            let stride = self.stride as usize;
+            let width = active as usize;
+            for values in [&mut self.inputs, &mut self.targets] {
+                for row in 1..self.lengths.len() {
+                    let start = row * stride;
+                    values.copy_within(start..start + width, row * width);
+                }
+                values.truncate(self.lengths.len() * width);
+            }
+            self.stride = active;
+        }
+        Ok(())
+    }
+}
+
 impl<R: Read> ByteDocuments<R> {
     pub fn new(mut input: R) -> io::Result<Self> {
         let mut magic = [0; MAGIC.len()];
@@ -74,25 +100,7 @@ impl<R: Read> ByteDocuments<R> {
     ) -> io::Result<Option<ByteBatch>> {
         let mut result = self.next_batch(batch, stride)?;
         if let (Some(_), Some(batch)) = (self.packed_max_inputs, &mut result) {
-            let active_stride = batch
-                .lengths
-                .iter()
-                .copied()
-                .max()
-                .and_then(|length| length.checked_next_multiple_of(alignment))
-                .filter(|&active| active <= stride)
-                .ok_or_else(|| invalid_data("packed H-Net batch has an invalid aligned stride"))?;
-            if active_stride < stride {
-                let active = active_stride as usize;
-                for values in [&mut batch.inputs, &mut batch.targets] {
-                    for row in 1..batch.lengths.len() {
-                        let start = row * stride as usize;
-                        values.copy_within(start..start + active, row * active);
-                    }
-                    values.truncate(batch.lengths.len() * active);
-                }
-                batch.stride = active_stride;
-            }
+            batch.compact_stride(alignment)?;
         }
         Ok(result)
     }
@@ -107,15 +115,21 @@ impl<R: Read> ByteDocuments<R> {
     }
 
     /// Replay the same document's recent inputs as context for new targets.
-    /// Context-only rows are visible to the model and masked from the loss.
+    /// Context-only inputs remain visible and masked from the loss. Compact
+    /// the launch shape after recording the continuation context.
     pub fn next_holdout_batch(
         &mut self,
         batch: u32,
         context: u32,
         continuation_stride: u32,
+        alignment: u32,
     ) -> io::Result<Option<ByteBatch>> {
         self.require_document_layout()?;
-        self.read_batch(batch, context, continuation_stride)
+        let mut result = self.read_batch(batch, context, continuation_stride)?;
+        if let Some(batch) = &mut result {
+            batch.compact_stride(alignment)?;
+        }
+        Ok(result)
     }
 
     pub fn require_document_layout(&self) -> io::Result<()> {
@@ -428,6 +442,7 @@ mod tests {
             source.extend(bytes);
         }
         let mut documents = ByteDocuments::new(source.as_slice())?;
+        let mut compact = ByteDocuments::new(source.as_slice())?;
         let pad = BYTE_PADDING_TARGET;
         let expected = [
             (
@@ -462,13 +477,29 @@ mod tests {
             ),
         ];
         for (inputs, targets, lengths, bytes, scored) in expected {
-            let batch = documents.next_holdout_batch(2, 4, 2)?.unwrap();
+            let batch = documents.next_holdout_batch(2, 4, 2, 4)?.unwrap();
             assert_eq!(batch.inputs, inputs);
             assert_eq!(batch.targets, targets);
             assert_eq!(batch.lengths, lengths);
             assert_eq!((batch.raw_bytes, batch.scored_targets), (bytes, scored));
+            let short = compact.next_holdout_batch(2, 4, 2, 1)?.unwrap();
+            let stride = lengths.iter().copied().max().unwrap() as usize;
+            assert_eq!(short.stride as usize, stride);
+            assert_eq!(short.lengths, lengths);
+            assert_eq!((short.raw_bytes, short.scored_targets), (bytes, scored));
+            for (full, trimmed) in [
+                (inputs.as_slice(), &short.inputs),
+                (targets.as_slice(), &short.targets),
+            ] {
+                for (padded_row, compact_row) in
+                    full.chunks_exact(4).zip(trimmed.chunks_exact(stride))
+                {
+                    assert_eq!(&padded_row[..stride], compact_row);
+                }
+            }
         }
-        assert!(documents.next_holdout_batch(2, 4, 2)?.is_none());
+        assert!(documents.next_holdout_batch(2, 4, 2, 4)?.is_none());
+        assert!(compact.next_holdout_batch(2, 4, 2, 1)?.is_none());
         Ok(())
     }
 }

@@ -272,7 +272,10 @@ fn score_averaged(
     let (batch_size, context) = scratch.capacity_shape();
     let continuation_stride =
         (context as usize * reference_validation::STRIDE / reference_validation::CONTEXT) as u32;
-    while let Some(batch) = documents.next_holdout_batch(batch_size, context, continuation_stride)? {
+    let alignment = GPT2_MLP_ROUTE_TILE as u32;
+    while let Some(batch) =
+        documents.next_holdout_batch(batch_size, context, continuation_stride, alignment)?
+    {
         let scores = trainer.score_hnet_bytes(
             scratch,
             &batch,

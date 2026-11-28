@@ -253,10 +253,12 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
         framed.extend((0..bytes).map(|i| (i * 73 % 256) as u8));
     }
     let mut source = ByteDocuments::new(framed.as_slice())?;
-    let batch = source.next_batch(2, STRIDE as u32)?.unwrap();
+    let batch = source
+        .next_holdout_batch(2, full_stride as u32, STRIDE as u32, STRIDE as u32)?
+        .unwrap();
     assert_eq!(batch.lengths, lengths);
     let full = ByteDocuments::new(framed.as_slice())?
-        .next_batch(2, full_stride as u32)?
+        .next_holdout_batch(2, full_stride as u32, STRIDE as u32, full_stride as u32)?
         .unwrap();
     let backbone_norm = unit_norm_scale(stream, GPT2_N_EMBD)?;
     let weights = || HierarchyWeights {
