@@ -1,5 +1,5 @@
 use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN, GPT2_VOCAB_DIM};
-use rust_kernels_cuda::loss::CrossEntropyArgs;
+use rust_kernels_cuda::loss::{CrossEntropyArgs, CrossEntropyParams};
 
 use super::{TokenBatch, Trainer};
 use crate::AppResult;
@@ -41,16 +41,28 @@ impl Trainer {
 
     fn collect_token_losses(&mut self, batch: &TokenBatch) -> AppResult<Vec<f32>> {
         let stream = self.runtime.stream.as_ref();
-        self.runtime.loss.cross_entropy(CrossEntropyArgs {
-            stream,
-            logits: &self.buffers.logits,
-            targets: &batch.targets,
-            losses: &mut self.buffers.backward.losses,
-            dlogits: &mut self.buffers.backward.dlogits,
-            dlogits_row_amax: &mut self.buffers.normalized_amax,
+        let params = CrossEntropyParams {
             token_count: batch.token_count as u32,
             vocab_size: GPT2_VOCAB_DIM,
-        })?;
+        };
+        if !self.runtime.loss.try_cross_entropy_loss(
+            stream,
+            &self.buffers.logits,
+            &batch.targets,
+            &mut self.buffers.backward.losses,
+            params,
+        )? {
+            self.runtime.loss.cross_entropy(CrossEntropyArgs {
+                stream,
+                logits: &self.buffers.logits,
+                targets: &batch.targets,
+                losses: &mut self.buffers.backward.losses,
+                dlogits: &mut self.buffers.backward.dlogits,
+                dlogits_row_amax: &mut self.buffers.normalized_amax,
+                token_count: params.token_count,
+                vocab_size: params.vocab_size,
+            })?;
+        }
 
         let losses = self.buffers.backward.losses.to_host_vec(stream)?;
         Ok(losses[..batch.token_count].to_vec())
