@@ -3,6 +3,7 @@ use cuda_device::{DisjointSlice, SharedArray, thread, warp};
 use crate::attention::CausalAttentionParams;
 use crate::attention::layout::{hidden_index, row_index};
 use crate::f16_tc_matmul::convert::cvt_f32_f16;
+use crate::position::PAD_POSITION;
 use crate::warp_reduce::warp_sum_f32;
 
 #[inline(always)]
@@ -49,7 +50,7 @@ pub(super) fn softmax_d_f16_body(
         return;
     }
 
-    let local = if dim < params.head_dim {
+    let local = if dim < params.head_dim && params.document_row(batch, token).0 != PAD_POSITION {
         value_f16(out, batch, token, head, dim, &params)
             * value(d_out, batch, token, head, dim, &params)
     } else {

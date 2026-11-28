@@ -9,13 +9,34 @@ use crate::f16_tc_matmul::{
     F16TcMatmulHalfRhsWindowArgs,
 };
 use crate::launch::{grid_x_config, launch_config, linear_config};
+use crate::position::DocumentPositions;
 
 impl AttentionModule {
     pub fn causal_attention_tc(
         &self,
         args: CausalAttentionTcArgs<'_, '_, '_>,
     ) -> Result<(), DriverError> {
+        self.causal_attention_tc_impl(args, None)
+    }
+
+    pub fn causal_attention_tc_documents(
+        &self,
+        args: CausalAttentionTcArgs<'_, '_, '_>,
+        documents: &DocumentPositions,
+    ) -> Result<(), DriverError> {
+        self.causal_attention_tc_impl(args, Some(documents))
+    }
+
+    fn causal_attention_tc_impl(
+        &self,
+        args: CausalAttentionTcArgs<'_, '_, '_>,
+        documents: Option<&DocumentPositions>,
+    ) -> Result<(), DriverError> {
         let mut params = args.params();
+        if let Some(documents) = documents {
+            params.documents =
+                documents.launch_layout(args.stream, args.batch_size, args.row_count, args.seq_len)?;
+        }
         let batch_head = args.batch_size * args.head_count;
         let scratch = args.scratch;
         let dense_score_elements =
@@ -25,7 +46,10 @@ impl AttentionModule {
         );
         let probs_half = args.forward_probs_f16.unwrap_or(scratch.probs_half);
         params.probability_band = crate::f16_tc_matmul::score_band::matrix_band(
-            batch_head, args.seq_len, params.attention_window, probs_half.len(),
+            batch_head,
+            args.seq_len,
+            params.attention_window,
+            probs_half.len(),
         );
         let selection_mask_tape = args.qkv_f16;
 
@@ -86,9 +110,11 @@ impl AttentionModule {
                 window: params.attention_window,
             };
             if params.packed_scores == 0 {
-                args.tc_module.batched_matmul_f32_input_windowed_lower(scores)?;
+                args.tc_module
+                    .batched_matmul_f32_input_windowed_lower(scores)?;
             } else {
-                args.tc_module.batched_matmul_f32_input_windowed_lower_packed(scores)?;
+                args.tc_module
+                    .batched_matmul_f32_input_windowed_lower_packed(scores)?;
             }
         }
         if args.selective_attention {

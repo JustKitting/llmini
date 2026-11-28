@@ -5,6 +5,7 @@ use crate::attention::{CausalAttentionParams, QK_NORM_EPS};
 use crate::f16_tc_matmul::convert::cvt_rn_f16_f32;
 use crate::float_ptx::{max_f32, sqrt_f32};
 use crate::nvfp4::nvfp4_value;
+use crate::position::PAD_POSITION;
 use crate::warp_reduce::warp_sum_f32;
 
 pub(super) const TC_FORWARD_THREADS_PER_BLOCK: u32 = 256;
@@ -24,7 +25,12 @@ pub(super) fn gather_qkv_body(
 
     let (dim, token, _bh, batch, head) = compact_linear_parts(index, &params);
     let row = row_index(batch, token, &params);
-    if row >= params.row_count {
+    let position = if row < params.row_count {
+        params.document_row(batch, token).0
+    } else {
+        PAD_POSITION
+    };
+    if position == PAD_POSITION {
         unsafe {
             *q.get_unchecked_mut(index as usize) = 0.0;
             *k.get_unchecked_mut(index as usize) = 0.0;
@@ -33,7 +39,7 @@ pub(super) fn gather_qkv_body(
         return;
     }
 
-    let key_token = params.key_source_token(token, dim);
+    let key_token = params.key_source_token(token, position, dim);
     unsafe {
         *q.get_unchecked_mut(index as usize) =
             qkv[batched_qkv_index(batch, token, head, dim, 0, &params)];
@@ -69,20 +75,25 @@ pub(super) fn gather_qknorm_v_f16_body(
     let mut previous_k_value = 0.0;
     let mut v_value = 0;
     let mut valid_row = false;
-    let mut token = 0;
+    let mut position = 0;
     let mut dim = 0;
 
     if index < total {
         let (index_dim, index_token, _bh, batch, head) = compact_linear_parts(index, &params);
         dim = index_dim;
-        token = index_token;
+        let token = index_token;
         let row = row_index(batch, token, &params);
-        valid_row = row < params.row_count;
+        position = if row < params.row_count {
+            params.document_row(batch, token).0
+        } else {
+            PAD_POSITION
+        };
+        valid_row = position != PAD_POSITION;
         if valid_row {
             q_value = qkv[batched_qkv_index(batch, token, head, dim, 0, &params)];
             k_value =
                 qkv[batched_qkv_index(batch, token, head, dim, params.embedding_dim, &params)];
-            let previous_token = token.saturating_sub(1);
+            let previous_token = token - u32::from(position != 0);
             previous_k_value = qkv[batched_qkv_index(
                 batch,
                 previous_token,
@@ -137,7 +148,7 @@ pub(super) fn gather_qknorm_v_f16_body(
                 0.0
             };
             *k.get_unchecked_mut(index as usize) = if valid_row {
-                if token > 0 && params.key_offset_dim(dim) {
+                if position != 0 && params.key_offset_dim(dim) {
                     previous_k_value / previous_k_norm
                 } else {
                     k_value / k_norm
@@ -165,7 +176,12 @@ pub(super) fn gather_qk_v_f16_body(
 
     let (dim, token, _bh, batch, head) = compact_linear_parts(index, &params);
     let row = row_index(batch, token, &params);
-    if row >= params.row_count {
+    let position = if row < params.row_count {
+        params.document_row(batch, token).0
+    } else {
+        PAD_POSITION
+    };
+    if position == PAD_POSITION {
         unsafe {
             *q.get_unchecked_mut(index as usize) = 0.0;
             *k.get_unchecked_mut(index as usize) = 0.0;
@@ -174,7 +190,7 @@ pub(super) fn gather_qk_v_f16_body(
         return;
     }
 
-    let key_token = params.key_source_token(token, dim);
+    let key_token = params.key_source_token(token, position, dim);
     unsafe {
         *q.get_unchecked_mut(index as usize) =
             qkv[batched_qkv_index(batch, token, head, dim, 0, &params)];

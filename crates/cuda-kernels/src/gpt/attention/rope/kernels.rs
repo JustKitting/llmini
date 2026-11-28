@@ -22,4 +22,13 @@ pub mod module {
     ) {
         apply_rope_save_f16_body(qkv, qkv_f16, params);
     }
+
+    #[kernel]
+    pub fn apply_rope_documents_save_f16_kernel(
+        qkv: DisjointSlice<f32>,
+        qkv_f16: DisjointSlice<u16>,
+        params: ApplyRopeParams,
+    ) {
+        apply_rope_save_f16_body(qkv, qkv_f16, params);
+    }
 }

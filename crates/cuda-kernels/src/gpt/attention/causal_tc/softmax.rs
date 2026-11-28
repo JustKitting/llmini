@@ -4,6 +4,7 @@ use super::gather::TC_FORWARD_THREADS_PER_BLOCK;
 use crate::attention::CausalAttentionParams;
 use crate::f16_tc_matmul::convert::cvt_rn_f16_f32;
 use crate::float_ptx::{exp_f32, ln_f32, max_f32, safe_positive_denom};
+use crate::position::PAD_POSITION;
 
 mod index;
 mod reduce;
@@ -21,6 +22,9 @@ struct SoftmaxRow<'a> {
     batch: u32,
     head: u32,
     query: u32,
+    position: u32,
+    length: u32,
+    first_key: u32,
     tid: u32,
     params: &'a CausalAttentionParams,
 }
@@ -37,14 +41,24 @@ pub(super) fn softmax_body(
     let batch = thread::blockIdx_z();
     let tid = thread::threadIdx_x();
     let row = batch * params.seq_len + query;
+    let (position, length) = if row < params.row_count {
+        params.document_row(batch, query)
+    } else {
+        (PAD_POSITION, 0)
+    };
     let ctx = SoftmaxRow {
         batch,
         head,
         query,
+        position,
+        length,
+        first_key: params
+            .first_visible_key(query)
+            .max(query.saturating_sub(position)),
         tid,
         params: &params,
     };
-    if row >= params.row_count {
+    if position == PAD_POSITION {
         zero_prob_row(&mut probs, ctx);
         if tid == 0 {
             unsafe {
@@ -66,7 +80,7 @@ pub(super) fn softmax_body(
 
     let mut key = tid;
     while key < params.seq_len {
-        let prob = if params.key_is_visible(query, key) {
+        let prob = if key >= ctx.first_key && key <= query {
             exp_f32(masked_score::<false>(scores, &[], ctx, key) - max_score) / denom
         } else {
             0.0
@@ -112,14 +126,23 @@ fn softmax_f16_impl<const SELECTIVE: bool>(
     let batch = thread::blockIdx_z();
     let tid = thread::threadIdx_x();
     let row = batch * params.seq_len + query;
+    let (position, length) = if row < params.row_count {
+        params.document_row(batch, query)
+    } else {
+        (PAD_POSITION, 0)
+    };
+    let physical_first_key = params.first_visible_key(query);
     let ctx = SoftmaxRow {
         batch,
         head,
         query,
+        position,
+        length,
+        first_key: physical_first_key.max(query.saturating_sub(position)),
         tid,
         params: &params,
     };
-    if row >= params.row_count {
+    if position == PAD_POSITION {
         zero_prob_row_f16(&mut probs, ctx);
         if tid == 0 {
             unsafe {
@@ -145,18 +168,20 @@ fn softmax_f16_impl<const SELECTIVE: bool>(
         }
     }
 
-    let first_key = params.first_visible_key(query);
-    if !SELECTIVE && params.probability_band == 0 {
-        let mut key = tid;
-        while key < first_key {
-            unsafe {
-                *probs.get_unchecked_mut(score_index(batch, head, query, key, ctx.params)) = 0;
-            }
-            key += TC_FORWARD_THREADS_PER_BLOCK;
+    let clear_from = if params.probability_band == 0 {
+        0
+    } else {
+        physical_first_key
+    };
+    let mut key = clear_from + tid;
+    while key < ctx.first_key {
+        unsafe {
+            *probs.get_unchecked_mut(score_index(batch, head, query, key, ctx.params)) = 0;
         }
+        key += TC_FORWARD_THREADS_PER_BLOCK;
     }
 
-    let mut key = first_key + tid;
+    let mut key = ctx.first_key + tid;
     while key <= query {
         let prob =
             exp_f32(masked_score::<SELECTIVE>(scores, mask_values, ctx, key) - max_score) / denom;
@@ -188,7 +213,6 @@ fn zero_prob_row_f16(probs: &mut DisjointSlice<u16>, ctx: SoftmaxRow<'_>) {
     };
     let mut key = first + ctx.tid;
     while key < end {
-
         unsafe {
             *probs
                 .get_unchecked_mut(score_index(ctx.batch, ctx.head, ctx.query, key, ctx.params)) =
@@ -205,11 +229,11 @@ fn query_max<const SELECTIVE: bool>(
     reduce: &mut SharedArray<f32, REDUCE_ELEMENTS>,
 ) -> f32 {
     let mut local = if ctx.tid == 0 {
-        stable_mask_max(ctx.query, ctx.params)
+        stable_mask_max(ctx.position, ctx.length, ctx.params.stable_mask_gamma)
     } else {
         NEG_INFINITY
     };
-    let mut key = ctx.params.first_visible_key(ctx.query) + ctx.tid;
+    let mut key = ctx.first_key + ctx.tid;
     while key <= ctx.query {
         local = max_f32(
             local,
@@ -228,11 +252,16 @@ fn query_denom<const SELECTIVE: bool>(
     reduce: &mut SharedArray<f32, REDUCE_ELEMENTS>,
 ) -> f32 {
     let mut local = if ctx.tid == 0 {
-        stable_mask_mass(ctx.query, max_score, ctx.params)
+        stable_mask_mass(
+            ctx.position,
+            ctx.length,
+            max_score,
+            ctx.params.stable_mask_gamma,
+        )
     } else {
         0.0
     };
-    let mut key = ctx.params.first_visible_key(ctx.query) + ctx.tid;
+    let mut key = ctx.first_key + ctx.tid;
     while key <= ctx.query {
         local += exp_f32(masked_score::<SELECTIVE>(scores, mask_values, ctx, key) - max_score);
         key += TC_FORWARD_THREADS_PER_BLOCK;
@@ -252,7 +281,9 @@ fn masked_score<const SELECTIVE: bool>(
         let packed_index = ((ctx.batch * ctx.params.seq_len + ctx.query)
             * ctx.params.attention_window
             + distance) as usize;
-        (scores[ctx.params.qk_score_index(ctx.batch, ctx.head, ctx.query, key)]
+        (scores[ctx
+            .params
+            .qk_score_index(ctx.batch, ctx.head, ctx.query, key)]
             - mask_values[packed_index])
             * ctx.params.scale
     } else {
@@ -261,25 +292,24 @@ fn masked_score<const SELECTIVE: bool>(
 }
 
 #[inline(always)]
-fn stable_mask_max(query: u32, params: &CausalAttentionParams) -> f32 {
-    if params.stable_mask_gamma > 0.0 && query + 1 < params.seq_len {
-        -((query + 1) as f32) * params.stable_mask_gamma
+fn stable_mask_max(position: u32, length: u32, gamma: f32) -> f32 {
+    if gamma > 0.0 && position + 1 < length {
+        -((position + 1) as f32) * gamma
     } else {
         NEG_INFINITY
     }
 }
 
 #[inline(always)]
-fn stable_mask_mass(query: u32, max_score: f32, params: &CausalAttentionParams) -> f32 {
-    let gamma = params.stable_mask_gamma;
-    let future_count = params.seq_len - (query + 1);
+fn stable_mask_mass(position: u32, length: u32, max_score: f32, gamma: f32) -> f32 {
+    let future_count = length - (position + 1);
     if gamma <= 0.0 || future_count == 0 {
         return 0.0;
     }
 
     // StableMask assigns pseudo-logit -j*gamma to zero-indexed future key j.
     // Sum the upper triangle analytically instead of materializing it.
-    let first_logit = -((query + 1) as f32) * gamma;
+    let first_logit = -((position + 1) as f32) * gamma;
     let ratio = exp_f32(-gamma);
     let geometric_sum = (1.0 - exp_f32(-gamma * future_count as f32)) / (1.0 - ratio);
     exp_f32(first_logit - max_score) * geometric_sum

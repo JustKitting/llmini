@@ -5,6 +5,7 @@ mod position;
 #[path = "body/rotate.rs"]
 mod rotate;
 
+use crate::position::PAD_POSITION;
 use cuda_device::DisjointSlice;
 
 use super::ApplyRopeParams;
@@ -16,11 +17,16 @@ pub(super) fn apply_rope_body(mut qkv: DisjointSlice<f32>, params: ApplyRopePara
     let Some((batch, token, head, dim)) = rope_position(&params) else {
         return;
     };
-    rotate_section(&mut qkv, batch, token, head, dim, 0, &params);
+    let (position, _) = params.documents.row(batch, token, params.seq_len);
+    if position == PAD_POSITION {
+        return;
+    }
+    rotate_section(&mut qkv, batch, token, position, head, dim, 0, &params);
     rotate_section(
         &mut qkv,
         batch,
         token,
+        position,
         head,
         dim,
         params.embedding_dim,
@@ -36,11 +42,16 @@ pub(super) fn apply_rope_save_f16_body(
     let Some((batch, token, head, dim)) = rope_position(&params) else {
         return;
     };
-    let q = rotate_section(&mut qkv, batch, token, head, dim, 0, &params);
+    let (position, _) = params.documents.row(batch, token, params.seq_len);
+    if position == PAD_POSITION {
+        return;
+    }
+    let q = rotate_section(&mut qkv, batch, token, position, head, dim, 0, &params);
     let k = rotate_section(
         &mut qkv,
         batch,
         token,
+        position,
         head,
         dim,
         params.embedding_dim,

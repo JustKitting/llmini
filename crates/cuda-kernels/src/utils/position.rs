@@ -62,6 +62,43 @@ impl DocumentPositions {
         }
         Ok(&self.rows)
     }
+
+    pub(crate) fn launch_layout(
+        &self,
+        stream: &CudaStream,
+        batch: u32,
+        rows: u32,
+        stride: u32,
+    ) -> Result<DocumentLayout, DriverError> {
+        if batch.checked_mul(stride) != Some(rows) {
+            return Err(DriverError(1));
+        }
+        Ok(DocumentLayout(
+            self.bind(stream, rows, stride)?.cu_deviceptr(),
+        ))
+    }
+}
+
+/// The launcher keeps the validated allocation live until its kernels finish.
+#[repr(transparent)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DocumentLayout(u64);
+
+impl DocumentLayout {
+    #[inline(always)]
+    pub(crate) fn is_bound(self) -> bool {
+        self.0 != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn row(self, batch: u32, token: u32, stride: u32) -> (u32, u32) {
+        if !self.is_bound() {
+            return (token, stride);
+        }
+        let index = (batch as usize * stride as usize + token as usize) * 2;
+        let pointer = self.0 as *const u32;
+        unsafe { (*pointer.add(index), *pointer.add(index + 1)) }
+    }
 }
 
 #[inline(always)]

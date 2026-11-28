@@ -1,3 +1,4 @@
+use crate::position::DocumentLayout;
 use cuda_core::DeviceCopy;
 
 const THREADS_PER_BLOCK: u32 = 256;
@@ -12,6 +13,7 @@ pub struct ApplyRopeParams {
     pub qkv_dim: u32,
     pub head_count: u32,
     pub head_dim: u32,
+    pub(crate) documents: DocumentLayout,
 }
 
 unsafe impl DeviceCopy for ApplyRopeParams {}

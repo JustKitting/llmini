@@ -5,6 +5,7 @@ use crate::attention::{CausalAttentionParams, QK_NORM_EPS};
 use crate::f16_tc_matmul::convert::{cvt_f32_f16, cvt_rn_f16_f32};
 use crate::float_ptx::{max_f32, sqrt_f32};
 use crate::nvfp4::nvfp4_value;
+use crate::position::PAD_POSITION;
 use crate::warp_reduce::warp_sum_f32;
 
 pub(super) const TC_BACKWARD_THREADS_PER_BLOCK: u32 = 256;
@@ -26,7 +27,12 @@ pub(super) fn gather_body(
 
     let (dim, token, _bh, batch, head) = compact_linear_parts(index, &params);
     let row = row_index(batch, token, &params);
-    if row >= params.row_count {
+    let position = if row < params.row_count {
+        params.document_row(batch, token).0
+    } else {
+        PAD_POSITION
+    };
+    if position == PAD_POSITION {
         unsafe {
             *q.get_unchecked_mut(index as usize) = 0;
             *k.get_unchecked_mut(index as usize) = 0;
@@ -36,7 +42,7 @@ pub(super) fn gather_body(
         return;
     }
 
-    let key_token = params.key_source_token(token, dim);
+    let key_token = params.key_source_token(token, position, dim);
     unsafe {
         *q.get_unchecked_mut(index as usize) = qkv_value(qkv, batch, token, head, dim, 0, &params);
         *k.get_unchecked_mut(index as usize) = qkv_value(
@@ -96,14 +102,21 @@ pub(super) fn gather_norms_body(
     let mut d_out_value = 0;
     let mut norm_index = 0;
     let mut valid_row = false;
-    let mut token = 0;
+    let mut physical_row = false;
+    let mut position = 0;
     let mut dim = 0;
     if index < total {
         let (index_dim, index_token, _bh, batch, head) = compact_linear_parts(index, &params);
         dim = index_dim;
-        token = index_token;
+        let token = index_token;
         let row = row_index(batch, token, &params);
-        valid_row = row < params.row_count;
+        physical_row = row < params.row_count;
+        position = if physical_row {
+            params.document_row(batch, token).0
+        } else {
+            PAD_POSITION
+        };
+        valid_row = position != PAD_POSITION;
         norm_index = head * params.row_count + row;
         if valid_row {
             q_value = qkv_value(qkv, batch, token, head, dim, 0, &params);
@@ -111,7 +124,7 @@ pub(super) fn gather_norms_body(
             previous_k_value = qkv_value(
                 qkv,
                 batch,
-                token.saturating_sub(1),
+                token - u32::from(position != 0),
                 head,
                 dim,
                 params.embedding_dim,
@@ -175,7 +188,7 @@ pub(super) fn gather_norms_body(
                 0
             };
             *k.get_unchecked_mut(index as usize) = if valid_row {
-                if token > 0 && params.key_offset_dim(dim) {
+                if position != 0 && params.key_offset_dim(dim) {
                     cvt_rn_f16_f32(cvt_f32_f16(previous_k_value) / previous_k_norm)
                 } else {
                     cvt_rn_f16_f32(cvt_f32_f16(k_value) / k_norm)
@@ -186,10 +199,12 @@ pub(super) fn gather_norms_body(
             *v.get_unchecked_mut(index as usize) = if valid_row { v_value } else { 0 };
             *d_out.get_unchecked_mut(index as usize) = if valid_row { d_out_value } else { 0 };
         }
-        if tid.is_multiple_of(params.head_dim) && valid_row {
+        if tid.is_multiple_of(params.head_dim) && physical_row {
             unsafe {
-                *q_norms.get_unchecked_mut(norm_index as usize) = q_norm;
-                *k_norms.get_unchecked_mut(norm_index as usize) = k_norm;
+                *q_norms.get_unchecked_mut(norm_index as usize) =
+                    if valid_row { q_norm } else { 0.0 };
+                *k_norms.get_unchecked_mut(norm_index as usize) =
+                    if valid_row { k_norm } else { 0.0 };
             }
         }
     }

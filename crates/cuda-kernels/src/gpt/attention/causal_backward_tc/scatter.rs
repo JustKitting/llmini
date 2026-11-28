@@ -9,7 +9,7 @@ use crate::block_reduce::block_sum_shared_f32;
 use crate::f16_tc_matmul::convert::cvt_f32_f16;
 use crate::float_ptx::{abs_f32, fma_f32, max_f32};
 use crate::nvfp4::nvfp4_value;
-use crate::position::{rotation_factors, stationary_dim};
+use crate::position::{PAD_POSITION, rotation_factors, stationary_dim};
 use crate::warp_reduce::warp_sum_f32;
 
 pub(super) fn scatter_body(
@@ -31,7 +31,12 @@ pub(super) fn scatter_body(
     let q = batched_qkv_index(batch, token, head, dim, 0, &params);
     let k = batched_qkv_index(batch, token, head, dim, params.embedding_dim, &params);
     let v = batched_qkv_index(batch, token, head, dim, params.embedding_dim * 2, &params);
-    if row >= params.row_count {
+    let geometry = if row < params.row_count {
+        params.document_row(batch, token)
+    } else {
+        (PAD_POSITION, 0)
+    };
+    if geometry.0 == PAD_POSITION {
         unsafe {
             *d_qkv.get_unchecked_mut(q) = 0.0;
             *d_qkv.get_unchecked_mut(k) = 0.0;
@@ -42,17 +47,17 @@ pub(super) fn scatter_body(
 
     let pair_index = index ^ 1;
     let dq = rope_raw_grad(
-        token,
+        geometry.0,
         dim,
         d_q[index as usize] * params.scale,
         d_q[pair_index as usize] * params.scale,
         params.head_dim,
     );
     let dk = rope_raw_grad(
-        token,
+        geometry.0,
         dim,
-        key_input_grad(d_k, batch, token, head, dim, &params) * params.scale,
-        key_input_grad(d_k, batch, token, head, dim ^ 1, &params) * params.scale,
+        key_input_grad(d_k, batch, token, head, dim, geometry, &params) * params.scale,
+        key_input_grad(d_k, batch, token, head, dim ^ 1, geometry, &params) * params.scale,
         params.head_dim,
     );
 
@@ -81,6 +86,11 @@ pub(super) fn scatter_amax_body(
     let section = chunk - row * 3;
     let batch = row / params.seq_len;
     let token = row - batch * params.seq_len;
+    let geometry = params.document_row(batch, token);
+    if geometry.0 == PAD_POSITION {
+        clear_section(&mut d_qkv, row, section, &params);
+        return 0.0;
+    }
     let mut col = thread::threadIdx_x();
     let mut local_amax = 0.0;
 
@@ -93,7 +103,7 @@ pub(super) fn scatter_amax_body(
             + col as usize;
         let value = if section == 0 {
             rope_raw_grad(
-                token,
+                geometry.0,
                 dim,
                 d_q[compact] * params.scale,
                 d_q[compact ^ 1] * params.scale,
@@ -101,10 +111,10 @@ pub(super) fn scatter_amax_body(
             )
         } else if section == 1 {
             rope_raw_grad(
-                token,
+                geometry.0,
                 dim,
-                key_input_grad(d_k, batch, token, head, dim, &params) * params.scale,
-                key_input_grad(d_k, batch, token, head, dim ^ 1, &params) * params.scale,
+                key_input_grad(d_k, batch, token, head, dim, geometry, &params) * params.scale,
+                key_input_grad(d_k, batch, token, head, dim ^ 1, geometry, &params) * params.scale,
                 params.head_dim,
             )
         } else {
@@ -152,6 +162,14 @@ pub(super) fn scatter_qknorm_amax_body(
     let batch = row / params.seq_len;
     let token = row - batch * params.seq_len;
     let tid = thread::threadIdx_x();
+    let geometry = params.document_row(batch, token);
+    if geometry.0 == PAD_POSITION {
+        clear_section(&mut d_qkv, row, section, &params);
+        if section == 0 && tid == 0 {
+            unsafe { *qk_scale_rows.get_unchecked_mut(row as usize) = 0.0 };
+        }
+        return 0.0;
+    }
     let lane = tid & 31;
     let warp = tid / 32;
     let learned_scale = nvfp4_value(qk_scale_bytes, qk_scale_scales, qk_scale_global_scale[0], 0);
@@ -194,7 +212,7 @@ pub(super) fn scatter_qknorm_amax_body(
                 grad = if section == 0 {
                     d_q[compact]
                 } else {
-                    key_input_grad(d_k, batch, token, head, dim, &params)
+                    key_input_grad(d_k, batch, token, head, dim, geometry, &params)
                 };
             }
             let normalized = if valid_col { raw / norm } else { 0.0 };
@@ -230,11 +248,11 @@ pub(super) fn scatter_qknorm_amax_body(
                 let pair_grad = if section == 0 {
                     d_q[pair_compact]
                 } else {
-                    key_input_grad(d_k, batch, token, head, pair_dim, &params)
+                    key_input_grad(d_k, batch, token, head, pair_dim, geometry, &params)
                 };
                 let pair_normalized = pair_raw / norm;
                 let grad_pair = (pair_grad - pair_normalized * head_dot) * jacobian_scale;
-                let value = rope_raw_grad(token, dim, grad_dim, grad_pair, params.head_dim);
+                let value = rope_raw_grad(geometry.0, dim, grad_dim, grad_pair, params.head_dim);
                 let out = row as usize * params.qkv_dim as usize
                     + section as usize * params.embedding_dim as usize
                     + col as usize;
@@ -284,25 +302,41 @@ pub(super) fn scatter_qknorm_amax_body(
 }
 
 #[inline(always)]
+fn clear_section(
+    d_qkv: &mut DisjointSlice<f32>,
+    row: u32,
+    section: u32,
+    params: &CausalAttentionParams,
+) {
+    let base = (row * params.qkv_dim + section * params.embedding_dim) as usize;
+    let mut col = thread::threadIdx_x();
+    while col < params.embedding_dim {
+        unsafe { *d_qkv.get_unchecked_mut(base + col as usize) = 0.0 };
+        col += TC_BACKWARD_THREADS_PER_BLOCK;
+    }
+}
+
+#[inline(always)]
 fn key_input_grad(
     d_k: &[f32],
     batch: u32,
     token: u32,
     head: u32,
     dim: u32,
+    (position, length): (u32, u32),
     params: &CausalAttentionParams,
 ) -> f32 {
     let current = compact_index(batch, token, head, dim, params);
     if !params.key_offset_dim(dim) {
         return d_k[current];
     }
-    if token == 0 {
+    if position == 0 {
         let mut grad = d_k[current];
-        if params.seq_len > 1 {
-            grad += d_k[compact_index(batch, 1, head, dim, params)];
+        if length > 1 {
+            grad += d_k[compact_index(batch, token + 1, head, dim, params)];
         }
         grad
-    } else if token + 1 < params.seq_len {
+    } else if position + 1 < length {
         d_k[compact_index(batch, token + 1, head, dim, params)]
     } else {
         0.0

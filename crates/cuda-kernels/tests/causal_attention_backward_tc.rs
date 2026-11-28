@@ -10,6 +10,8 @@ use rust_kernels_cuda::nvfp4::Nvfp4DeviceTensor;
 #[path = "causal_attention_backward_tc/case.rs"]
 mod case;
 mod common;
+#[path = "causal_attention_backward_tc/document.rs"]
+mod document;
 #[path = "causal_attention_backward_tc/f16.rs"]
 mod f16;
 #[path = "causal_attention_backward_tc/reference.rs"]

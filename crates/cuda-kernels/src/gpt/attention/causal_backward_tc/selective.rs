@@ -51,7 +51,7 @@ fn selective_attention_row_sums_impl<const SPARSE: bool>(
         return;
     }
     let row = batch * params.seq_len + query;
-    if row >= params.row_count {
+    if row >= params.row_count || !params.document_key_is_visible(batch, query, query - distance) {
         return;
     }
 
@@ -137,6 +137,12 @@ fn selective_attention_backward_impl<const SPARSE: bool>(
     let lane = tid & 31;
     let query_offset = tid >> 5;
     let key = key_base + lane;
+    let (key_position, key_length) = if key < params.seq_len {
+        params.document_row(batch, key)
+    } else {
+        (0, 0)
+    };
+    let document_end = key + key_length.saturating_sub(key_position);
     let last_key_unclamped = key_base + SELECTIVE_BACKWARD_KEYS_PER_BLOCK - 1;
     let last_key = if last_key_unclamped < params.seq_len {
         last_key_unclamped
@@ -166,6 +172,7 @@ fn selective_attention_backward_impl<const SPARSE: bool>(
         let load_query = query_base + query_offset;
         let load_row = batch * params.seq_len + load_query;
         let load_visible = key < params.seq_len
+            && load_query < document_end
             && load_query < query_end
             && load_query >= key
             && load_query - key < params.attention_window
@@ -196,6 +203,7 @@ fn selective_attention_backward_impl<const SPARSE: bool>(
                 query -= 1;
                 let row = batch * params.seq_len + query;
                 let visible = key < params.seq_len
+                    && query < document_end
                     && query >= key
                     && query - key < params.attention_window
                     && row < params.row_count;
@@ -204,7 +212,7 @@ fn selective_attention_backward_impl<const SPARSE: bool>(
                     let tile_index =
                         ((query - query_base) * SELECTIVE_BACKWARD_KEYS_PER_BLOCK + lane) as usize;
                     let selection_grad =
-                        if key != 0 && query != key && selection_tile[tile_index] != 0 {
+                        if key_position != 0 && query != key && selection_tile[tile_index] != 0 {
                             -future_logit_grad
                         } else {
                             0.0

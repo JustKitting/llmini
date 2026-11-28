@@ -1,3 +1,4 @@
+use crate::position::{DocumentLayout, PAD_POSITION};
 use cuda_core::DeviceCopy;
 
 pub(crate) const CAUSAL_ATTENTION_MAX_THREADS_PER_BLOCK: u32 = 128;
@@ -23,6 +24,7 @@ pub struct CausalAttentionParams {
     pub stable_mask_gamma: f32,
     pub chunk_size: u32,
     pub decay_scale: f32,
+    pub(crate) documents: DocumentLayout,
 }
 
 unsafe impl DeviceCopy for CausalAttentionParams {}
@@ -38,6 +40,7 @@ impl CausalAttentionParams {
         head_dim: u32,
     ) -> Self {
         Self {
+            documents: DocumentLayout::default(),
             row_count,
             seq_len,
             batch_size,
@@ -87,16 +90,28 @@ impl CausalAttentionParams {
 
     #[inline(always)]
     pub(crate) fn qk_score_index(&self, batch: u32, head: u32, query: u32, key: u32) -> usize {
-        let band = if self.packed_scores == 0 { 0 } else { self.attention_window };
+        let band = if self.packed_scores == 0 {
+            0
+        } else {
+            self.attention_window
+        };
         crate::f16_tc_matmul::score_band::windowed_matrix_index(
-            batch * self.head_count + head, self.seq_len, band, query, key,
+            batch * self.head_count + head,
+            self.seq_len,
+            band,
+            query,
+            key,
         )
     }
 
     #[inline(always)]
     pub(crate) fn probability_index(&self, batch_head: u32, query: u32, key: u32) -> usize {
         crate::f16_tc_matmul::score_band::windowed_matrix_index(
-            batch_head, self.seq_len, self.probability_band, query, key,
+            batch_head,
+            self.seq_len,
+            self.probability_band,
+            query,
+            key,
         )
     }
 
@@ -105,12 +120,12 @@ impl CausalAttentionParams {
         if self.partial_key_offset == 0 {
             return false;
         }
-        crate::position::key_offset_dim(dim,self.head_dim)
+        crate::position::key_offset_dim(dim, self.head_dim)
     }
 
     #[inline(always)]
-    pub(crate) fn key_source_token(&self, token: u32, dim: u32) -> u32 {
-        if token > 0 && self.key_offset_dim(dim) {
+    pub(crate) fn key_source_token(&self, token: u32, position: u32, dim: u32) -> u32 {
+        if position > 0 && self.key_offset_dim(dim) {
             token - 1
         } else {
             token
@@ -130,6 +145,20 @@ impl CausalAttentionParams {
     #[inline(always)]
     pub(crate) fn key_is_visible(&self, query: u32, key: u32) -> bool {
         key <= query && key >= self.first_visible_key(query)
+    }
+
+    #[inline(always)]
+    pub(crate) fn document_row(&self, batch: u32, token: u32) -> (u32, u32) {
+        self.documents.row(batch, token, self.seq_len)
+    }
+
+    #[inline(always)]
+    pub(crate) fn document_key_is_visible(&self, batch: u32, query: u32, key: u32) -> bool {
+        if !self.key_is_visible(query, key) {
+            return false;
+        }
+        let (position, _) = self.document_row(batch, query);
+        position != PAD_POSITION && query - key <= position
     }
 }
 
@@ -158,16 +187,19 @@ mod tests {
     fn partial_key_offset_shifts_only_the_middle_and_final_quarters() {
         let params = params(16).with_partial_key_offset(true);
         for dim in 0..64 {
-            let shifted = if crate::position::STATIONARY_ROPE {dim>=32}
-                else {(16..32).contains(&dim) || (48..64).contains(&dim)};
+            let shifted = if crate::position::STATIONARY_ROPE {
+                dim >= 32
+            } else {
+                (16..32).contains(&dim) || (48..64).contains(&dim)
+            };
             assert_eq!(params.key_offset_dim(dim), shifted, "dim={dim}");
             assert_eq!(
-                params.key_source_token(0, dim),
+                params.key_source_token(0, 0, dim),
                 0,
                 "the first token must remain in-sequence"
             );
             assert_eq!(
-                params.key_source_token(7, dim),
+                params.key_source_token(7, 7, dim),
                 if shifted { 6 } else { 7 },
                 "dim={dim}"
             );

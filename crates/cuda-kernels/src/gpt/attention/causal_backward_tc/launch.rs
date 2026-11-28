@@ -18,32 +18,52 @@ use crate::attention::AttentionModule;
 use crate::f16_tc_matmul::cta_tile::CTA_M;
 use crate::launch::launch_config;
 use crate::launch::{grid_x_config, linear_config};
+use crate::position::DocumentPositions;
 
 impl AttentionModule {
     pub fn causal_attention_backward_tc(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.causal_attention_backward_tc_impl(args, false)
+        self.causal_attention_backward_tc_impl(args, false, None)
     }
 
     pub fn causal_attention_backward_tc_dense_value(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
     ) -> Result<u32, DriverError> {
-        self.causal_attention_backward_tc_impl(args, true)
+        self.causal_attention_backward_tc_impl(args, true, None)
+    }
+
+    pub fn causal_attention_backward_tc_documents(
+        &self,
+        args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
+        documents: &DocumentPositions,
+        dense_value_gradient: bool,
+    ) -> Result<u32, DriverError> {
+        self.causal_attention_backward_tc_impl(args, dense_value_gradient, Some(documents))
     }
 
     fn causal_attention_backward_tc_impl(
         &self,
         args: CausalAttentionBackwardTcArgs<'_, '_, '_>,
         dense_value_gradient: bool,
+        documents: Option<&DocumentPositions>,
     ) -> Result<u32, DriverError> {
         let mut params = args.params();
+        if let Some(documents) = documents {
+            params.documents =
+                documents.launch_layout(args.stream, args.batch_size, args.row_count, args.seq_len)?;
+        }
         if args.reuse_forward_probs {
-            let elements = args.forward_probs_f16.map_or(args.scratch.p_half.len(), |p| p.len());
+            let elements = args
+                .forward_probs_f16
+                .map_or(args.scratch.p_half.len(), |p| p.len());
             params.probability_band = crate::f16_tc_matmul::score_band::matrix_band(
-                args.batch_size * args.head_count, args.seq_len, params.attention_window, elements,
+                args.batch_size * args.head_count,
+                args.seq_len,
+                params.attention_window,
+                elements,
             );
         }
         let CausalAttentionBackwardTcArgs {
@@ -295,12 +315,22 @@ impl AttentionModule {
                     )?;
                 }
                 run_grad_matmuls(
-                    &tc_ctx, ds_half, scratch.q, scratch.k, scratch.d_out,
-                    probs_half, scratch.d_q, scratch.d_k, scratch.d_v,
+                    &tc_ctx,
+                    ds_half,
+                    scratch.q,
+                    scratch.k,
+                    scratch.d_out,
+                    probs_half,
+                    scratch.d_q,
+                    scratch.d_k,
+                    scratch.d_v,
                 )?;
             }
         } else {
-            assert!(!scratch.reuse_score_storage, "recomputed probabilities need independent score and derivative buffers");
+            assert!(
+                !scratch.reuse_score_storage,
+                "recomputed probabilities need independent score and derivative buffers"
+            );
             run_pair_scores(&tc_ctx, &mut scratch)?;
             kernels.attention_prob_ds_f16_kernel(
                 stream,
@@ -314,8 +344,15 @@ impl AttentionModule {
                 params,
             )?;
             run_grad_matmuls(
-                &tc_ctx, scratch.ds_half, scratch.q, scratch.k, scratch.d_out,
-                scratch.p_half, scratch.d_q, scratch.d_k, scratch.d_v,
+                &tc_ctx,
+                scratch.ds_half,
+                scratch.q,
+                scratch.k,
+                scratch.d_out,
+                scratch.p_half,
+                scratch.d_q,
+                scratch.d_k,
+                scratch.d_v,
             )?;
         }
         assert_eq!(

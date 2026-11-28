@@ -61,6 +61,12 @@ fn selective_attention_mask_impl<const SAVE_MASK: bool>(
     let lane = tid & 31;
     let query_offset = tid >> 5;
     let key = key_base + lane;
+    let (key_position, key_length) = if key < params.seq_len {
+        params.document_row(batch, key)
+    } else {
+        (0, 0)
+    };
+    let document_end = key + key_length.saturating_sub(key_position);
     let last_key_unclamped = key_base + SELECTIVE_ATTENTION_KEYS_PER_BLOCK - 1;
     let last_key = if last_key_unclamped < params.seq_len {
         last_key_unclamped
@@ -80,6 +86,7 @@ fn selective_attention_mask_impl<const SAVE_MASK: bool>(
         let load_query = query_base + query_offset;
         let load_row = batch * params.seq_len + load_query;
         let load_visible = key < params.seq_len
+            && load_query < document_end
             && load_query <= last_query
             && load_query >= key
             && load_query - key < params.attention_window
@@ -100,6 +107,7 @@ fn selective_attention_mask_impl<const SAVE_MASK: bool>(
                 }
                 let row = batch * params.seq_len + query;
                 let visible = key < params.seq_len
+                    && query < document_end
                     && query >= key
                     && query - key < params.attention_window
                     && row < params.row_count;
@@ -112,7 +120,7 @@ fn selective_attention_mask_impl<const SAVE_MASK: bool>(
                         *mask_values.get_unchecked_mut(mask_index) = cumulative_mask;
                     }
 
-                    let can_select = key != 0 && query != key;
+                    let can_select = key_position != 0 && query != key;
                     if SAVE_MASK && can_select {
                         unsafe {
                             *selection_mask_tape.add(tape_base + mask_index) =
@@ -151,7 +159,7 @@ pub(super) fn apply_selective_attention_mask_body(
         return;
     }
     let row = batch * params.seq_len + query;
-    if row >= params.row_count {
+    if row >= params.row_count || !params.document_key_is_visible(batch, query, query - distance) {
         return;
     }
 
