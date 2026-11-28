@@ -42,12 +42,37 @@ fn mean_task_bits_per_byte(tasks: &BTreeMap<String, Score>) -> f64 {
 }
 
 fn plan(tokenizer: &TrainingTokenizer, item: &Answer) -> AppResult<Vec<Window>> {
-    if item.task.trim().is_empty() || item.prompt.is_empty() || item.answer.is_empty() {
-        return Err("task, prompt and answer must be nonempty".into());
+    if item.task.trim().is_empty() {
+        return Err("task must be nonempty".into());
     }
-    let boundary = item.prompt.len();
-    let tokens =
-        tokenizer.encode_ordinary_with_offsets(&format!("{}{}", item.prompt, item.answer))?;
+    let (ids, start) = encode_answer(tokenizer, &item.prompt, &item.answer)?;
+    let mut windows = Vec::new();
+    let targets = ids.len() - 1;
+    for scored in (start..targets).step_by(reference_validation::STRIDE) {
+        let next = (scored + reference_validation::STRIDE).min(targets);
+        let context_start = next.saturating_sub(GPT2_SEQ_LEN);
+        let mut padded = vec![0; GPT2_SEQ_LEN + 1];
+        let slice = &ids[context_start..=next];
+        padded[..slice.len()].copy_from_slice(slice);
+        windows.push(Window {
+            ids: padded,
+            lo: scored - context_start,
+            hi: next - context_start,
+        });
+    }
+    Ok(windows)
+}
+
+pub(super) fn encode_answer(
+    tokenizer: &TrainingTokenizer,
+    prompt: &str,
+    answer: &str,
+) -> AppResult<(Vec<u16>, usize)> {
+    if prompt.is_empty() || answer.is_empty() {
+        return Err("prompt and answer must be nonempty".into());
+    }
+    let boundary = prompt.len();
+    let tokens = tokenizer.encode_ordinary_with_offsets(&format!("{prompt}{answer}"))?;
     if tokens
         .iter()
         .any(|&(_, (start, end))| start < boundary && boundary < end)
@@ -65,21 +90,25 @@ fn plan(tokenizer: &TrainingTokenizer, item: &Answer) -> AppResult<Vec<Window>> 
     for (id, _) in tokens {
         ids.push(u16::try_from(id)?);
     }
-    let mut windows = Vec::new();
-    let targets = ids.len() - 1;
-    for scored in (start..targets).step_by(reference_validation::STRIDE) {
-        let next = (scored + reference_validation::STRIDE).min(targets);
-        let context_start = next.saturating_sub(GPT2_SEQ_LEN);
-        let mut padded = vec![0; GPT2_SEQ_LEN + 1];
-        let slice = &ids[context_start..=next];
-        padded[..slice.len()].copy_from_slice(slice);
-        windows.push(Window {
-            ids: padded,
-            lo: scored - context_start,
-            hi: next - context_start,
-        });
+    Ok((ids, start))
+}
+
+pub(super) fn load_checkpoint(
+    checkpoint: &Path,
+    replay_record: Option<&Path>,
+) -> AppResult<(Trainer, Option<Value>)> {
+    let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
+    let (expected_ce, verified_replay) = super::replay_expectation(checkpoint, replay_record)?;
+    if replay_record.is_some() {
+        let validation = TokenDataLoader::fineweb_validation_tokens()?;
+        let actual_ce = trainer.eval_loss_windows(&validation, VALIDATION_WINDOWS)?;
+        if expected_ce.is_some_and(|ce| (ce - f64::from(actual_ce)).abs() > 1e-4)
+            || !actual_ce.is_finite()
+        {
+            return Err("checkpoint CE differs from the supplied replay record".into());
+        }
     }
-    Ok(windows)
+    Ok((trainer, verified_replay))
 }
 
 pub(in crate::training) fn run(
@@ -111,17 +140,7 @@ pub(in crate::training) fn run(
 
     let checkpoint_sha = reference_validation::sha256(checkpoint)?;
     let started = Instant::now();
-    let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
-    let (expected_ce, verified_replay) = super::replay_expectation(checkpoint, replay_record)?;
-    if replay_record.is_some() {
-        let validation = TokenDataLoader::fineweb_validation_tokens()?;
-        let actual_ce = trainer.eval_loss_windows(&validation, VALIDATION_WINDOWS)?;
-        if expected_ce.is_some_and(|ce| (ce - f64::from(actual_ce)).abs() > 1e-4)
-            || !actual_ce.is_finite()
-        {
-            return Err("checkpoint CE differs from the supplied replay record".into());
-        }
-    }
+    let (mut trainer, verified_replay) = load_checkpoint(checkpoint, replay_record)?;
     for group in windows.chunks(GPT2_BATCH_SIZE) {
         let flat = group
             .iter()
