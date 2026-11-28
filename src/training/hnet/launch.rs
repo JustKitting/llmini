@@ -96,8 +96,10 @@ pub(in crate::training) fn run(
         config.seed ^ 0x485f_4e45,
         outer_adam_lr,
     )?;
-    let mut scratch =
-        HierarchyScratch::new(&trainer.runtime, batch_size, stride, OUTER_WIDTH as u32)?;
+    let mut scratch = HierarchyScratch::new(
+        &trainer.runtime, batch_size, stride, OUTER_WIDTH as u32, parameters.outer_rms_norm,
+    )?;
+    println!("hnet_outer_rms_norm={}", parameters.outer_rms_norm);
     let mut rng = Gpt2Rng::new(config.seed ^ 0x5f4e_4554);
     println!("run_dir={}", output.display());
     println!("hnet_outer_qk_clip={}", parameters.outer_qk_clip_enabled());
@@ -292,6 +294,7 @@ pub(in crate::training) fn run(
         "encoder_layers": OUTER_LAYERS,
         "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": ratio.target,
         "ratio_loss_weight": ratio.weight, "outer_adam_lr": parameters.outer_adam_peak_lr(),
+        "outer_rms_norm": parameters.outer_rms_norm,
         "attempts": attempts, "completed_steps": updates,
         "trained_bytes": trained_bytes, "train_seconds": elapsed, "holdout": metrics,
         "outer_inputs": routing.outer_inputs, "routed_chunks": routing.routed_chunks,
@@ -384,6 +387,7 @@ pub(in crate::training) fn replay_overflow(path: &Path) -> AppResult {
             target: capture.ratio_target,
             weight: capture.ratio_loss_weight,
         },
+        snapshot.outer_rms_norm,
     )?;
     println!(
         "{}",
@@ -466,6 +470,7 @@ pub(in crate::training) fn evaluate(
         "context_bytes": context,
         "routed_context": GPT2_SEQ_LEN,
         "batch_size": GPT2_BATCH_SIZE,
+        "outer_rms_norm": snapshot.outer_rms_norm,
     });
     let mut report = match input {
         EvaluationData::Documents(holdout) => {
@@ -474,6 +479,7 @@ pub(in crate::training) fn evaluate(
                 GPT2_BATCH_SIZE as u32,
                 context,
                 OUTER_WIDTH as u32,
+                snapshot.outer_rms_norm,
             )?;
             let metrics = score_averaged(&mut trainer, &mut scratch, holdout, snapshot.weights())?;
             json!({"holdout_documents": holdout, "holdout": metrics})

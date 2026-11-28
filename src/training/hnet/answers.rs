@@ -120,6 +120,7 @@ pub(super) fn score(
         GPT2_BATCH_SIZE as u32,
         u32::try_from(launch_stride)?,
         OUTER_WIDTH as u32,
+        snapshot.outer_rms_norm,
     )?;
     let weights = snapshot.weights();
     let start = Instant::now();

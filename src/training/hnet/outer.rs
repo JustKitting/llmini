@@ -1,9 +1,10 @@
-use cuda_core::DeviceBuffer;
+use cuda_core::{DeviceBuffer, memory};
 use gpt2_nvfp4::{
     AttentionCoreScratchBuffers, GPT2_LAYER_NORM_EPSILON, KDA_CHUNK_SIZE, RowwiseNvfp4Buffers,
 };
 use rust_kernels_cuda::{
     attention::{CausalAttentionBackwardTcArgs, CausalAttentionTcArgs},
+    hnet_rms_norm::{RmsForward, RmsNormModule, RmsShape, RmsTape},
     layer_norm::GptLayerNormSaveXhatF16Args,
     layer_norm_backward::{LayerNormBackwardInputAddArgs, LayerNormBackwardParamArgs},
     linear_backward::{
@@ -37,6 +38,7 @@ struct Shape {
 /// Shared launch storage for the encoder and decoder blocks at one level.
 pub(super) struct OuterScratch {
     shape: Shape,
+    rms: Option<(RmsNormModule, DeviceBuffer<u32>)>,
     projection: TmaNvfp4DeviceScaleDescriptors,
     qkv_backward: LinearBackwardMsEdenScratchBuffers,
     pub(super) output_backward: LinearBackwardMsEdenScratchBuffers,
@@ -62,11 +64,18 @@ pub(super) struct OuterTape<'a> {
     weights: OuterWeights<'a>,
     normalized: RowwiseNvfp4Buffers,
     mixed: RowwiseNvfp4Buffers,
-    xhat: DeviceBuffer<u16>,
-    mean: DeviceBuffer<f32>,
-    inv_std: DeviceBuffer<f32>,
+    norm: NormalizationTape<'a>,
     qkv: DeviceBuffer<u16>,
     chunk_states: DeviceBuffer<u16>,
+}
+
+enum NormalizationTape<'a> {
+    Layer {
+        xhat: DeviceBuffer<u16>,
+        mean: DeviceBuffer<f32>,
+        inv_std: DeviceBuffer<f32>,
+    },
+    Rms(RmsTape<'a>),
 }
 
 pub(super) struct OuterBlockGradients<'a> {
@@ -116,7 +125,13 @@ impl OuterScratch {
         )
     }
 
-    pub fn new(runtime: &Runtime, batch: u32, sequence: u32, width: u32) -> AppResult<Self> {
+    pub fn new(
+        runtime: &Runtime,
+        batch: u32,
+        sequence: u32,
+        width: u32,
+        rms: bool,
+    ) -> AppResult<Self> {
         let rows = batch.checked_mul(sequence).ok_or("outer batch overflows")?;
         if rows == 0
             || !rows.is_multiple_of(PROJECTION_TILE)
@@ -150,6 +165,15 @@ impl OuterScratch {
                 width,
                 heads,
                 qkv,
+            },
+            rms: if rms {
+                Some((
+                    runtime.hnet_rms_norm_module()?,
+                    // Match the existing KDA blocks' physical row extent.
+                    DeviceBuffer::from_host(stream, &vec![sequence; batch as usize])?,
+                ))
+            } else {
+                None
             },
             projection: TmaNvfp4DeviceScaleDescriptors::new(stream)?,
             qkv_backward: LinearBackwardMsEdenScratchBuffers::new(
@@ -199,42 +223,76 @@ impl OuterScratch {
                 return Err("H-Net outer parameter does not match the block shape".into());
             }
         }
+        let mut normalized = RowwiseNvfp4Buffers::new(stream, features, shape.rows as usize)?;
+        let norm = if let Some((norm, lengths)) = &self.rms {
+            let tape = norm.residual_into(
+                RmsForward {
+                    stream,
+                    residual,
+                    lengths,
+                    scale: weights.norm_scale.device(),
+                    shape: RmsShape {
+                        batch: shape.batch,
+                        stride: shape.sequence,
+                        width: shape.width,
+                        output_width: shape.width,
+                    },
+                },
+                &mut self.features,
+            )?;
+            normalized.scratch().quantize_row_amax(
+                &runtime.quant,
+                stream,
+                &self.features,
+                &mut self.row_amax,
+                shape.rows,
+                shape.width,
+            )?;
+            NormalizationTape::Rms(tape)
+        } else {
+            let mut xhat = DeviceBuffer::zeroed(stream, features)?;
+            let mut mean = DeviceBuffer::zeroed(stream, shape.rows as usize)?;
+            let mut inv_std = DeviceBuffer::zeroed(stream, shape.rows as usize)?;
+            runtime
+                .layer_norm
+                .gpt_layer_norm_save_xhat_f16(GptLayerNormSaveXhatF16Args {
+                    stream,
+                    residual,
+                    weight: weights.norm_scale.device(),
+                    bias: weights.norm_bias.device(),
+                    normalized: &mut self.features,
+                    normalized_amax: &mut self.row_amax,
+                    xhat_f16: &mut xhat,
+                    mean: &mut mean,
+                    inv_std: &mut inv_std,
+                    row_count: shape.rows,
+                    embedding_dim: shape.width,
+                    epsilon: GPT2_LAYER_NORM_EPSILON,
+                    output_scale: 1.0,
+                })?;
+            normalized.scratch().quantize_precomputed_amax(
+                &runtime.quant,
+                stream,
+                &self.features,
+                &self.row_amax,
+                shape.rows,
+                shape.width,
+            )?;
+            NormalizationTape::Layer {
+                xhat,
+                mean,
+                inv_std,
+            }
+        };
         let mut tape = OuterTape {
             shape,
             weights,
-            normalized: RowwiseNvfp4Buffers::new(stream, features, shape.rows as usize)?,
+            normalized,
+            norm,
             mixed: RowwiseNvfp4Buffers::new(stream, features, shape.rows as usize)?,
-            xhat: DeviceBuffer::zeroed(stream, features)?,
-            mean: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
-            inv_std: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
             qkv: DeviceBuffer::zeroed(stream, (shape.rows * shape.qkv) as usize)?,
             chunk_states: DeviceBuffer::zeroed(stream, features)?,
         };
-        runtime
-            .layer_norm
-            .gpt_layer_norm_save_xhat_f16(GptLayerNormSaveXhatF16Args {
-                stream,
-                residual,
-                weight: weights.norm_scale.device(),
-                bias: weights.norm_bias.device(),
-                normalized: &mut self.features,
-                normalized_amax: &mut self.row_amax,
-                xhat_f16: &mut tape.xhat,
-                mean: &mut tape.mean,
-                inv_std: &mut tape.inv_std,
-                row_count: shape.rows,
-                embedding_dim: shape.width,
-                epsilon: GPT2_LAYER_NORM_EPSILON,
-                output_scale: 1.0,
-            })?;
-        tape.normalized.scratch().quantize_precomputed_amax(
-            &runtime.quant,
-            stream,
-            &self.features,
-            &self.row_amax,
-            shape.rows,
-            shape.width,
-        )?;
         runtime.lm_head.logits_tma(LmHeadTmaArgs {
             stream,
             tma: &runtime.tma_gemm,
@@ -416,35 +474,73 @@ impl OuterTape<'_> {
         })?;
         drop(self.normalized);
         let mut d_input = DeviceBuffer::zeroed(stream, features)?;
-        runtime
-            .layer_norm_backward
-            .backward_params_xhat_f16(LayerNormBackwardParamArgs {
-                stream,
-                residual: &self.xhat,
-                d_normalized: &scratch.features,
-                mean: &self.mean,
-                inv_std: &self.inv_std,
-                d_weight: adjoints.norm_scale,
-                d_bias: adjoints.norm_bias,
-                output_scale: 1.0,
-                row_count: shape.rows,
-                embedding_dim: shape.width,
-            })?;
-        runtime
-            .layer_norm_backward
-            .backward_input_add_xhat_f16(LayerNormBackwardInputAddArgs {
-                stream,
-                residual: &self.xhat,
-                d_normalized: &scratch.features,
-                mean: &self.mean,
-                inv_std: &self.inv_std,
-                weight: weights.norm_scale.device(),
-                direct: gradient,
-                d_residual: &mut d_input,
-                output_scale: 1.0,
-                row_count: shape.rows,
-                embedding_dim: shape.width,
-            })?;
+        match self.norm {
+            NormalizationTape::Layer {
+                xhat,
+                mean,
+                inv_std,
+            } => {
+                runtime.layer_norm_backward.backward_params_xhat_f16(
+                    LayerNormBackwardParamArgs {
+                        stream,
+                        residual: &xhat,
+                        d_normalized: &scratch.features,
+                        mean: &mean,
+                        inv_std: &inv_std,
+                        d_weight: adjoints.norm_scale,
+                        d_bias: adjoints.norm_bias,
+                        output_scale: 1.0,
+                        row_count: shape.rows,
+                        embedding_dim: shape.width,
+                    },
+                )?;
+                runtime.layer_norm_backward.backward_input_add_xhat_f16(
+                    LayerNormBackwardInputAddArgs {
+                        stream,
+                        residual: &xhat,
+                        d_normalized: &scratch.features,
+                        mean: &mean,
+                        inv_std: &inv_std,
+                        weight: weights.norm_scale.device(),
+                        direct: gradient,
+                        d_residual: &mut d_input,
+                        output_scale: 1.0,
+                        row_count: shape.rows,
+                        embedding_dim: shape.width,
+                    },
+                )?;
+            }
+            NormalizationTape::Rms(tape) => {
+                let (norm, _) = scratch
+                    .rms
+                    .as_ref()
+                    .ok_or("missing H-Net RMSNorm scratch")?;
+                norm.backward_into(
+                    stream,
+                    tape,
+                    &scratch.features,
+                    &mut d_input,
+                    adjoints.norm_scale,
+                )?;
+                runtime
+                    .residual
+                    .grad_accumulate(ResidualGradAccumulateArgs {
+                        stream,
+                        branch: gradient,
+                        out: &mut d_input,
+                        len: features as u32,
+                    })?;
+                // Keep the reserved checkpoint slot inert for bias-free blocks.
+                unsafe {
+                    memory::memset_d8_async(
+                        adjoints.norm_bias.cu_deviceptr(),
+                        0,
+                        adjoints.norm_bias.num_bytes(),
+                        stream.cu_stream(),
+                    )
+                }?;
+            }
+        }
         Ok(d_input)
     }
 }
@@ -463,7 +559,7 @@ mod tests {
         const WIDTH: u32 = 512;
         let runtime = Runtime::new()?;
         let stream = &runtime.stream;
-        let mut scratch = OuterScratch::new(&runtime, BATCH, STRIDE, WIDTH)?;
+        let mut scratch = OuterScratch::new(&runtime, BATCH, STRIDE, WIDTH, false)?;
         let mut attention =
             AttentionCoreScratchBuffers::for_kda(stream, BATCH, STRIDE, WIDTH / HEAD_DIM)?;
         let shape = scratch.shape;

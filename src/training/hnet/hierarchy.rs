@@ -143,7 +143,7 @@ impl HierarchyScratch {
         )
     }
 
-    pub fn new(runtime: &Runtime, batch: u32, stride: u32, width: u32) -> AppResult<Self> {
+    pub fn new(runtime: &Runtime, batch: u32, stride: u32, width: u32, rms: bool) -> AppResult<Self> {
         let shape = StageShape {
             batch,
             outer_stride: stride,
@@ -163,7 +163,7 @@ impl HierarchyScratch {
             shape,
             stage: runtime.hnet_stage_module()?,
             stage_projection: StageProjectionScratch::new(runtime, shape)?,
-            outer: OuterScratch::new(runtime, batch, stride, width)?,
+            outer: OuterScratch::new(runtime, batch, stride, width, rms)?,
             norms: runtime.hnet_rms_norm_module()?,
             byte: ByteReadoutScratch {
                 byte_head: runtime.hnet_byte_head_module()?,
@@ -618,9 +618,10 @@ pub(super) fn replay_route(
     embedding: &UploadedNvfp4,
     weights: HierarchyWeights<'_>,
     ratio: RatioObjective,
+    outer_rms_norm: bool,
 ) -> AppResult<(u32, u32)> {
     let batch_size = batch.lengths.len() as u32;
-    let mut scratch = HierarchyScratch::new(runtime, batch_size, batch.stride, embedding.scale_k)?;
+    let mut scratch = HierarchyScratch::new(runtime, batch_size, batch.stride, embedding.scale_k, outer_rms_norm)?;
     let shape = scratch.shape;
     let mut attention = AttentionCoreScratchBuffers::for_kda(
         &runtime.stream,

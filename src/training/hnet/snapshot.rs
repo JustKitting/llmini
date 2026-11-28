@@ -23,6 +23,7 @@ use crate::{
 pub(super) const BACKBONE_FILE: &str = "hnet-backbone.ckpt";
 pub(super) const OUTER_FILE: &str = "hnet-outer.ckpt";
 pub(super) const BYTE_CONTEXT_TRAILER: &[u8; 4] = b"CTX1";
+pub(super) const RMS_NORM_TRAILER: &[u8; 4] = b"RMS1";
 
 struct Block {
     qkv: UploadedNvfp4,
@@ -44,6 +45,7 @@ impl Block {
 
 pub(super) struct Snapshot {
     pub byte_context: Option<u32>,
+    pub outer_rms_norm: bool,
     encoder: Vec<Block>,
     decoder: Vec<Block>,
     encoder_norm: UploadedNvfp4,
@@ -128,22 +130,22 @@ impl Snapshot {
         let padding = take("hnet.width_padding", 1, added)?;
         // Older outer checkpoints end after the last weight tensor.
         let mut input = reader.into_inner();
-        let byte_context = if input.fill_buf()?.is_empty() {
-            None
+        let (byte_context, outer_rms_norm) = if input.fill_buf()?.is_empty() {
+            (None, false)
         } else {
             let mut marker = [0; 4];
             let mut context = [0; 4];
             input.read_exact(&mut marker)?;
             input.read_exact(&mut context)?;
             let context = u32::from_le_bytes(context);
-            if &marker != BYTE_CONTEXT_TRAILER
+            if (&marker != BYTE_CONTEXT_TRAILER && &marker != RMS_NORM_TRAILER)
                 || context == 0
                 || !context.is_multiple_of(KDA_CHUNK_SIZE as u32)
                 || !input.fill_buf()?.is_empty()
             {
                 return Err("invalid H-Net byte context in outer checkpoint".into());
             }
-            Some(context)
+            (Some(context), &marker == RMS_NORM_TRAILER)
         };
         let mut represented_padding = DeviceBuffer::zeroed(stream, added)?;
         let mut scratch = DeviceBuffer::zeroed(stream, added)?;
@@ -151,6 +153,7 @@ impl Snapshot {
         stream.synchronize()?;
         Ok(Self {
             byte_context,
+            outer_rms_norm,
             encoder,
             decoder,
             encoder_norm,

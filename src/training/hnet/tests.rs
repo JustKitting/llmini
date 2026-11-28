@@ -117,6 +117,13 @@ impl TestBlockGradients {
 #[test]
 #[ignore = "requires sm_120a PTX and the native NVFP4 H-Net outer block"]
 fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
+    for rms in [false, true] {
+        check_outer_block_causality_and_adjoint(rms)?;
+    }
+    Ok(())
+}
+
+fn check_outer_block_causality_and_adjoint(rms: bool) -> AppResult {
     use super::outer::{OuterScratch, OuterWeights};
 
     const BATCH: usize = 2;
@@ -137,7 +144,7 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
         norm_scale: &norm_scale,
         norm_bias: &norm_bias,
     };
-    let mut scratch = OuterScratch::new(&runtime, BATCH as u32, SEQUENCE as u32, WIDTH as u32)?;
+    let mut scratch = OuterScratch::new(&runtime, BATCH as u32, SEQUENCE as u32, WIDTH as u32, rms)?;
     let mut attention = gpt2_nvfp4::AttentionCoreScratchBuffers::for_kda(
         stream,
         BATCH as u32,
@@ -213,11 +220,13 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
         d_qkv,
         adjoint.output.to_host_vec(stream)?,
         adjoint.norm_scale.to_host_vec(stream)?,
-        adjoint.norm_bias.to_host_vec(stream)?,
     ] {
         assert!(parameter.iter().all(|value| value.is_finite()));
         assert!(parameter.iter().any(|value| *value != 0.0));
     }
+    let bias_adjoint = adjoint.norm_bias.to_host_vec(stream)?;
+    assert!(bias_adjoint.iter().all(|value| value.is_finite()));
+    assert_eq!(bias_adjoint.iter().all(|&value| value == 0.0), rms);
     Ok(())
 }
 
@@ -267,7 +276,7 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
     let byte_embedding = packed_matrix(stream, (BYTE_BOS + 1) as usize, WIDTH, &mut rng)?;
     let padding = DeviceBuffer::zeroed(stream, GPT2_N_EMBD - WIDTH)?;
     let full_stride = 2 * STRIDE;
-    let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, full_stride as u32, WIDTH as u32)?;
+    let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, full_stride as u32, WIDTH as u32, false)?;
     let mut framed = MAGIC.to_vec();
     framed.extend(2_u32.to_le_bytes());
     for length in lengths {
@@ -430,7 +439,8 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     let rms = (values.iter().map(|value| value * value).sum::<f32>() / values.len() as f32).sqrt();
     assert!((0.85..1.15).contains(&rms), "initial byte embedding RMS {rms}");
 
-    let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, 128, OUTER_WIDTH as u32)?;
+    let rms = parameters.outer_rms_norm;
+    let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, 128, OUTER_WIDTH as u32, rms)?;
     let before = trainer.buffers.optimizer_state.blocks[0]
         .ln_1
         .bias
@@ -563,7 +573,8 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     drop(backbone_checkpoint);
     let snapshot = Snapshot::read(&reopened.runtime, outer_checkpoint.as_slice(), 1)?;
     assert_eq!(snapshot.byte_context, Some(128));
-    let mut scratch = HierarchyScratch::new(&reopened.runtime, 2, 128, OUTER_WIDTH as u32)?;
+    assert_eq!(snapshot.outer_rms_norm, rms);
+    let mut scratch = HierarchyScratch::new(&reopened.runtime, 2, 128, OUTER_WIDTH as u32, snapshot.outer_rms_norm)?;
     let saved = snapshot.weights();
     let saved_losses = reopened.score_hnet_bytes(
         &mut scratch,
@@ -588,6 +599,7 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
             target: 4.0,
             weight: 0.03,
         },
+        snapshot.outer_rms_norm,
     )?;
     assert_eq!((2 * stride, chunks), (saved_losses.backbone_rows, saved_losses.routed_chunks));
     assert_eq!(reopened.buffers.optimizer_state.step, 0);

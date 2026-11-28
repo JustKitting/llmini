@@ -92,9 +92,22 @@ impl RmsNormModule {
         args: RmsForward<'_, 'a>,
     ) -> Result<(DeviceBuffer<f32>, RmsTape<'a>), DriverError> {
         let rows = args.shape.rows()?;
-        let mut tape = RmsTape::new(&args, rows)?;
         let mut output =
             DeviceBuffer::zeroed(args.stream, (rows * args.shape.output_width) as usize)?;
+        let tape = self.residual_into(args, &mut output)?;
+        Ok((output, tape))
+    }
+
+    pub fn residual_into<'a>(
+        &self,
+        args: RmsForward<'_, 'a>,
+        output: &mut DeviceBuffer<f32>,
+    ) -> Result<RmsTape<'a>, DriverError> {
+        let rows = args.shape.rows()?;
+        if output.len() < (rows * args.shape.output_width) as usize {
+            return Err(DriverError(1));
+        }
+        let mut tape = RmsTape::new(&args, rows)?;
         self.0.hnet_rms_residual_kernel(
             args.stream,
             grid_x_config(rows, THREADS),
@@ -105,10 +118,10 @@ impl RmsNormModule {
             args.scale.global_scale,
             &mut tape.xhat,
             &mut tape.inverse,
-            &mut output,
+            output,
             args.shape,
         )?;
-        Ok((output, tape))
+        Ok(tape)
     }
 
     pub fn represented<'a>(
@@ -148,6 +161,26 @@ impl RmsNormModule {
         }
         let mut input = DeviceBuffer::zeroed(stream, (rows * shape.width) as usize)?;
         let mut scale = DeviceBuffer::zeroed(stream, shape.width as usize)?;
+        self.backward_into(stream, tape, gradient, &mut input, &mut scale)?;
+        Ok((input, scale))
+    }
+
+    pub fn backward_into(
+        &self,
+        stream: &CudaStream,
+        tape: RmsTape<'_>,
+        gradient: &DeviceBuffer<f32>,
+        input: &mut DeviceBuffer<f32>,
+        scale: &mut DeviceBuffer<f32>,
+    ) -> Result<(), DriverError> {
+        let shape = tape.shape;
+        let rows = shape.rows()?;
+        if gradient.len() < (rows * shape.output_width) as usize
+            || input.len() < (rows * shape.width) as usize
+            || scale.len() != shape.width as usize
+        {
+            return Err(DriverError(1));
+        }
         self.0.hnet_rms_input_gradient_kernel(
             stream,
             grid_x_config(rows, THREADS),
@@ -157,7 +190,7 @@ impl RmsNormModule {
             tape.scale.scales,
             tape.scale.global_scale,
             gradient,
-            &mut input,
+            input,
             shape,
         )?;
         let parts = rows.div_ceil(ROWS_PER_PART);
@@ -176,11 +209,11 @@ impl RmsNormModule {
             stream,
             linear_config(shape.output_width, THREADS),
             &partials,
-            &mut scale,
+            scale,
             parts,
             shape.output_width,
         )?;
-        Ok((input, scale))
+        Ok(())
     }
 }
 

@@ -65,6 +65,7 @@ struct OuterBlock {
 }
 
 pub(super) struct Parameters {
+    pub(super) outer_rms_norm: bool,
     optimizer: CompactAdamModule,
     qk_clip: Option<CompactQkClipModule>,
     outer_lr_multiplier: f32,
@@ -157,7 +158,11 @@ impl Parameters {
             }
             writer.finish()?;
         }
-        output.write_all(super::snapshot::BYTE_CONTEXT_TRAILER)?;
+        output.write_all(if self.outer_rms_norm {
+            super::snapshot::RMS_NORM_TRAILER
+        } else {
+            super::snapshot::BYTE_CONTEXT_TRAILER
+        })?;
         output.write_all(&byte_context.to_le_bytes())?;
         output.flush()?;
         Ok(())
@@ -361,6 +366,8 @@ impl Parameters {
             AdamGroup::Backbone,
         )?;
         let parameters = Self {
+            outer_rms_norm: crate::training::env::env_bool("TRAIN_HNET_OUTER_RMS_NORM")
+                .unwrap_or(false),
             optimizer,
             qk_clip,
             outer_lr_multiplier,
@@ -580,6 +587,9 @@ impl Parameters {
         ];
         for (parameter, norm_offset) in blocks.chain(other.into_iter().map(|p| (p, None))) {
             let seed = rng.next_u32();
+            if self.outer_rms_norm && parameter.name.ends_with(".norm_bias") {
+                continue;
+            }
             self.optimizer.update(
                 &runtime.stream,
                 &mut parameter.state,
