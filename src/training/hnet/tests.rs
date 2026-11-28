@@ -384,6 +384,11 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
 #[test]
 #[ignore = "runs one complete H-Net update on CUDA"]
 fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
+    use rust_kernels_cuda::{
+        embedding::EmbeddingArgs,
+        hnet_byte_head::{BYTE_BOS, BYTE_EOS},
+    };
+
     use super::{
         bytes::{ByteDocuments, MAGIC},
         hierarchy::HierarchyScratch,
@@ -397,6 +402,24 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     assert!(trainer.buffers.next_latent.is_none());
     let stream = trainer.runtime.stream.clone();
     let mut parameters = Parameters::new(&mut trainer, 1, 4.0, 92, None)?;
+    let tokens = DeviceBuffer::from_host(
+        &stream,
+        &[0, u32::from(b' '), u32::from(b'a'), BYTE_EOS, BYTE_BOS],
+    )?;
+    let mut residual = DeviceBuffer::zeroed(&stream, tokens.len() * OUTER_WIDTH)?;
+    let hidden_len = residual.len() as u32;
+    trainer.runtime.embedding.token_embedding(EmbeddingArgs {
+        stream: &stream,
+        tokens: &tokens,
+        token_embedding: parameters.weights().embedding.device(),
+        residual: &mut residual,
+        hidden_len,
+        embedding_dim: OUTER_WIDTH as u32,
+    })?;
+    let values = residual.to_host_vec(&stream)?;
+    let rms = (values.iter().map(|value| value * value).sum::<f32>() / values.len() as f32).sqrt();
+    assert!((0.85..1.15).contains(&rms), "initial byte embedding RMS {rms}");
+
     let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, 128, OUTER_WIDTH as u32)?;
     let before = trainer.buffers.optimizer_state.blocks[0]
         .ln_1

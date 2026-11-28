@@ -292,7 +292,9 @@ impl Parameters {
             "hnet.embedding".into(),
             vocabulary,
             width,
-            &normal(&mut rng, vocabulary * width, 0.02),
+            // H-Net initializes byte embeddings at unit scale before the
+            // encoder residual stream. The separate readout uses 0.02.
+            &normal(&mut rng, vocabulary * width, 1.0),
             false,
             AdamGroup::Outer,
         )?;
