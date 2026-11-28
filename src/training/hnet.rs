@@ -22,6 +22,25 @@ mod snapshot;
 pub(super) use launch::evaluate as evaluate_hnet;
 pub(super) use launch::run as run_hnet_training;
 
+#[derive(Debug)]
+struct RoutedCapacityExceeded {
+    batch: u32,
+    stride: u32,
+    routed_chunks: u32,
+}
+
+impl std::fmt::Display for RoutedCapacityExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "H-Net routing produced {} sequences with {} aligned chunks each; native backbone capacity is {} by {}",
+            self.batch, self.stride, GPT2_BATCH_SIZE, GPT2_SEQ_LEN
+        )
+    }
+}
+
+impl std::error::Error for RoutedCapacityExceeded {}
+
 pub(super) fn outer_qkv_gradient_section(
     name: &str,
     values: usize,
@@ -103,9 +122,11 @@ impl Trainer {
         let batch_size = plan.batch();
         let seq_len = plan.inner_stride();
         if batch_size as usize > GPT2_BATCH_SIZE || seq_len as usize > GPT2_SEQ_LEN {
-            return Err(format!(
-                "H-Net routing produced {batch_size} sequences with {seq_len} aligned chunks each; native backbone capacity is {GPT2_BATCH_SIZE} by {GPT2_SEQ_LEN}"
-            )
+            return Err(RoutedCapacityExceeded {
+                batch: batch_size,
+                stride: seq_len,
+                routed_chunks: plan.routed_chunks(),
+            }
             .into());
         }
         if plan.features() as usize > GPT2_N_EMBD

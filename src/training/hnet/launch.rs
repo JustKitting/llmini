@@ -11,6 +11,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{
+    RoutedCapacityExceeded,
     Trainer,
     bytes::{ByteBatch, ByteDocuments},
     hierarchy::HierarchyScratch,
@@ -143,9 +144,44 @@ pub(in crate::training) fn run(
         };
         let outer_rng_state = rng.state();
         let backbone_rng_state = trainer.rng.state();
-        let step = trainer
-            .train_hnet_step(&mut scratch, &mut parameters, &batch, ratio, &mut rng)
-            .map_err(|error| format!("H-Net attempt {}: {error}", index + 1))?;
+        let step = match trainer.train_hnet_step(&mut scratch, &mut parameters, &batch, ratio, &mut rng)
+        {
+            Ok(step) => step,
+            Err(error) => {
+                let attempt = index + 1;
+                if let Some(overflow) = error.downcast_ref::<RoutedCapacityExceeded>() {
+                    let capture = output.join("route-overflow");
+                    let saved = capture_failed_step(
+                        &trainer,
+                        &parameters,
+                        &capture,
+                        stride,
+                        &batch,
+                        json!({
+                            "attempt": attempt,
+                            "applied_updates": trainer.buffers.optimizer_state.step,
+                            "source": training,
+                            "trained_bytes": trained_bytes,
+                            "seed": config.seed,
+                            "outer_rng_state": outer_rng_state,
+                            "backbone_rng_state": backbone_rng_state,
+                            "ratio_target": ratio.target,
+                            "ratio_loss_weight": ratio.weight,
+                            "routed_context": GPT2_SEQ_LEN,
+                            "routed_stride": overflow.stride,
+                            "routed_chunks": overflow.routed_chunks,
+                            "weights_view": "router_represented_training",
+                            "backbone_executed": false,
+                        }),
+                    );
+                    match saved {
+                        Ok(()) => println!("hnet_route_overflow_capture={}", capture.display()),
+                        Err(error) => eprintln!("hnet_route_overflow_capture_failed attempt={attempt}: {error}"),
+                    }
+                }
+                return Err(format!("H-Net attempt {attempt}: {error}").into());
+            }
+        };
         trainer.runtime.stream.synchronize()?;
         let step_time = start.elapsed().as_secs_f64();
         elapsed += step_time;
@@ -199,10 +235,10 @@ pub(in crate::training) fn run(
             );
         }
         if stop_on_nonfinite && nonfinite {
-            let capture = capture_nonfinite(
+            let capture = capture_failed_step(
                 &trainer,
                 &parameters,
-                output,
+                &output.join("nonfinite"),
                 stride,
                 &batch,
                 json!({
@@ -268,15 +304,15 @@ fn open(path: &Path) -> AppResult<ByteDocuments<BufReader<File>>> {
     Ok(ByteDocuments::new(BufReader::new(File::open(path)?))?)
 }
 
-fn capture_nonfinite(
+fn capture_failed_step(
     trainer: &Trainer,
     parameters: &Parameters,
-    output: &Path,
+    capture: &Path,
     stride: u32,
     batch: &ByteBatch,
     mut metadata: serde_json::Value,
 ) -> AppResult {
-    let staging = output.join("nonfinite.partial");
+    let staging = capture.with_extension("partial");
     std::fs::create_dir(&staging)?;
     save_hnet_checkpoint(trainer, parameters, &staging, stride)?;
     metadata["batch"] = serde_json::to_value(batch)?;
@@ -284,7 +320,7 @@ fn capture_nonfinite(
     let mut json_output = std::io::BufWriter::new(file);
     serde_json::to_writer(&mut json_output, &metadata)?;
     json_output.flush()?;
-    std::fs::rename(staging, output.join("nonfinite"))?;
+    std::fs::rename(staging, capture)?;
     Ok(())
 }
 

@@ -459,7 +459,11 @@ impl Trainer {
             weights.backbone_norm.device(),
         )
         .map_err(|error| {
-            format!("routed backbone forward (stride {}): {error}", plan.inner_stride())
+            if error.is::<super::RoutedCapacityExceeded>() {
+                error
+            } else {
+                format!("routed backbone forward (stride {}): {error}", plan.inner_stride()).into()
+            }
         })?;
         drop(represented);
         let smoothed = stage
