@@ -141,6 +141,7 @@ pub(super) fn forward_impl<'a, 'scratch>(
             scales: &mut *activation_nvfp4.scales,
             globals: &mut *activation_nvfp4.global_scales,
             rows: hidden.row_count,
+            save_centered: args.block_index + 1 == crate::GPT2_N_LAYER,
         })?;
     } else {
         activation_nvfp4.quantize_row_amax(

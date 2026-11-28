@@ -28,11 +28,12 @@ pub struct AdaptiveRelu2PackArgs<'a> {
     pub scales: &'a mut DeviceBuffer<u8>,
     pub globals: &'a mut DeviceBuffer<f32>,
     pub rows: u32,
+    pub save_centered: bool,
 }
 
 impl MlpModule {
-    /// Center and pack in one CTA per token. Still write the centered view
-    /// into the input workspace for the native activation inspector.
+    /// Center and pack in one CTA per token. Save the dense centered view
+    /// when the native activation inspector needs it.
     pub fn adaptive_relu2_pack(&self, args: AdaptiveRelu2PackArgs<'_>) -> Result<(), DriverError> {
         let rows = args.rows as usize;
         let width = ADAPTIVE_RELU2_PACK_WIDTH as usize;
@@ -53,20 +54,24 @@ impl MlpModule {
         let tape = args.tape.map_or(core::ptr::null_mut(), |tape| {
             tape.cu_deviceptr() as *mut u16
         });
-        self.adaptive
-            .as_ref()
-            .ok_or(DriverError(1))?
-            .adaptive_relu2_pack_8192_kernel(
-                args.stream,
-                grid_x_config(args.rows, THREADS),
-                args.values,
-                tape,
-                args.amax,
-                args.bytes,
-                args.scales,
-                args.globals,
-                args.rows,
-            )
+        let module = self.adaptive.as_ref().ok_or(DriverError(1))?;
+        let launch = if args.save_centered {
+            kernels::LoadedModule::adaptive_relu2_pack_8192_kernel
+        } else {
+            kernels::LoadedModule::adaptive_relu2_pack_only_8192_kernel
+        };
+        launch(
+            module,
+            args.stream,
+            grid_x_config(args.rows, THREADS),
+            args.values,
+            tape,
+            args.amax,
+            args.bytes,
+            args.scales,
+            args.globals,
+            args.rows,
+        )
     }
 
     /// Replace the raw affine output by ReLU² minus its per-token feature mean.
@@ -201,6 +206,32 @@ pub(super) mod kernels {
 
     #[kernel]
     pub fn adaptive_relu2_pack_8192_kernel(
+        values: DisjointSlice<f32>,
+        tape: *mut u16,
+        amax: DisjointSlice<f32>,
+        bytes: DisjointSlice<u8>,
+        scales: DisjointSlice<u8>,
+        globals: DisjointSlice<f32>,
+        rows: u32,
+    ) {
+        pack_8192::<true>(values, tape, amax, bytes, scales, globals, rows);
+    }
+
+    #[kernel]
+    pub fn adaptive_relu2_pack_only_8192_kernel(
+        values: DisjointSlice<f32>,
+        tape: *mut u16,
+        amax: DisjointSlice<f32>,
+        bytes: DisjointSlice<u8>,
+        scales: DisjointSlice<u8>,
+        globals: DisjointSlice<f32>,
+        rows: u32,
+    ) {
+        pack_8192::<false>(values, tape, amax, bytes, scales, globals, rows);
+    }
+
+    #[inline(always)]
+    fn pack_8192<const SAVE_CENTERED: bool>(
         mut values: DisjointSlice<f32>,
         tape: *mut u16,
         amax: DisjointSlice<f32>,
@@ -224,6 +255,7 @@ pub(super) mod kernels {
         crate::nvfp4_quant::kernels::four_six::module::rowwise_derived_amax_8192_cached_body::<
             false,
             true,
+            SAVE_CENTERED,
         >(
             values,
             amax,

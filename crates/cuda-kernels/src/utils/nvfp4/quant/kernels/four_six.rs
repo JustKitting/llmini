@@ -312,7 +312,7 @@ pub(crate) mod module {
     ) {
         static mut ROW_AMAX: SharedArray<f32, ROWWISE_WARPS_PER_BLOCK> = SharedArray::UNINIT;
         unsafe {
-            rowwise_derived_amax_8192_cached_body::<false, false>(
+            rowwise_derived_amax_8192_cached_body::<false, false, false>(
                 x.as_ptr(),
                 amax,
                 out_fp4,
@@ -344,7 +344,11 @@ pub(crate) mod module {
     }
 
     #[inline(always)]
-    fn load_8192_cached_values<const NORMALIZE: bool, const CENTER_RELU2: bool>(
+    fn load_8192_cached_values<
+        const NORMALIZE: bool,
+        const CENTER_RELU2: bool,
+        const SAVE_CENTERED: bool,
+    >(
         x: *const f32,
         row: u32,
         group_in_row: u32,
@@ -362,7 +366,7 @@ pub(crate) mod module {
         };
         // This lane owns all four addresses, including when the activation
         // workspace supplies both input and diagnostic output.
-        if CENTER_RELU2 {
+        if SAVE_CENTERED {
             let centered = x.cast_mut();
             store_f32x2_global(centered, base, values.value_0, values.value_1);
             store_f32x2_global(centered, base + 2, values.value_2, values.value_3);
@@ -430,6 +434,7 @@ pub(crate) mod module {
     pub(crate) fn rowwise_derived_amax_8192_cached_body<
         const NORMALIZE: bool,
         const CENTER_RELU2: bool,
+        const SAVE_CENTERED: bool,
     >(
         x: *const f32,
         mut amax: DisjointSlice<f32>,
@@ -456,56 +461,56 @@ pub(crate) mod module {
         let group_5 = group_4 + ROWWISE_GROUPS_PER_BLOCK;
         let group_6 = group_5 + ROWWISE_GROUPS_PER_BLOCK;
         let group_7 = group_6 + ROWWISE_GROUPS_PER_BLOCK;
-        let values_0 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_0 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_0,
             lane_in_group,
             factor,
         );
-        let values_1 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_1 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_1,
             lane_in_group,
             factor,
         );
-        let values_2 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_2 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_2,
             lane_in_group,
             factor,
         );
-        let values_3 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_3 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_3,
             lane_in_group,
             factor,
         );
-        let values_4 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_4 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_4,
             lane_in_group,
             factor,
         );
-        let values_5 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_5 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_5,
             lane_in_group,
             factor,
         );
-        let values_6 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_6 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_6,
             lane_in_group,
             factor,
         );
-        let values_7 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_7 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SAVE_CENTERED>(
             x,
             row,
             group_7,
@@ -676,7 +681,7 @@ pub(crate) mod module {
                 *inverse_out.get_unchecked_mut(row as usize) = inverse;
             }
         }
-        rowwise_derived_amax_8192_cached_body::<true, false>(
+        rowwise_derived_amax_8192_cached_body::<true, false, false>(
             x.as_ptr(),
             amax,
             payload,

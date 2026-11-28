@@ -54,7 +54,7 @@ fn fused_adaptive_relu2_matches_separate_center_and_pack_bitwise() -> Result<(),
         })
     };
 
-    for with_tape in [true, false] {
+    for (with_tape, save_centered) in [(true, true), (false, true), (true, false), (false, false)] {
         let mut separate_values = DeviceBuffer::from_host(&stream, &z)?;
         let mut fused_values = DeviceBuffer::from_host(&stream, &z)?;
         let mut separate_tape = DeviceBuffer::zeroed(&stream, len)?;
@@ -87,9 +87,18 @@ fn fused_adaptive_relu2_matches_separate_center_and_pack_bitwise() -> Result<(),
             scales: &mut fused.scales,
             globals: &mut fused.globals,
             rows: rows as u32,
+            save_centered,
         })?;
+        let expected_values = if save_centered {
+            separate_values.to_host_vec(&stream)?
+        } else {
+            z.clone()
+        };
+        assert_eq!(
+            float_bits(&expected_values),
+            float_bits(&fused_values.to_host_vec(&stream)?)
+        );
         for (reference, candidate) in [
-            (&separate_values, &fused_values),
             (&separate.amax, &fused.amax),
             (&separate.globals, &fused.globals),
         ] {
