@@ -1081,6 +1081,58 @@ impl Nvfp4GemmModule {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn gemm_tma_nvfp4_dense_csf_f16(
+        &self,
+        stream: &CudaStream,
+        tma: &TmaNvfp4DeviceScaleDescriptors,
+        out: &mut DeviceBuffer<u16>,
+        token_count: u32,
+        input_dim: u32,
+        output_dim: u32,
+        a_global_scales: &DeviceBuffer<f32>,
+        b_global_scale: &DeviceBuffer<f32>,
+    ) -> Result<(), DriverError> {
+        if token_count == 0
+            || token_count % TILE_M != 0
+            || output_dim == 0
+            || output_dim % TILE_N != 0
+            || input_dim == 0
+            || input_dim % Sm120ScaleLayout::K_ATOM != 0
+            || input_dim % TILE_K != 0
+            || out.len() < token_count as usize * output_dim as usize
+            || a_global_scales.len() < token_count as usize
+            || b_global_scale.is_empty()
+            || !tma.is_csf()
+        {
+            return Err(DriverError(cudaError_enum_CUDA_ERROR_INVALID_VALUE));
+        }
+        let params = gemm_params(
+            token_count,
+            input_dim,
+            output_dim,
+            2,
+            1.0,
+            a_global_scales.cu_deviceptr(),
+            b_global_scale.cu_deviceptr(),
+            None,
+        );
+        self.module.nvfp4_gemm_tma_csf_dense_f16_kernel(
+            stream,
+            LaunchConfig {
+                grid_dim: (output_dim / TILE_N, token_count / TILE_M, 1),
+                block_dim: (TMA_NVFP4_THREADS_PER_BLOCK, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            tma.a_deviceptr() as *const TmaDescriptor,
+            tma.b_deviceptr() as *const TmaDescriptor,
+            tma.a_scales_deviceptr() as *const TmaDescriptor,
+            tma.b_scales_deviceptr() as *const TmaDescriptor,
+            out,
+            params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn gemm_tma_nvfp4_rowwise_a_scale_and_global_scale_buffer_csf(
         &self,
         stream: &CudaStream,

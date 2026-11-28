@@ -90,7 +90,6 @@ impl StageProjectionScratch {
     pub fn forward<'a>(
         &mut self,
         runtime: &Runtime,
-        outer: &mut OuterScratch,
         weights: StageWeights<'a>,
         encoded: &DeviceBuffer<f32>,
     ) -> AppResult<StageProjections<'a>> {
@@ -125,22 +124,16 @@ impl StageProjectionScratch {
             element_count: values,
         })?;
         for (weight, output) in [(weights.query, &mut query), (weights.key, &mut key)] {
-            runtime.lm_head.logits_tma(LmHeadTmaArgs {
+            runtime.lm_head.logits_tma_f16(LmHeadTmaArgs {
                 stream,
                 tma: &runtime.tma_gemm,
                 descriptors: &mut self.descriptors,
                 input: saved.rowwise(),
                 weight: weight.device(),
-                logits: &mut outer.features,
+                logits: output,
                 token_count: self.rows,
                 input_dim: self.width,
                 vocab_size: self.width,
-            })?;
-            runtime.f16_tc_matmul.fp32_to_f16(F16ConvertArgs {
-                stream,
-                src: &outer.features,
-                dst: output,
-                element_count: values,
             })?;
         }
         runtime.lm_head.logits_tma(LmHeadTmaArgs {

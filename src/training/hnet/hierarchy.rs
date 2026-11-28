@@ -333,12 +333,9 @@ impl Trainer {
             &embedded.embeddings,
             weights.encoder_norm,
         )?;
-        let projections = scratch.stage_projection.forward(
-            &self.runtime,
-            &mut scratch.outer,
-            weights.stage,
-            &encoded,
-        )?;
+        let projections = scratch
+            .stage_projection
+            .forward(&self.runtime, weights.stage, &encoded)?;
         drop(encoded);
         let stream = self.runtime.stream.clone();
         let stage = &scratch.stage;
@@ -434,7 +431,7 @@ impl Trainer {
             tape,
         } = scratch
             .stage_projection
-            .forward(&self.runtime, &mut scratch.outer, weights.stage, &encoded)
+            .forward(&self.runtime, weights.stage, &encoded)
             .map_err(|error| format!("router projections: {error}"))?;
         drop(encoded);
         let stream = self.runtime.stream.clone();
