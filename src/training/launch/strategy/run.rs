@@ -119,6 +119,7 @@ impl CudaTrainingStrategy {
                         &validation,
                         step,
                         self.config.eval_repeats,
+                        wall_clock.elapsed_seconds(),
                     )?;
                     wall_clock.exclude(started.elapsed());
                     trainer.select_training_depth(depth)?;
@@ -129,6 +130,7 @@ impl CudaTrainingStrategy {
                         &validation,
                         step,
                         self.config.eval_repeats,
+                        wall_clock.elapsed_seconds(),
                     )?;
                     wall_clock.exclude(started.elapsed());
                     let record = serde_json::json!({
@@ -145,7 +147,7 @@ impl CudaTrainingStrategy {
                         "bpb_before": before.val_bits_per_byte,
                         "bpb_after": after.val_bits_per_byte,
                         "eval_elapsed_s": before.eval_elapsed_s + after.eval_elapsed_s,
-                        "train_elapsed_s": wall_clock.elapsed_seconds(),
+                        "train_elapsed_s": after.train_elapsed_s,
                     });
                     println!("depth_growth_transition={record}");
                 }
@@ -233,6 +235,7 @@ impl CudaTrainingStrategy {
                     step,
                     completed_steps,
                     self.config.eval_repeats,
+                    wall_clock.elapsed_seconds(),
                 )?;
                 wall_clock.exclude(eval_start.elapsed());
             }
@@ -254,6 +257,7 @@ impl CudaTrainingStrategy {
             completed_steps.saturating_sub(1),
             completed_steps,
             self.config.eval_repeats,
+            train_elapsed_s,
         )?;
         processor.process_train(LearnerEvent::EndEpoch(TRAIN_EPOCH));
         processor.process_valid(LearnerEvent::EndEpoch(TRAIN_EPOCH));

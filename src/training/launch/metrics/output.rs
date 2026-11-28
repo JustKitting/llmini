@@ -40,6 +40,7 @@ pub(in crate::training) struct CudaValidOutput {
     pub(in crate::training::launch) val_loss_max: f32,
     pub(in crate::training::launch) val_loss_spread: f32,
     pub(in crate::training::launch) val_bits_per_byte: f64,
+    pub(in crate::training::launch) train_elapsed_s: f64,
     pub(in crate::training::launch) eval_elapsed_s: f64,
     pub(in crate::training::launch) window_count: usize,
     pub(in crate::training::launch) target_token_count: usize,

@@ -16,8 +16,15 @@ pub(super) fn process_validation(
     step: usize,
     completed_steps: usize,
     eval_repeats: usize,
+    train_elapsed_s: f64,
 ) -> AppResult<CudaValidOutput> {
-    let output = evaluate_validation(trainer, validation, completed_steps, eval_repeats)?;
+    let output = evaluate_validation(
+        trainer,
+        validation,
+        completed_steps,
+        eval_repeats,
+        train_elapsed_s,
+    )?;
     Ok(process_valid_step(processor, step, output))
 }
 
@@ -26,6 +33,7 @@ pub(super) fn evaluate_validation(
     validation: &CudaValidationInput,
     completed_steps: usize,
     eval_repeats: usize,
+    train_elapsed_s: f64,
 ) -> AppResult<CudaValidOutput> {
     let eval_start = Instant::now();
     trainer.materialize_evaluation_weights()?;
@@ -50,6 +58,7 @@ pub(super) fn evaluate_validation(
         val_loss_max,
         val_loss_spread,
         val_bits_per_byte,
+        train_elapsed_s,
         eval_elapsed_s: eval_start.elapsed().as_secs_f64(),
         window_count: validation.window_count,
         target_token_count,
