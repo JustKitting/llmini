@@ -1,11 +1,11 @@
-use super::super::training_endpoint;
+use super::super::{TokenBatch, training_endpoint};
 use super::{
     answers::{encode_answer, load_checkpoint},
     input::Window,
 };
 use crate::{AppResult, reference_validation};
 use burn::serde::Deserialize;
-use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_SEQ_LEN};
+use gpt2_nvfp4::{GPT2_BATCH_SIZE, GPT2_MLP_ROUTE_TILE, GPT2_SEQ_LEN};
 use llama2_tokenizer::{TOKENIZER_NAME, TrainingTokenizer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,7 +38,7 @@ impl Choices {
             if answer.trim().is_empty() {
                 return Err("answer choice must be nonempty".into());
             }
-            let (mut ids, lo) = encode_answer(tokenizer, &self.prompt, answer)?;
+            let (ids, lo) = encode_answer(tokenizer, &self.prompt, answer)?;
             let hi = ids.len() - 1;
             if hi > GPT2_SEQ_LEN {
                 return Err("prompt and choice exceed the native context".into());
@@ -48,7 +48,6 @@ impl Choices {
             {
                 return Err("answer choices must use the same tokenized prompt".into());
             }
-            ids.resize(GPT2_SEQ_LEN + 1, 0);
             planned.push(Candidate {
                 window: Window { ids, lo, hi },
                 characters: answer.chars().count(),
@@ -56,6 +55,18 @@ impl Choices {
         }
         Ok(planned)
     }
+}
+
+fn pack_group(group: &[Candidate]) -> (Vec<u16>, usize) {
+    let last_target = group.iter().map(|candidate| candidate.window.hi).max().unwrap();
+    let seq_len = last_target.next_multiple_of(GPT2_MLP_ROUTE_TILE).min(GPT2_SEQ_LEN);
+    let stride = seq_len + 1;
+    let mut tokens = vec![0; group.len() * stride];
+    for (candidate, row) in group.iter().zip(tokens.chunks_exact_mut(stride)) {
+        let ids = &candidate.window.ids;
+        row[..ids.len()].copy_from_slice(ids);
+    }
+    (tokens, seq_len)
 }
 
 #[derive(Default)]
@@ -129,15 +140,14 @@ pub(in crate::training) fn run(
     let started = Instant::now();
     let (mut trainer, verified_replay) = load_checkpoint(checkpoint, replay_record)?;
     let mut nll_per_char = Vec::with_capacity(candidates.len());
+    let mut evaluated_positions = 0;
     for group in candidates.chunks(GPT2_BATCH_SIZE) {
-        let flat = group
-            .iter()
-            .flat_map(|candidate| candidate.window.ids.iter().copied())
-            .collect::<Vec<_>>();
-        let batch = trainer.batch_from_windows(&flat, group.len())?;
+        let (flat, seq_len) = pack_group(group);
+        let batch = TokenBatch::from_flat_windows(&trainer.runtime.stream, &flat, group.len(), seq_len)?;
         let losses = trainer.eval_token_losses(&batch)?;
+        evaluated_positions += batch.token_count;
         for (sequence, candidate) in group.iter().enumerate() {
-            let base = sequence * GPT2_SEQ_LEN;
+            let base = sequence * seq_len;
             let (lo, hi) = (candidate.window.lo, candidate.window.hi);
             let nats = losses[base + lo..base + hi]
                 .iter()
@@ -179,6 +189,7 @@ pub(in crate::training) fn run(
         "tokenizer": TOKENIZER_NAME, "context_tokens": GPT2_SEQ_LEN,
         "scoring": "ascending conditional NLL per Unicode character; exact ties counted as incorrect",
         "optimizer_updates": trainer.buffers.optimizer_state.step,
+        "evaluated_positions": evaluated_positions,
         "elapsed_s": started.elapsed().as_secs_f64(),
         "tasks": by_task.into_iter().map(|(task, scores)| (task, scores.json())).collect::<BTreeMap<_, _>>(),
         "examples": rows,
@@ -208,6 +219,15 @@ mod tests {
         assert_eq!(first.ids[..=first.lo], second.ids[..=second.lo]);
         assert_eq!(candidates[0].characters, 4);
         assert!(first.hi > first.lo && second.hi > second.lo);
+        let (tokens, seq_len) = pack_group(&candidates);
+        assert_eq!(seq_len, GPT2_MLP_ROUTE_TILE.min(GPT2_SEQ_LEN));
+        let stride = seq_len + 1;
+        assert_eq!(tokens.len(), 2 * stride);
+        for (window, row) in [first, second].into_iter().zip(tokens.chunks_exact(stride)) {
+            assert_eq!(window.ids.len(), window.hi + 1);
+            assert_eq!(&row[..=window.hi], &window.ids);
+            assert!(row[window.hi + 1..].iter().all(|&token| token == 0));
+        }
         item.correct = 2;
         assert!(item.plan(&tokenizer).is_err());
         item.correct = 1;
