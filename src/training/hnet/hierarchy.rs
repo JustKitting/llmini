@@ -318,7 +318,7 @@ impl Trainer {
     ) -> AppResult<HnetScores> {
         let shape = scratch.select_stride(batch.stride)?;
         let mut embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)?;
-        forward_stack(
+        propagate_stack(
             &self.runtime,
             &mut scratch.outer,
             &mut self.buffers.scratch.attention_core,
@@ -362,7 +362,7 @@ impl Trainer {
             &projections.residual,
             weights.stage.residual_bias.device(),
         )?;
-        forward_stack(
+        propagate_stack(
             &self.runtime,
             &mut scratch.outer,
             &mut self.buffers.scratch.attention_core,
@@ -406,14 +406,14 @@ impl Trainer {
         ratio: RatioObjective,
         rng: &mut Gpt2Rng,
     ) -> AppResult<HierarchyAdjoints> {
-        drop(forward_stack(
+        propagate_stack(
             &self.runtime,
             &mut scratch.outer,
             &mut self.buffers.scratch.attention_core,
             weights.encoder,
             batch.embeddings,
         )
-        .map_err(|error| format!("outer encoder: {error}"))?);
+        .map_err(|error| format!("outer encoder: {error}"))?;
         let (encoded, encoder_normalization) = normalize_outer(
             &scratch.norms,
             &self.runtime,
@@ -655,6 +655,22 @@ fn embed_byte_batch(
     })
 }
 
+fn propagate_stack(
+    runtime: &Runtime,
+    scratch: &mut OuterScratch,
+    attention: &mut AttentionCoreScratchBuffers,
+    weights: &[OuterWeights<'_>],
+    residual: &mut DeviceBuffer<f32>,
+) -> AppResult {
+    if weights.is_empty() {
+        return Err("H-Net outer stack has no blocks".into());
+    }
+    for &weight in weights {
+        scratch.forward(runtime, attention, weight, residual, false)?;
+    }
+    Ok(())
+}
+
 fn forward_stack<'a>(
     runtime: &Runtime,
     scratch: &mut OuterScratch,
@@ -667,7 +683,7 @@ fn forward_stack<'a>(
     }
     weights
         .iter()
-        .map(|&weight| scratch.forward(runtime, attention, weight, residual))
+        .map(|&weight| scratch.forward(runtime, attention, weight, residual, true))
         .collect()
 }
 

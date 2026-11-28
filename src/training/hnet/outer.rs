@@ -61,6 +61,10 @@ pub(super) struct OuterTape<'a> {
     xhat: DeviceBuffer<u16>,
     mean: DeviceBuffer<f32>,
     inv_std: DeviceBuffer<f32>,
+    kda: Option<SavedKda>,
+}
+
+struct SavedKda {
     qkv: DeviceBuffer<u16>,
     chunk_states: DeviceBuffer<u16>,
 }
@@ -160,6 +164,7 @@ impl OuterScratch {
         attention: &mut AttentionCoreScratchBuffers,
         weights: OuterWeights<'a>,
         residual: &mut DeviceBuffer<f32>,
+        save_kda: bool,
     ) -> AppResult<OuterTape<'a>> {
         let shape = self.shape;
         let stream = &runtime.stream;
@@ -185,8 +190,14 @@ impl OuterScratch {
             xhat: DeviceBuffer::zeroed(stream, features)?,
             mean: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
             inv_std: DeviceBuffer::zeroed(stream, shape.rows as usize)?,
-            qkv: DeviceBuffer::zeroed(stream, (shape.rows * shape.qkv) as usize)?,
-            chunk_states: DeviceBuffer::zeroed(stream, features)?,
+            kda: if save_kda {
+                Some(SavedKda {
+                    qkv: DeviceBuffer::zeroed(stream, (shape.rows * shape.qkv) as usize)?,
+                    chunk_states: DeviceBuffer::zeroed(stream, features)?,
+                })
+            } else {
+                None
+            },
         };
         runtime
             .layer_norm
@@ -224,14 +235,18 @@ impl OuterScratch {
             input_dim: shape.width,
             vocab_size: shape.qkv,
         })?;
+        let (qkv_f16, attention_out_f16) = match tape.kda.as_mut() {
+            Some(SavedKda { qkv, chunk_states }) => (Some(qkv), Some(chunk_states)),
+            None => (None, None),
+        };
         runtime.attention.kda_attention_tc(CausalAttentionTcArgs {
             stream,
             tc_module: &runtime.f16_tc_matmul,
             qkv: &self.qkv,
             qk_scale: weights.norm_scale.device(),
             out: &mut self.features,
-            qkv_f16: Some(&mut tape.qkv),
-            attention_out_f16: Some(&mut tape.chunk_states),
+            qkv_f16,
+            attention_out_f16,
             forward_probs_f16: None,
             kda_v_new: None,
             kda_akk_inv: None,
@@ -300,6 +315,8 @@ impl OuterTape<'_> {
         if scratch.shape != shape || gradient.len() != features {
             return Err("H-Net outer gradient does not match the forward block shape".into());
         }
+        let SavedKda { qkv, chunk_states } =
+            self.kda.ok_or("H-Net outer KDA state was not saved")?;
         let stream = &runtime.stream;
         let width = shape.width as usize;
         let weights = self.weights;
@@ -340,8 +357,8 @@ impl OuterTape<'_> {
                     tc_module: &runtime.f16_tc_matmul,
                     reuse_forward_probs: false,
                     forward_probs_f16: None,
-                    qkv: &self.qkv,
-                    attention_out: &self.chunk_states,
+                    qkv: &qkv,
+                    attention_out: &chunk_states,
                     kda_v_new: None,
                     kda_akk_inv: None,
                     kda_w: None,
@@ -370,8 +387,8 @@ impl OuterTape<'_> {
                     backward_mask_seed: 0,
                     backward_tile_budget: 0.0,
                 })?;
-        drop(self.qkv);
-        drop(self.chunk_states);
+        drop(qkv);
+        drop(chunk_states);
         runtime.linear.backward_ms_eden(LinearBackwardMsEdenArgs {
             stream,
             quant_module: &runtime.quant,
@@ -456,9 +473,9 @@ mod tests {
         let input: Vec<_> = (0..features)
             .map(|_| (rng.next_u32() % 65) as f32 / 32.0 - 1.0)
             .collect();
-        let original = DeviceBuffer::from_host(stream, &input)?;
+        let mut original = DeviceBuffer::from_host(stream, &input)?;
         let mut in_place = DeviceBuffer::from_host(stream, &input)?;
-        let tape = scratch.forward(&runtime, &mut attention, weights, &mut in_place)?;
+        let tape = scratch.forward(&runtime, &mut attention, weights, &mut in_place, true)?;
         let mut separate = DeviceBuffer::zeroed(stream, features)?;
         runtime.lm_head.logits_tma(LmHeadTmaArgs {
             stream,
@@ -491,8 +508,20 @@ mod tests {
                 .zip(&expected)
                 .all(|(&new, &old)| new.is_finite() && new.to_bits() == old.to_bits())
         );
+        drop(expected);
+        drop(tape);
+        let forward_only =
+            scratch.forward(&runtime, &mut attention, weights, &mut original, false)?;
+        assert!(forward_only.kda.is_none());
+        assert!(
+            original
+                .to_host_vec(stream)?
+                .iter()
+                .zip(&got)
+                .all(|(&new, &old)| new.to_bits() == old.to_bits())
+        );
         println!(
-            "hnet_outer_residual_bitwise_match rows={} features={features}",
+            "hnet_outer_residual_and_forward_only_bitwise_match rows={} features={features}",
             shape.rows
         );
         Ok(())
