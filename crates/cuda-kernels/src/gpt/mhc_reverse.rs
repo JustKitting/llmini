@@ -231,6 +231,37 @@ fn finish_cached_feature(
     write!(3, f);
 }
 #[inline(always)]
+unsafe fn save_tail_pair(tail: u32, slot: u32, pair: Pair) {
+    unsafe {
+        cuda_device::ptx_asm!(
+            "st.shared.f32 [%0], %1; st.shared.f32 [%0+1024], %2;",
+            in("r") tail + slot * 2048,
+            in("f") pair.input,
+            in("f") pair.gradient,
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn load_tail_pair(tail: u32, slot: u32) -> Pair {
+    let bits: u64;
+    unsafe {
+        cuda_device::ptx_asm!(
+            "{ .reg .b32 x, g;
+               ld.shared.b32 x, [%1];
+               ld.shared.b32 g, [%1+1024];
+               mov.b64 %0, {x, g}; }",
+            out("=l") bits,
+            in("r") tail + slot * 2048,
+        );
+    }
+    Pair {
+        input: f32::from_bits(bits as u32),
+        gradient: f32::from_bits((bits >> 32) as u32),
+    }
+}
+
+#[inline(always)]
 fn finish_cached_2048(
     input: &[f32],
     inverse: &[f32],
@@ -243,8 +274,7 @@ fn finish_cached_2048(
 ) {
     let t = thread::threadIdx_x();
     let at = (row * 8192 + t) as usize;
-    // Literal bindings retain all64 values in registers. A dynamically indexed
-    // local array would introduce a local-memory tape and defeat this saving.
+    // Use literals to keep the first six feature groups in registers.
     macro_rules! load8 {
         ($a:ident,$b:ident,$e:ident,$f:ident,$g:ident,$h:ident,$i:ident,$j:ident,$offset:expr) => {
             let $a = pair(input, gradient, at + $offset);
@@ -278,6 +308,26 @@ fn finish_cached_2048(
     sum8!(b0, b1, b2, b3, b4, b5, b6, b7);
     sum8!(e0, e1, e2, e3, e4, e5, e6, e7);
     sum8!(f0, f1, f2, f3, f4, f5, f6, f7);
+    // Keep the last two feature groups in shared memory through the reduction.
+    // Each plane assigns one word per thread to adjacent banks.
+    static mut TAIL: SharedArray<f32, { 8 * 512 }> = SharedArray::UNINIT;
+    let tail: u32;
+    unsafe {
+        cuda_device::ptx_asm!(
+            "{ .reg .u64 addr; cvta.to.shared.u64 addr, %1; cvt.u32.u64 %0, addr; }",
+            out("=r") tail,
+            in("l") TAIL.as_mut_ptr().add(t as usize) as u64,
+            options(register_only),
+        );
+        save_tail_pair(tail, 0, a6);
+        save_tail_pair(tail, 1, b6);
+        save_tail_pair(tail, 2, e6);
+        save_tail_pair(tail, 3, f6);
+        save_tail_pair(tail, 4, a7);
+        save_tail_pair(tail, 5, b7);
+        save_tail_pair(tail, 6, e7);
+        save_tail_pair(tail, 7, f7);
+    }
     static mut SUM: SharedArray<f32, 8> = SharedArray::UNINIT;
     let total = crate::block_reduce::block_sum_shared_f32(unsafe { &mut SUM }, dot, t % 32, t / 32);
     let inv = inverse[row as usize];
@@ -307,7 +357,23 @@ fn finish_cached_2048(
     finish!(768, a3, b3, e3, f3);
     finish!(1024, a4, b4, e4, f4);
     finish!(1280, a5, b5, e5, f5);
+    let (a6, b6, e6, f6) = unsafe {
+        (
+            load_tail_pair(tail, 0),
+            load_tail_pair(tail, 1),
+            load_tail_pair(tail, 2),
+            load_tail_pair(tail, 3),
+        )
+    };
     finish!(1536, a6, b6, e6, f6);
+    let (a7, b7, e7, f7) = unsafe {
+        (
+            load_tail_pair(tail, 4),
+            load_tail_pair(tail, 5),
+            load_tail_pair(tail, 6),
+            load_tail_pair(tail, 7),
+        )
+    };
     finish!(1792, a7, b7, e7, f7);
 }
 #[cuda_module]
