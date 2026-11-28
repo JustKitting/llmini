@@ -68,7 +68,7 @@ pub(super) fn assert_gradient_pack_matches_rescan(
     Ok(())
 }
 
-fn packed_matrix(
+pub(super) fn packed_matrix(
     stream: &CudaStream,
     rows: usize,
     width: usize,
@@ -81,7 +81,7 @@ fn packed_matrix(
     UploadedNvfp4::from_host(stream, &bytes, &scales, 0.013, rows * width)
 }
 
-fn unit_norm_scale(stream: &CudaStream, width: usize) -> AppResult<UploadedNvfp4> {
+pub(super) fn unit_norm_scale(stream: &CudaStream, width: usize) -> AppResult<UploadedNvfp4> {
     let scales = csf::encode_host(&vec![0x38; width / 16], 1, width);
     UploadedNvfp4::from_host(stream, &vec![0x22; width / 2], &scales, 1.0, width)
 }
@@ -146,12 +146,12 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
     for value in &mut altered[prefix..SEQUENCE * WIDTH] {
         *value = -*value;
     }
-    let input_dev = DeviceBuffer::from_host(stream, &input)?;
-    let altered_dev = DeviceBuffer::from_host(stream, &altered)?;
-    let (output, tape) = scratch.forward(&runtime, weights, &input_dev)?;
-    let (altered_output, _) = scratch.forward(&runtime, weights, &altered_dev)?;
-    let output = output.to_host_vec(stream)?;
-    let altered_output = altered_output.to_host_vec(stream)?;
+    let mut input_dev = DeviceBuffer::from_host(stream, &input)?;
+    let mut altered_dev = DeviceBuffer::from_host(stream, &altered)?;
+    let tape = scratch.forward(&runtime, weights, &mut input_dev)?;
+    scratch.forward(&runtime, weights, &mut altered_dev)?;
+    let output = input_dev.to_host_vec(stream)?;
+    let altered_output = altered_dev.to_host_vec(stream)?;
     assert!(output.iter().all(|x| x.is_finite()));
     assert_ne!(output[..prefix], input[..prefix]);
     assert_eq!(output[..prefix], altered_output[..prefix]);

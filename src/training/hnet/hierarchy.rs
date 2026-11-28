@@ -22,7 +22,7 @@ use super::{
 use crate::{AppResult, training::runtime::Runtime, upload::UploadedNvfp4};
 
 pub(super) struct HierarchyBatch<'a> {
-    pub embeddings: &'a DeviceBuffer<f32>,
+    pub embeddings: &'a mut DeviceBuffer<f32>,
     pub valid_lengths: &'a DeviceBuffer<u32>,
     pub targets: &'a DeviceBuffer<u32>,
     pub scored_targets: u32,
@@ -37,9 +37,9 @@ struct EmbeddedBatch {
 }
 
 impl EmbeddedBatch {
-    fn view(&self) -> HierarchyBatch<'_> {
+    fn view(&mut self) -> HierarchyBatch<'_> {
         HierarchyBatch {
-            embeddings: &self.embeddings,
+            embeddings: &mut self.embeddings,
             valid_lengths: &self.lengths,
             targets: &self.targets,
             scored_targets: self.scored_targets,
@@ -183,7 +183,8 @@ impl ByteReadoutScratch {
         &mut self,
         runtime: &Runtime,
         decoded: &DeviceBuffer<f32>,
-        batch: &HierarchyBatch<'_>,
+        targets: &DeviceBuffer<u32>,
+        scored_targets: u32,
         weights: &UploadedNvfp4,
         shape: StageShape,
     ) -> AppResult<(DeviceBuffer<f32>, RowwiseNvfp4Buffers)> {
@@ -216,12 +217,12 @@ impl ByteReadoutScratch {
         self.byte_head.loss(ByteLossArgs {
             stream,
             logits: &self.logits,
-            targets: batch.targets,
+            targets,
             losses: &mut losses,
             dlogits: &mut self.d_logits,
             row_amax: &mut self.byte_backward.e_h.chunk_amax,
             rows,
-            valid_targets: batch.scored_targets,
+            valid_targets: scored_targets,
         })?;
         Ok((losses, saved))
     }
@@ -235,7 +236,14 @@ impl ByteReadoutScratch {
         shape: StageShape,
         rng: &mut Gpt2Rng,
     ) -> AppResult<(DeviceBuffer<f32>, DeviceBuffer<f32>, DeviceBuffer<f32>)> {
-        let (losses, saved) = self.score(runtime, decoded, batch, weights, shape)?;
+        let (losses, saved) = self.score(
+            runtime,
+            decoded,
+            batch.targets,
+            batch.scored_targets,
+            weights,
+            shape,
+        )?;
         let stream = &runtime.stream;
         let rows = shape.batch * shape.outer_stride;
         let width = shape.features;
@@ -276,7 +284,7 @@ impl Trainer {
         let shape = scratch.select_stride(batch.stride)?;
         let rows = shape.batch * shape.outer_stride;
         let stream = self.runtime.stream.clone();
-        let embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)
+        let mut embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)
             .map_err(|error| format!("byte embedding: {error}"))?;
         let adjoints = self.backward_hnet(scratch, embedded.view(), weights, gradients, ratio, rng)?;
         let mut lookup = DeviceBuffer::zeroed(&stream, embedding.len)?;
@@ -303,22 +311,21 @@ impl Trainer {
         ratio: RatioObjective,
     ) -> AppResult<HnetScores> {
         let shape = scratch.select_stride(batch.stride)?;
-        let embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)?;
-        let (encoder_output, _) = forward_stack(
+        let mut embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)?;
+        forward_stack(
             &self.runtime,
             &mut scratch.outer,
             weights.encoder,
-            &embedded.embeddings,
+            &mut embedded.embeddings,
         )?;
         let (encoded, _) = normalize_outer(
             &scratch.norms,
             &self.runtime,
             shape,
             &embedded.lengths,
-            &encoder_output,
+            &embedded.embeddings,
             weights.encoder_norm,
         )?;
-        drop(encoder_output);
         let projections =
             scratch
                 .stage_projection
@@ -343,30 +350,31 @@ impl Trainer {
             false,
         )?;
         let smoothed = stage.smooth_chunks(&plan, &inner)?;
-        let decoder_input = stage.decoder_input(
+        let mut decoder_input = stage.decoder_input(
             &smoothed,
             &projections.residual,
             weights.stage.residual_bias.device(),
         )?;
-        let (decoder_output, _) = forward_stack(
+        forward_stack(
             &self.runtime,
             &mut scratch.outer,
             weights.decoder,
-            &decoder_input,
+            &mut decoder_input,
         )?;
         let (decoded, _) = normalize_outer(
             &scratch.norms,
             &self.runtime,
             shape,
             &embedded.lengths,
-            &decoder_output,
+            &decoder_input,
             weights.decoder_norm,
         )?;
-        drop(decoder_output);
+        drop(decoder_input);
         let (losses, _) = scratch.byte.score(
             &self.runtime,
             &decoded,
-            &embedded.view(),
+            &embedded.targets,
+            embedded.scored_targets,
             weights.byte_readout,
             shape,
         )?;
@@ -389,7 +397,7 @@ impl Trainer {
         ratio: RatioObjective,
         rng: &mut Gpt2Rng,
     ) -> AppResult<HierarchyAdjoints> {
-        let (encoder_output, encoder) = forward_stack(
+        let encoder = forward_stack(
             &self.runtime,
             &mut scratch.outer,
             weights.encoder,
@@ -401,11 +409,10 @@ impl Trainer {
             &self.runtime,
             scratch.shape,
             batch.valid_lengths,
-            &encoder_output,
+            batch.embeddings,
             weights.encoder_norm,
         )
         .map_err(|error| format!("outer encoder normalization: {error}"))?;
-        drop(encoder_output);
         let projections = scratch
             .stage_projection
             .forward(&self.runtime, weights.stage, &encoded)
@@ -437,17 +444,17 @@ impl Trainer {
         let smoothed = stage
             .smooth_chunks(&plan, inner.output())
             .map_err(|error| format!("chunk smoothing: {error}"))?;
-        let decoder_input = stage.decoder_input(
+        let mut decoder_input = stage.decoder_input(
             &smoothed,
             &projections.residual,
             weights.stage.residual_bias.device(),
         )
         .map_err(|error| format!("decoder input: {error}"))?;
-        let (decoder_output, decoder) = forward_stack(
+        let decoder = forward_stack(
             &inner.trainer.runtime,
             &mut scratch.outer,
             weights.decoder,
-            &decoder_input,
+            &mut decoder_input,
         )
         .map_err(|error| format!("outer decoder: {error}"))?;
         let (decoded, decoder_normalization) = normalize_outer(
@@ -455,11 +462,11 @@ impl Trainer {
             &inner.trainer.runtime,
             scratch.shape,
             batch.valid_lengths,
-            &decoder_output,
+            &decoder_input,
             weights.decoder_norm,
         )
         .map_err(|error| format!("outer decoder normalization: {error}"))?;
-        drop(decoder_output);
+        drop(decoder_input);
         // The decoder tape is independent of the byte loss and projection scratch.
         let (byte_losses, d_decoded, byte_readout) = scratch.byte.readout(
             &inner.trainer.runtime,
@@ -600,20 +607,15 @@ fn forward_stack<'a>(
     runtime: &Runtime,
     scratch: &mut OuterScratch,
     weights: &[OuterWeights<'a>],
-    input: &DeviceBuffer<f32>,
-) -> AppResult<(DeviceBuffer<f32>, Vec<OuterTape<'a>>)> {
-    let (first, remaining) = weights
-        .split_first()
-        .ok_or("H-Net outer stack has no blocks")?;
-    let (mut values, first_tape) = scratch.forward(runtime, *first, input)?;
-    let mut tapes = Vec::with_capacity(weights.len());
-    tapes.push(first_tape);
-    for &weight in remaining {
-        let (result, tape) = scratch.forward(runtime, weight, &values)?;
-        values = result;
-        tapes.push(tape);
+    residual: &mut DeviceBuffer<f32>,
+) -> AppResult<Vec<OuterTape<'a>>> {
+    if weights.is_empty() {
+        return Err("H-Net outer stack has no blocks".into());
     }
-    Ok((values, tapes))
+    weights
+        .iter()
+        .map(|&weight| scratch.forward(runtime, weight, residual))
+        .collect()
 }
 
 fn backward_stack(

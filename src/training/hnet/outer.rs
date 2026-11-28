@@ -158,12 +158,12 @@ impl OuterScratch {
         &mut self,
         runtime: &Runtime,
         weights: OuterWeights<'a>,
-        input: &DeviceBuffer<f32>,
-    ) -> AppResult<(DeviceBuffer<f32>, OuterTape<'a>)> {
+        residual: &mut DeviceBuffer<f32>,
+    ) -> AppResult<OuterTape<'a>> {
         let shape = self.shape;
         let stream = &runtime.stream;
         let features = (shape.rows * shape.width) as usize;
-        if input.len() != features {
+        if residual.len() != features {
             return Err("H-Net outer input does not match the block shape".into());
         }
         for (weight, rows) in [
@@ -191,7 +191,7 @@ impl OuterScratch {
             .layer_norm
             .gpt_layer_norm_save_xhat_f16(GptLayerNormSaveXhatF16Args {
                 stream,
-                residual: input,
+                residual,
                 weight: weights.norm_scale.device(),
                 bias: weights.norm_bias.device(),
                 normalized: &mut self.features,
@@ -258,14 +258,15 @@ impl OuterScratch {
             shape.rows,
             shape.width,
         )?;
-        let mut output = DeviceBuffer::zeroed(stream, features)?;
+        // The mixed activations are now packed in the tape. Reuse their FP32
+        // workspace for the output projection and carry the residual in place.
         runtime.lm_head.logits_tma(LmHeadTmaArgs {
             stream,
             tma: &runtime.tma_gemm,
             descriptors: &mut self.projection,
             input: tape.mixed.rowwise(),
             weight: weights.output.device(),
-            logits: &mut output,
+            logits: &mut self.features,
             token_count: shape.rows,
             input_dim: shape.width,
             vocab_size: shape.width,
@@ -274,11 +275,11 @@ impl OuterScratch {
             .residual
             .grad_accumulate(ResidualGradAccumulateArgs {
                 stream,
-                branch: input,
-                out: &mut output,
+                branch: &self.features,
+                out: residual,
                 len: features as u32,
             })?;
-        Ok((output, tape))
+        Ok(tape)
     }
 }
 
@@ -414,5 +415,78 @@ impl OuterTape<'_> {
                 embedding_dim: shape.width,
             })?;
         Ok(d_input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{packed_matrix, unit_norm_scale};
+    use super::*;
+    use gpt2_nvfp4::Gpt2Rng;
+
+    #[test]
+    #[ignore = "native wide H-Net projection followed by residual addition"]
+    fn native_wide_hnet_residual_reuse_matches_separate_output() -> AppResult {
+        const BATCH: u32 = 8;
+        const STRIDE: u32 = 11_904;
+        const WIDTH: u32 = 512;
+        let runtime = Runtime::new()?;
+        let stream = &runtime.stream;
+        let mut scratch = OuterScratch::new(&runtime, BATCH, STRIDE, WIDTH)?;
+        let shape = scratch.shape;
+        let features = (shape.rows * shape.width) as usize;
+        let mut rng = Gpt2Rng::new(911);
+        let qkv = packed_matrix(stream, shape.qkv as usize, WIDTH as usize, &mut rng)?;
+        let output = packed_matrix(stream, WIDTH as usize, WIDTH as usize, &mut rng)?;
+        let scale = unit_norm_scale(stream, WIDTH as usize)?;
+        let weights = OuterWeights {
+            qkv: &qkv,
+            output: &output,
+            norm_scale: &scale,
+            norm_bias: &scale,
+        };
+        let input: Vec<_> = (0..features)
+            .map(|_| (rng.next_u32() % 65) as f32 / 32.0 - 1.0)
+            .collect();
+        let original = DeviceBuffer::from_host(stream, &input)?;
+        let mut in_place = DeviceBuffer::from_host(stream, &input)?;
+        let tape = scratch.forward(&runtime, weights, &mut in_place)?;
+        let mut separate = DeviceBuffer::zeroed(stream, features)?;
+        runtime.lm_head.logits_tma(LmHeadTmaArgs {
+            stream,
+            tma: &runtime.tma_gemm,
+            descriptors: &mut scratch.projection,
+            input: tape.mixed.rowwise(),
+            weight: weights.output.device(),
+            logits: &mut separate,
+            token_count: shape.rows,
+            input_dim: WIDTH,
+            vocab_size: WIDTH,
+        })?;
+        runtime
+            .residual
+            .grad_accumulate(ResidualGradAccumulateArgs {
+                stream,
+                branch: &original,
+                out: &mut separate,
+                len: features as u32,
+            })?;
+        let expected = separate.to_host_vec(stream)?;
+        let got = in_place.to_host_vec(stream)?;
+        assert!(
+            got.iter()
+                .zip(&input)
+                .any(|(next, original)| next != original)
+        );
+        assert!(
+            got.iter()
+                .zip(&expected)
+                .all(|(&new, &old)| new.is_finite() && new.to_bits() == old.to_bits())
+        );
+        println!(
+            "hnet_outer_residual_bitwise_match rows={} features={features}",
+            shape.rows
+        );
+        Ok(())
     }
 }
