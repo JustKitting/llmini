@@ -37,8 +37,12 @@ fn same(
 #[ignore = "native full B8/S2048/d2048 fused mHC reverse vector chain and tails"]
 fn native_mhc_reverse_matches_original_post_pre_rms_chain() -> Result<(), Box<dyn Error>> {
     let (ctx, stream, ptx) = common::cuda_test_context()?;
-    let reference = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../target/profiles/20261116/mhc-vector-batch.ptx");
+    let reference = std::env::var_os("MHC_REVERSE_REFERENCE_PTX")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/profiles/20261116/mhc-vector-batch.ptx")
+        });
     let old = legacy::from_module(ctx.load_module_from_file(reference.to_str().unwrap())?)?;
     let new = MhcReverseModule::from_module(ptx)?;
     let mut compared = 0usize;

@@ -160,10 +160,15 @@ fn pair(input: &[f32], gradient: &[f32], at: usize) -> Pair {
         gradient: gradient[at],
     }
 }
+struct FinishCoefficients {
+    pre: [f32; 4],
+    residual: [f32; 16],
+}
+
 #[inline(always)]
 fn finish_cached_feature(
     out: *mut f32,
-    c: &[f32],
+    coefficients: &FinishCoefficients,
     branch_gradient: &[f32],
     row: u32,
     feature: u32,
@@ -176,7 +181,6 @@ fn finish_cached_feature(
     f: Pair,
 ) {
     let i = (row * 8192 + feature) as usize;
-    let cb = (row * 24) as usize;
     let (g0, g1, g2, g3) = if head {
         (0.0, 0.0, 0.0, 0.0)
     } else {
@@ -192,11 +196,11 @@ fn finish_cached_feature(
     let bg = branch_gradient[(row * 2048 + feature) as usize];
     macro_rules! write {
         ($stream:expr,$pair:ident) => {
-            let pre = c[cb + $stream] * bg;
+            let pre = coefficients.pre[$stream] * bg;
             let direct = if head {
                 pre
             } else {
-                dot4(c, cb + 8 + $stream * 4, g0, g1, g2, g3) + pre
+                dot4(&coefficients.residual, $stream * 4, g0, g1, g2, g3) + pre
             };
             unsafe {
                 *out.add(i + $stream * 2048) = direct + inv * ($pair.gradient - $pair.input * mean);
@@ -260,12 +264,39 @@ fn finish_cached_2048(
     let total = crate::block_reduce::block_sum_shared_f32(unsafe { &mut SUM }, dot, t % 32, t / 32);
     let inv = inverse[row as usize];
     let mean = total * inv * inv / 8192.0;
+    let cb = (row * 24) as usize;
+    // The same row coefficients are used for all eight feature groups.
+    let coefficients = FinishCoefficients {
+        pre: [c[cb], c[cb + 1], c[cb + 2], c[cb + 3]],
+        residual: if head {
+            [0.0; 16]
+        } else {
+            [
+                c[cb + 8],
+                c[cb + 9],
+                c[cb + 10],
+                c[cb + 11],
+                c[cb + 12],
+                c[cb + 13],
+                c[cb + 14],
+                c[cb + 15],
+                c[cb + 16],
+                c[cb + 17],
+                c[cb + 18],
+                c[cb + 19],
+                c[cb + 20],
+                c[cb + 21],
+                c[cb + 22],
+                c[cb + 23],
+            ]
+        },
+    };
     let out = current.as_mut_ptr();
     macro_rules! finish {
         ($offset:expr,$a:ident,$b:ident,$e:ident,$f:ident) => {
             finish_cached_feature(
                 out,
-                c,
+                &coefficients,
                 branch_gradient,
                 row,
                 t + $offset,
