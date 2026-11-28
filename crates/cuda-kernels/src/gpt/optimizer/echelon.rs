@@ -233,22 +233,26 @@ impl EchelonModule {
                 &mut scratch.next_z,
                 shape,
             )?;
-            self.0.echelon_normalize_tail_kernel(
-                stream,
-                vec_grid,
-                &scratch.next_z,
-                &mut scratch.z,
-                shape.long,
-                if last { next_seed } else { state.seed },
-            )?;
+            if last {
+                self.0.echelon_normalize_store_tail_kernel(
+                    stream,
+                    vec_grid,
+                    &scratch.next_z,
+                    &mut state.warm,
+                    shape.long,
+                    next_seed,
+                )?;
+            } else {
+                self.0.echelon_normalize_tail_kernel(
+                    stream,
+                    vec_grid,
+                    &scratch.next_z,
+                    &mut scratch.z,
+                    shape.long,
+                    state.seed,
+                )?;
+            }
         }
-        self.0.echelon_store_tail_kernel(
-            stream,
-            linear_config(shape.long, THREADS),
-            &scratch.z,
-            &mut state.warm,
-            shape.long,
-        )?;
         state.seed = next_seed;
         state.cold = false;
         Ok(&scratch.inverse)
@@ -391,7 +395,7 @@ mod kernels {
         width: u32,
         seed: u32,
         mut read: impl FnMut(u32) -> f32,
-        mut output: DisjointSlice<f32>,
+        mut write: impl FnMut(u32, f32),
         shared: &mut SharedArray<f32, WARPS>,
     ) {
         let (tid, lane, warp) = thread_lane_warp();
@@ -407,7 +411,7 @@ mod kernels {
             } else {
                 read(i) / norm
             };
-            unsafe { *output.get_unchecked_mut(i as usize) = value };
+            write(i, value);
         }
     }
 
@@ -423,32 +427,49 @@ mod kernels {
     }
 
     #[kernel]
-    pub fn echelon_load_tail_kernel(warm: &[u16], z: DisjointSlice<f32>, width: u32, seed: u32) {
+    pub fn echelon_load_tail_kernel(warm: &[u16], mut z: DisjointSlice<f32>, width: u32, seed: u32) {
         static mut SHARED: SharedArray<f32, WARPS> = SharedArray::UNINIT;
-        normalize(width, seed, |i| cvt_f32_f16(warm[i as usize]), z, unsafe {
-            &mut SHARED
-        });
+        normalize(
+            width,
+            seed,
+            |i| cvt_f32_f16(warm[i as usize]),
+            |i, value| unsafe { *z.get_unchecked_mut(i as usize) = value },
+            unsafe { &mut SHARED },
+        );
     }
 
     #[kernel]
     pub fn echelon_normalize_tail_kernel(
         input: &[f32],
-        output: DisjointSlice<f32>,
+        mut output: DisjointSlice<f32>,
         width: u32,
         seed: u32,
     ) {
         static mut SHARED: SharedArray<f32, WARPS> = SharedArray::UNINIT;
-        normalize(width, seed, |i| input[i as usize], output, unsafe {
-            &mut SHARED
-        });
+        normalize(
+            width,
+            seed,
+            |i| input[i as usize],
+            |i, value| unsafe { *output.get_unchecked_mut(i as usize) = value },
+            unsafe { &mut SHARED },
+        );
     }
 
     #[kernel]
-    pub fn echelon_store_tail_kernel(z: &[f32], mut warm: DisjointSlice<u16>, width: u32) {
-        let index = thread::blockIdx_x() * THREADS + thread::threadIdx_x();
-        if index < width {
-            unsafe { *warm.get_unchecked_mut(index as usize) = cvt_rn_f16_f32(z[index as usize]) };
-        }
+    pub fn echelon_normalize_store_tail_kernel(
+        input: &[f32],
+        mut warm: DisjointSlice<u16>,
+        width: u32,
+        seed: u32,
+    ) {
+        static mut SHARED: SharedArray<f32, WARPS> = SharedArray::UNINIT;
+        normalize(
+            width,
+            seed,
+            |i| input[i as usize],
+            |i, value| unsafe { *warm.get_unchecked_mut(i as usize) = cvt_rn_f16_f32(value) },
+            unsafe { &mut SHARED },
+        );
     }
 
     #[kernel]
