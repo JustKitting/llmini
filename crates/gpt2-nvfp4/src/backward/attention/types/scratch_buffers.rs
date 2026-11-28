@@ -159,18 +159,31 @@ impl AttentionCoreScratchBuffers {
     }
 
     pub fn forward_tc(&mut self) -> CausalAttentionTcScratch<'_> {
-        let (scores, probs_half) = if self.scores.is_empty() {
-            (&mut self.dot, &mut self.ds_half)
-        } else {
-            (&mut self.scores, &mut self.p_half)
-        };
+        if self.scores.is_empty() {
+            return self.forward_kda();
+        }
         CausalAttentionTcScratch {
             q: &mut self.q,
             k: &mut self.k,
             v: &mut self.v,
-            scores,
+            scores: &mut self.scores,
             probs: &mut self.p,
-            probs_half,
+            probs_half: &mut self.p_half,
+            compact_out: &mut self.d_out,
+            chunk_states: &mut self.backward_q,
+        }
+    }
+
+    /// Run KDA between the backbone forward and backward while preserving the
+    /// final full-attention layer's probabilities in p_half.
+    pub fn forward_kda(&mut self) -> CausalAttentionTcScratch<'_> {
+        CausalAttentionTcScratch {
+            q: &mut self.q,
+            k: &mut self.k,
+            v: &mut self.v,
+            scores: &mut self.dot,
+            probs: &mut self.p,
+            probs_half: &mut self.ds_half,
             compact_out: &mut self.d_out,
             chunk_states: &mut self.backward_q,
         }

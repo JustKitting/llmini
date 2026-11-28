@@ -33,7 +33,6 @@ struct Shape {
 /// Shared launch storage for the encoder and decoder blocks at one level.
 pub(super) struct OuterScratch {
     shape: Shape,
-    attention: AttentionCoreScratchBuffers,
     projection: TmaNvfp4DeviceScaleDescriptors,
     qkv_backward: LinearBackwardMsEdenScratchBuffers,
     output_backward: LinearBackwardMsEdenScratchBuffers,
@@ -42,6 +41,7 @@ pub(super) struct OuterScratch {
     d_qkv: DeviceBuffer<f32>,
     row_amax: DeviceBuffer<f32>,
     log_sum_exp: DeviceBuffer<f32>,
+    qk_norm_max: DeviceBuffer<f32>,
     unused_qk_scale_grad: DeviceBuffer<f32>,
 }
 
@@ -129,7 +129,6 @@ impl OuterScratch {
                 heads,
                 qkv,
             },
-            attention: AttentionCoreScratchBuffers::for_kda(stream, batch, sequence, heads)?,
             projection: TmaNvfp4DeviceScaleDescriptors::new(stream)?,
             qkv_backward: LinearBackwardMsEdenScratchBuffers::new(
                 stream,
@@ -150,6 +149,7 @@ impl OuterScratch {
             d_qkv: DeviceBuffer::zeroed(stream, qkv_values)?,
             row_amax: DeviceBuffer::zeroed(stream, rows as usize)?,
             log_sum_exp: DeviceBuffer::zeroed(stream, attention_rows)?,
+            qk_norm_max: DeviceBuffer::zeroed(stream, (2 * heads) as usize)?,
             unused_qk_scale_grad: DeviceBuffer::zeroed(stream, heads as usize)?,
         })
     }
@@ -157,6 +157,7 @@ impl OuterScratch {
     pub fn forward<'a>(
         &mut self,
         runtime: &Runtime,
+        attention: &mut AttentionCoreScratchBuffers,
         weights: OuterWeights<'a>,
         residual: &mut DeviceBuffer<f32>,
     ) -> AppResult<OuterTape<'a>> {
@@ -237,7 +238,7 @@ impl OuterScratch {
             kda_w: None,
             kda_aqk: None,
             log_sum_exp: &mut self.log_sum_exp,
-            scratch: self.attention.forward_tc(),
+            scratch: attention.forward_kda(),
             row_count: shape.rows,
             seq_len: shape.sequence,
             batch_size: shape.batch,
@@ -288,6 +289,7 @@ impl OuterTape<'_> {
         self,
         runtime: &Runtime,
         scratch: &mut OuterScratch,
+        attention: &mut AttentionCoreScratchBuffers,
         gradient: &DeviceBuffer<f32>,
         adjoints: OuterBlockGradients<'_>,
         sign_seed: u32,
@@ -326,7 +328,7 @@ impl OuterTape<'_> {
             scale_seed,
             precomputed_e_amax_chunks: None,
         })?;
-        let attention = scratch.attention.args();
+        let attention = attention.args();
         // Full-state correction reduces the active columns after their final
         // write. The unused projection columns stay zero.
         let qkv_scratch = scratch.qkv_backward.as_args();
@@ -348,7 +350,7 @@ impl OuterTape<'_> {
                     qk_scale: weights.norm_scale.device(),
                     log_sum_exp: &scratch.log_sum_exp,
                     softmax_d: attention.softmax_d,
-                    qk_norm_max: attention.qk_norm_max,
+                    qk_norm_max: &mut scratch.qk_norm_max,
                     d_qkv: &mut scratch.d_qkv,
                     d_qkv_chunk_amax: &mut *qkv_scratch.e_h.chunk_amax,
                     d_qk_scale: &mut scratch.unused_qk_scale_grad,
@@ -433,6 +435,8 @@ mod tests {
         let runtime = Runtime::new()?;
         let stream = &runtime.stream;
         let mut scratch = OuterScratch::new(&runtime, BATCH, STRIDE, WIDTH)?;
+        let mut attention =
+            AttentionCoreScratchBuffers::for_kda(stream, BATCH, STRIDE, WIDTH / HEAD_DIM)?;
         let shape = scratch.shape;
         let features = (shape.rows * shape.width) as usize;
         let mut rng = Gpt2Rng::new(911);
@@ -450,7 +454,7 @@ mod tests {
             .collect();
         let original = DeviceBuffer::from_host(stream, &input)?;
         let mut in_place = DeviceBuffer::from_host(stream, &input)?;
-        let tape = scratch.forward(&runtime, weights, &mut in_place)?;
+        let tape = scratch.forward(&runtime, &mut attention, weights, &mut in_place)?;
         let mut separate = DeviceBuffer::zeroed(stream, features)?;
         runtime.lm_head.logits_tma(LmHeadTmaArgs {
             stream,

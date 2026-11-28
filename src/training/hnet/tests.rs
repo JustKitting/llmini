@@ -138,6 +138,12 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
         norm_bias: &norm_bias,
     };
     let mut scratch = OuterScratch::new(&runtime, BATCH as u32, SEQUENCE as u32, WIDTH as u32)?;
+    let mut attention = gpt2_nvfp4::AttentionCoreScratchBuffers::for_kda(
+        stream,
+        BATCH as u32,
+        SEQUENCE as u32,
+        (WIDTH / gpt2_nvfp4::KDA_CHUNK_SIZE) as u32,
+    )?;
     let input: Vec<_> = (0..BATCH * SEQUENCE * WIDTH)
         .map(|_| (rng.next_u32() % 65) as f32 / 32.0 - 1.0)
         .collect();
@@ -148,8 +154,8 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
     }
     let mut input_dev = DeviceBuffer::from_host(stream, &input)?;
     let mut altered_dev = DeviceBuffer::from_host(stream, &altered)?;
-    let tape = scratch.forward(&runtime, weights, &mut input_dev)?;
-    scratch.forward(&runtime, weights, &mut altered_dev)?;
+    let tape = scratch.forward(&runtime, &mut attention, weights, &mut input_dev)?;
+    scratch.forward(&runtime, &mut attention, weights, &mut altered_dev)?;
     let output = input_dev.to_host_vec(stream)?;
     let altered_output = altered_dev.to_host_vec(stream)?;
     assert!(output.iter().all(|x| x.is_finite()));
@@ -171,7 +177,15 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
     // The optimizer reuses these destinations between batches. The reverse
     // kernels must overwrite every entry, including padded projection columns.
     let mut adjoint = TestBlockGradients::poisoned(stream, QKV, WIDTH)?;
-    let d_input = tape.backward(&runtime, &mut scratch, &gradient, adjoint.view(), 17, 19)?;
+    let d_input = tape.backward(
+        &runtime,
+        &mut scratch,
+        &mut attention,
+        &gradient,
+        adjoint.view(),
+        17,
+        19,
+    )?;
     scratch.assert_qkv_pack_matches_rescan(&runtime, [18, 20])?;
     let d_input = d_input.to_host_vec(stream)?;
     assert!(d_input.iter().all(|value| value.is_finite()));

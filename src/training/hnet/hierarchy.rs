@@ -1,5 +1,7 @@
 use cuda_core::DeviceBuffer;
-use gpt2_nvfp4::{GPT2_MLP_ROUTE_TILE, Gpt2Rng, RowwiseNvfp4Buffers};
+use gpt2_nvfp4::{
+    AttentionCoreScratchBuffers, GPT2_MLP_ROUTE_TILE, Gpt2Rng, RowwiseNvfp4Buffers,
+};
 use rust_kernels_cuda::{
     embedding::EmbeddingArgs,
     hnet_byte_head::{BYTE_BOS, BYTE_LOGIT_STRIDE, ByteHeadModule, ByteLossArgs, ByteProjection},
@@ -315,6 +317,7 @@ impl Trainer {
         forward_stack(
             &self.runtime,
             &mut scratch.outer,
+            &mut self.buffers.scratch.attention_core,
             weights.encoder,
             &mut embedded.embeddings,
         )?;
@@ -358,6 +361,7 @@ impl Trainer {
         forward_stack(
             &self.runtime,
             &mut scratch.outer,
+            &mut self.buffers.scratch.attention_core,
             weights.decoder,
             &mut decoder_input,
         )?;
@@ -400,6 +404,7 @@ impl Trainer {
         let encoder = forward_stack(
             &self.runtime,
             &mut scratch.outer,
+            &mut self.buffers.scratch.attention_core,
             weights.encoder,
             batch.embeddings,
         )
@@ -442,7 +447,7 @@ impl Trainer {
             format!("routed backbone forward (stride {}): {error}", plan.inner_stride())
         })?;
         let smoothed = stage
-            .smooth_chunks(&plan, inner.output())
+            .smooth_chunks(&plan, &inner.output)
             .map_err(|error| format!("chunk smoothing: {error}"))?;
         let mut decoder_input = stage.decoder_input(
             &smoothed,
@@ -453,6 +458,7 @@ impl Trainer {
         let decoder = forward_stack(
             &inner.trainer.runtime,
             &mut scratch.outer,
+            &mut inner.trainer.buffers.scratch.attention_core,
             weights.decoder,
             &mut decoder_input,
         )
@@ -485,6 +491,7 @@ impl Trainer {
         let mut d_skip = backward_stack(
             &inner.trainer.runtime,
             &mut scratch.outer,
+            &mut inner.trainer.buffers.scratch.attention_core,
             decoder,
             gradients.decoder,
             d_decoded,
@@ -520,6 +527,7 @@ impl Trainer {
         let embeddings = backward_stack(
             &self.runtime,
             &mut scratch.outer,
+            &mut self.buffers.scratch.attention_core,
             encoder,
             gradients.encoder,
             d_encoded,
@@ -606,6 +614,7 @@ fn embed_byte_batch(
 fn forward_stack<'a>(
     runtime: &Runtime,
     scratch: &mut OuterScratch,
+    attention: &mut AttentionCoreScratchBuffers,
     weights: &[OuterWeights<'a>],
     residual: &mut DeviceBuffer<f32>,
 ) -> AppResult<Vec<OuterTape<'a>>> {
@@ -614,13 +623,14 @@ fn forward_stack<'a>(
     }
     weights
         .iter()
-        .map(|&weight| scratch.forward(runtime, weight, residual))
+        .map(|&weight| scratch.forward(runtime, attention, weight, residual))
         .collect()
 }
 
 fn backward_stack(
     runtime: &Runtime,
     scratch: &mut OuterScratch,
+    attention: &mut AttentionCoreScratchBuffers,
     tapes: Vec<OuterTape<'_>>,
     gradients: Vec<OuterBlockGradients<'_>>,
     mut gradient: DeviceBuffer<f32>,
@@ -633,6 +643,7 @@ fn backward_stack(
         gradient = tape.backward(
             runtime,
             scratch,
+            attention,
             &gradient,
             adjoints,
             rng.next_u32(),
