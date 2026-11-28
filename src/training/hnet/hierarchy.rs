@@ -16,7 +16,7 @@ use rust_kernels_cuda::{
 };
 
 use super::{
-    Trainer,
+    OUTER_LAYERS, Trainer,
     bytes::ByteBatch,
     outer::{OuterBlockGradients, OuterScratch, OuterTape, OuterWeights},
     projection::{StageParameterAdjoints, StageProjectionScratch, StageProjections, StageWeights},
@@ -93,7 +93,7 @@ pub(super) struct HierarchyScratch {
     shape: StageShape,
     stage: HnetStage,
     stage_projection: StageProjectionScratch,
-    outer: OuterScratch,
+    pub(super) outer: OuterScratch,
     norms: RmsNormModule,
     byte: ByteReadoutScratch,
 }
@@ -518,6 +518,7 @@ impl Trainer {
             decoder,
             gradients.decoder,
             d_decoded,
+            OUTER_LAYERS,
             rng,
         )
         .map_err(|error| {
@@ -582,6 +583,7 @@ impl Trainer {
             encoder,
             gradients.encoder,
             d_encoder,
+            0,
             rng,
         )
         .map_err(|error| format!("outer encoder backward: {error}"))?;
@@ -685,20 +687,21 @@ fn backward_stack(
     tapes: Vec<OuterTape<'_>>,
     gradients: Vec<OuterBlockGradients<'_>>,
     mut gradient: DeviceBuffer<f32>,
+    layer_offset: usize,
     rng: &mut Gpt2Rng,
 ) -> AppResult<DeviceBuffer<f32>> {
     if tapes.len() != gradients.len() {
         return Err("outer adjoints do not match the H-Net stack".into());
     }
-    for (tape, adjoints) in tapes.into_iter().zip(gradients).rev() {
+    for (layer, (tape, adjoints)) in tapes.into_iter().zip(gradients).enumerate().rev() {
         gradient = tape.backward(
             runtime,
             scratch,
             attention,
             &gradient,
             adjoints,
-            rng.next_u32(),
-            rng.next_u32(),
+            layer_offset + layer,
+            [rng.next_u32(), rng.next_u32()],
         )?;
     }
     Ok(gradient)

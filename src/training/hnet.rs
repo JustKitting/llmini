@@ -22,6 +22,8 @@ mod snapshot;
 pub(super) use launch::evaluate as evaluate_hnet;
 pub(super) use launch::run as run_hnet_training;
 
+const OUTER_LAYERS: usize = 4;
+
 #[derive(Debug)]
 struct RoutedCapacityExceeded {
     batch: u32,

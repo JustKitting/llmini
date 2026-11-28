@@ -11,7 +11,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{
-    RoutedCapacityExceeded,
+    OUTER_LAYERS, RoutedCapacityExceeded,
     Trainer,
     bytes::{ByteBatch, ByteDocuments},
     hierarchy::HierarchyScratch,
@@ -20,7 +20,6 @@ use super::{
 };
 use crate::{AppResult, reference_validation, training::launch::TrainConfig};
 
-const OUTER_LAYERS: usize = 4;
 const RATIO: RatioObjective = RatioObjective {
     target: 4.0,
     weight: 0.03,
@@ -210,6 +209,7 @@ pub(in crate::training) fn run(
             snapshot["skip_loss_spike"] = json!(optimizer.skip_loss_spike);
             snapshot["skip_grad_norm_spike"] = json!(optimizer.skip_grad_norm_spike);
             snapshot["skip_non_finite"] = json!(optimizer.skip_non_finite);
+            snapshot["outer_kda_norm_max"] = scratch.outer.qk_norm_report(&trainer.runtime)?;
             serde_json::to_writer(&mut *file, &snapshot)?;
             writeln!(file)?;
             file.flush()?;

@@ -15,7 +15,11 @@ use rust_kernels_cuda::{
     residual::ResidualGradAccumulateArgs,
 };
 
+use serde_json::{Value, json};
+
 use crate::{AppResult, training::runtime::Runtime, upload::UploadedNvfp4};
+
+use super::OUTER_LAYERS;
 
 const HEAD_DIM: u32 = KDA_CHUNK_SIZE as u32;
 const PROJECTION_TILE: u32 = 128;
@@ -76,6 +80,20 @@ impl OuterScratch {
     pub(super) fn set_stride(&mut self, stride: u32) {
         self.shape.sequence = stride;
         self.shape.rows = self.shape.batch * stride;
+    }
+
+    pub(super) fn qk_norm_report(&self, runtime: &Runtime) -> AppResult<Value> {
+        let heads = self.shape.heads as usize;
+        let norms = self.qk_norm_max.to_host_vec(&runtime.stream)?;
+        let layers: Vec<_> = norms
+            .chunks_exact(2 * heads)
+            .map(|layer| {
+                let (q, k) = layer.split_at(heads);
+                json!({"query_norm_max": q, "key_norm_max": k})
+            })
+            .collect();
+        let (encoder, decoder) = layers.split_at(OUTER_LAYERS);
+        Ok(json!({"encoder": encoder, "decoder": decoder}))
     }
 
     #[cfg(test)]
@@ -149,7 +167,7 @@ impl OuterScratch {
             d_qkv: DeviceBuffer::zeroed(stream, qkv_values)?,
             row_amax: DeviceBuffer::zeroed(stream, rows as usize)?,
             log_sum_exp: DeviceBuffer::zeroed(stream, attention_rows)?,
-            qk_norm_max: DeviceBuffer::zeroed(stream, (2 * heads) as usize)?,
+            qk_norm_max: DeviceBuffer::zeroed(stream, 4 * heads as usize * OUTER_LAYERS)?,
             unused_qk_scale_grad: DeviceBuffer::zeroed(stream, heads as usize)?,
         })
     }
@@ -292,10 +310,13 @@ impl OuterTape<'_> {
         attention: &mut AttentionCoreScratchBuffers,
         gradient: &DeviceBuffer<f32>,
         adjoints: OuterBlockGradients<'_>,
-        sign_seed: u32,
-        scale_seed: u32,
+        kda_layer: usize,
+        [sign_seed, scale_seed]: [u32; 2],
     ) -> AppResult<DeviceBuffer<f32>> {
         let shape = self.shape;
+        if kda_layer >= 2 * OUTER_LAYERS {
+            return Err("H-Net outer KDA layer exceeds its norm scratch capacity".into());
+        }
         let features = (shape.rows * shape.width) as usize;
         if scratch.shape != shape || gradient.len() != features {
             return Err("H-Net outer gradient does not match the forward block shape".into());
@@ -366,7 +387,7 @@ impl OuterTape<'_> {
                     attention_window: shape.sequence,
                     partial_key_offset: false,
                     selective_attention: false,
-                    qk_norm_offset: 0,
+                    qk_norm_offset: kda_layer as u32 * 2 * shape.heads,
                     backward_mask_seed: 0,
                     backward_tile_budget: 0.0,
                 })?;

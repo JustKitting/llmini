@@ -183,9 +183,19 @@ fn outer_hnet_block_is_causal_and_preserves_recurrent_adjoint() -> AppResult {
         &mut attention,
         &gradient,
         adjoint.view(),
-        17,
-        19,
+        super::OUTER_LAYERS,
+        [17, 19],
     )?;
+    let norms = scratch.qk_norm_report(&runtime)?;
+    let head_count = WIDTH / gpt2_nvfp4::KDA_CHUNK_SIZE;
+    for projection in ["query_norm_max", "key_norm_max"] {
+        let values = norms["decoder"][0][projection].as_array().unwrap();
+        assert_eq!(values.len(), head_count);
+        assert!(values.iter().all(|value| value.as_f64().unwrap() > 0.0));
+        let untouched = norms["encoder"][0][projection].as_array().unwrap();
+        assert_eq!(untouched.len(), head_count);
+        assert!(untouched.iter().all(|value| value.as_f64() == Some(0.0)));
+    }
     scratch.assert_qkv_pack_matches_rescan(&runtime, [18, 20])?;
     let d_input = d_input.to_host_vec(stream)?;
     assert!(d_input.iter().all(|value| value.is_finite()));
