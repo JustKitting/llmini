@@ -82,7 +82,7 @@ impl StageProjectionScratch {
         Ok(Self {
             rows,
             width,
-            descriptors: TmaNvfp4DeviceScaleDescriptors::new(stream)?,
+            descriptors: TmaNvfp4DeviceScaleDescriptors::for_transient_operands(stream)?,
             row_amax: DeviceBuffer::zeroed(stream, rows as usize)?,
         })
     }

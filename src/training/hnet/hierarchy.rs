@@ -167,7 +167,7 @@ impl HierarchyScratch {
             norms: runtime.hnet_rms_norm_module()?,
             byte: ByteReadoutScratch {
                 byte_head: runtime.hnet_byte_head_module()?,
-                byte_descriptors: TmaNvfp4DeviceScaleDescriptors::new(stream)?,
+                byte_descriptors: TmaNvfp4DeviceScaleDescriptors::for_transient_operands(stream)?,
                 byte_backward: LinearBackwardMsEdenScratchBuffers::new(
                     stream,
                     rows as usize,

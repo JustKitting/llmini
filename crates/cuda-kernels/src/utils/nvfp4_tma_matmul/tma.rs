@@ -9,6 +9,7 @@ use super::cute::{Sm120ScaleLayout, TmaSwizzle, U4SmemLayout};
 const TMA_DESCRIPTOR_WORDS: usize = 16;
 const TMA_DESCRIPTOR_COUNT: usize = 6;
 const TMA_DESCRIPTOR_CACHE_CHUNK_ENTRIES: usize = 64;
+const TRANSIENT_DESCRIPTOR_ENTRIES: usize = 8 * TMA_DESCRIPTOR_CACHE_CHUNK_ENTRIES;
 type TmaDescriptorWords = [u64; TMA_DESCRIPTOR_WORDS];
 type PackedTmaDescriptors = [TmaDescriptorWords; TMA_DESCRIPTOR_COUNT];
 
@@ -49,6 +50,7 @@ pub struct TmaNvfp4DeviceScaleDescriptors {
     entries: Vec<CachedTmaDescriptors>,
     chunks: Vec<DeviceBuffer<PackedTmaDescriptors>>,
     active: Option<usize>,
+    transient_operands: bool,
 }
 
 impl TmaNvfp4DeviceScaleDescriptors {
@@ -58,7 +60,16 @@ impl TmaNvfp4DeviceScaleDescriptors {
             entries: Vec::new(),
             chunks: vec![allocate_descriptor_chunk(stream)?],
             active: None,
+            transient_operands: false,
         })
+    }
+
+    /// Use for projections whose operand addresses change when each batch's
+    /// packed buffers are allocated. Keep ordinary cache hits until recycling.
+    pub fn for_transient_operands(stream: &CudaStream) -> Result<Self, DriverError> {
+        let mut descriptors = Self::new(stream)?;
+        descriptors.transient_operands = true;
+        Ok(descriptors)
     }
 
     pub(super) fn activate(&mut self, key: TmaNvfp4DeviceScaleDescriptorKey) -> bool {
@@ -76,6 +87,15 @@ impl TmaNvfp4DeviceScaleDescriptors {
         descriptors: PackedTmaDescriptors,
     ) -> Result<(), DriverError> {
         debug_assert!(!self.indices.contains_key(&key));
+
+        if self.transient_operands && self.entries.len() == TRANSIENT_DESCRIPTOR_ENTRIES {
+            // Earlier kernels can still be reading a cached device map, and
+            // its async upload can still need the retained host allocation.
+            self.chunks[0].context().synchronize()?;
+            self.indices.clear();
+            self.entries.clear();
+            self.active = None;
+        }
 
         let index = self.entries.len();
         let chunk_index = index / TMA_DESCRIPTOR_CACHE_CHUNK_ENTRIES;
@@ -155,6 +175,66 @@ fn allocate_descriptor_chunk(
             stream.context().clone(),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires CUDA device memory and asynchronous copies"]
+    fn transient_cache_recycles_without_overwriting_queued_descriptor_reads()
+    -> Result<(), DriverError> {
+        let context = cuda_core::CudaContext::new(0)?;
+        let stream = context.default_stream();
+        let mut cache = TmaNvfp4DeviceScaleDescriptors::for_transient_operands(&stream)?;
+        let key = |index| TmaNvfp4DeviceScaleDescriptorKey::new([index, 0, 0, 0], 128, 128, 128);
+        let before = DeviceBuffer::<u64>::zeroed(&stream, TMA_DESCRIPTOR_WORDS)?;
+        let after = DeviceBuffer::<u64>::zeroed(&stream, TMA_DESCRIPTOR_WORDS)?;
+        for index in 0..TRANSIENT_DESCRIPTOR_ENTRIES as u64 {
+            cache.insert(
+                &stream,
+                key(index),
+                [[index + 1; TMA_DESCRIPTOR_WORDS]; TMA_DESCRIPTOR_COUNT],
+            )?;
+        }
+        let chunk_count = cache.chunks.len();
+        assert!(cache.activate(key(0)));
+        let old_pointer = cache.a_deviceptr();
+        let reader = stream.fork()?;
+        unsafe {
+            memory::memcpy_dtod_async(
+                before.cu_deviceptr(),
+                old_pointer,
+                before.num_bytes(),
+                reader.cu_stream(),
+            )?;
+        }
+        let next_index = TRANSIENT_DESCRIPTOR_ENTRIES as u64;
+        cache.insert(
+            &stream,
+            key(next_index),
+            [[next_index; TMA_DESCRIPTOR_WORDS]; TMA_DESCRIPTOR_COUNT],
+        )?;
+        assert_eq!(cache.chunks.len(), chunk_count);
+        assert!(!cache.activate(key(0)));
+        assert!(cache.activate(key(next_index)));
+        assert_eq!(cache.a_deviceptr(), old_pointer);
+        unsafe {
+            memory::memcpy_dtod_async(
+                after.cu_deviceptr(),
+                cache.a_deviceptr(),
+                after.num_bytes(),
+                stream.cu_stream(),
+            )?;
+        }
+        assert_eq!(before.to_host_vec(&stream)?, [1; TMA_DESCRIPTOR_WORDS]);
+        assert_eq!(
+            after.to_host_vec(&stream)?,
+            [next_index; TMA_DESCRIPTOR_WORDS]
+        );
+        Ok(())
+    }
 }
 
 pub fn encode_u4_tiled_layout<L: U4SmemLayout>(

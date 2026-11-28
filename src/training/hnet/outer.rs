@@ -129,7 +129,7 @@ impl OuterScratch {
                 heads,
                 qkv,
             },
-            projection: TmaNvfp4DeviceScaleDescriptors::new(stream)?,
+            projection: TmaNvfp4DeviceScaleDescriptors::for_transient_operands(stream)?,
             qkv_backward: LinearBackwardMsEdenScratchBuffers::new(
                 stream,
                 rows as usize,
