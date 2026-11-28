@@ -84,9 +84,10 @@ impl FrameModule {
         }
         self.cholesky.orthonormalize(stream, factors, frames, scratch, shape)?;
         if batch == 1 && rank > WARPS as u32 {
+            let warps_per_block = if vector_len >= 4096 { 1 } else { 2 };
             return self.kernels.echelon_householder_cooperative_kernel(
                 stream,
-                grid_x_config(rank.div_ceil(WARPS as u32), THREADS),
+                grid_x_config(rank.div_ceil(warps_per_block), THREADS),
                 factors,
                 frames,
                 scratch.valid(),
@@ -220,8 +221,11 @@ mod kernels {
             return;
         }
         let (tid, lane, warp) = thread_lane_warp();
-        let worker_warp = worker * WARPS as u32 + warp;
-        let stride_warps = workers as usize * WARPS;
+        // Use the full block to build the reflector, but spread its
+        // bandwidth-bound applications across more multiprocessors.
+        let reflector_warps = if COOPERATIVE { rank.div_ceil(workers) } else { WARPS as u32 };
+        let worker_warp = worker * reflector_warps + warp;
+        let stride_warps = (workers * reflector_warps) as usize;
         let elements = rank * vector_len;
         let base = (batch * elements) as usize;
         let factors = unsafe { factors.as_mut_ptr().add(base) };
@@ -263,7 +267,7 @@ mod kernels {
             }
             synchronize::<COOPERATIVE>();
             let tau = unsafe { *reflector.add(k as usize) };
-            if tau != 0.0 {
+            if tau != 0.0 && warp < reflector_warps {
                 for j in (k + 1 + worker_warp..rank).step_by(stride_warps) {
                     let column = unsafe { factors.add((j * vector_len) as usize) };
                     unsafe { apply_reflector(reflector, column, k, vector_len, lane, tau) };
@@ -283,7 +287,7 @@ mod kernels {
         for k in (0..rank).rev() {
             let reflector = unsafe { factors.add((k * vector_len) as usize) };
             let tau = unsafe { *reflector.add(k as usize) };
-            if tau != 0.0 {
+            if tau != 0.0 && warp < reflector_warps {
                 for j in (k + worker_warp..rank).step_by(stride_warps) {
                     let column = unsafe { frames.add((j * vector_len) as usize) };
                     unsafe { apply_reflector(reflector, column, k, vector_len, lane, tau) };
