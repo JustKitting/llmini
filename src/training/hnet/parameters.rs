@@ -19,6 +19,7 @@ use super::{
 use crate::{
     AppResult,
     training::{
+        learning_rate::{warmup_multiplier, warmup_steps},
         optimizer::OptimizerScratch,
         optimizer_apply::{WeightUpdateResult, adam_debug_config},
         runtime::Runtime,
@@ -45,7 +46,13 @@ struct Parameter {
     state: CompactAdamState,
     gradient: DeviceBuffer<f32>,
     decay: bool,
-    lr_multiplier: f32,
+    adam_group: AdamGroup,
+}
+
+#[derive(Clone, Copy)]
+enum AdamGroup {
+    Outer,
+    Backbone,
 }
 
 struct OuterBlock {
@@ -57,6 +64,8 @@ struct OuterBlock {
 
 pub(super) struct Parameters {
     optimizer: CompactAdamModule,
+    outer_lr_multiplier: f32,
+    outer_adam_lr: Option<f32>,
     encoder: Vec<OuterBlock>,
     decoder: Vec<OuterBlock>,
     encoder_norm: Parameter,
@@ -151,7 +160,13 @@ impl Parameters {
         Ok(())
     }
 
-    pub fn new(trainer: &mut Trainer, layers: usize, ratio: f32, seed: u64) -> AppResult<Self> {
+    pub fn new(
+        trainer: &mut Trainer,
+        layers: usize,
+        ratio: f32,
+        seed: u64,
+        outer_adam_lr: Option<f32>,
+    ) -> AppResult<Self> {
         if layers == 0 || !ratio.is_finite() || ratio <= 1.0 {
             return Err(
                 "the H-Net encoder and decoder need layers and a compression ratio above one"
@@ -164,14 +179,14 @@ impl Parameters {
         let width = OUTER_WIDTH;
         let added = added_width()?;
         let packed_qkv = packed_qkv_width();
-        let outer_lr = (ratio * GPT2_N_EMBD as f32 / width as f32).sqrt();
+        let outer_lr_multiplier = (ratio * GPT2_N_EMBD as f32 / width as f32).sqrt();
         let mut rng = Gpt2Rng::new(seed);
         let mut initialize = |name: String,
                               rows: usize,
                               cols: usize,
                               values: &[f32],
                               decay: bool,
-                              lr_multiplier: f32| {
+                              adam_group: AdamGroup| {
             let len = rows * cols;
             let scales = csf::encode_host(&vec![0; len / 16], rows, cols);
             let mut tensor =
@@ -191,7 +206,7 @@ impl Parameters {
                 state,
                 gradient: DeviceBuffer::zeroed(stream, len)?,
                 decay,
-                lr_multiplier,
+                adam_group,
             })
         };
         let mut build_stack = |prefix: &str| -> AppResult<Vec<OuterBlock>> {
@@ -209,7 +224,7 @@ impl Parameters {
                         width,
                         &qkv,
                         true,
-                        outer_lr,
+                        AdamGroup::Outer,
                     )?,
                     output: initialize(
                         format!("{name}.output"),
@@ -217,7 +232,7 @@ impl Parameters {
                         width,
                         &normal(&mut rng, width * width, residual_std),
                         true,
-                        outer_lr,
+                        AdamGroup::Outer,
                     )?,
                     norm_scale: initialize(
                         format!("{name}.norm_scale"),
@@ -225,7 +240,7 @@ impl Parameters {
                         width,
                         &vec![1.0; width],
                         false,
-                        outer_lr,
+                        AdamGroup::Outer,
                     )?,
                     norm_bias: initialize(
                         format!("{name}.norm_bias"),
@@ -233,7 +248,7 @@ impl Parameters {
                         width,
                         &vec![0.0; width],
                         false,
-                        outer_lr,
+                        AdamGroup::Outer,
                     )?,
                 });
             }
@@ -247,7 +262,7 @@ impl Parameters {
             width,
             &vec![1.0; width],
             false,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let backbone_norm = initialize(
             "hnet.backbone.rms_scale".into(),
@@ -255,7 +270,7 @@ impl Parameters {
             GPT2_N_EMBD,
             &vec![1.0; GPT2_N_EMBD],
             false,
-            1.0,
+            AdamGroup::Backbone,
         )?;
         let decoder_norm = initialize(
             "hnet.decoder.rms_scale".into(),
@@ -263,7 +278,7 @@ impl Parameters {
             width,
             &vec![1.0; width],
             false,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let vocabulary = (BYTE_BOS + 1) as usize;
         let classes = BYTE_LOGIT_STRIDE as usize;
@@ -279,7 +294,7 @@ impl Parameters {
             width,
             &normal(&mut rng, vocabulary * width, 0.02),
             false,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let readout = initialize(
             "hnet.byte_readout".into(),
@@ -287,7 +302,7 @@ impl Parameters {
             width,
             &output_weights,
             true,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let query = initialize(
             "hnet.router.query".into(),
@@ -295,7 +310,7 @@ impl Parameters {
             width,
             &identity,
             true,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let key = initialize(
             "hnet.router.key".into(),
@@ -303,7 +318,7 @@ impl Parameters {
             width,
             &identity,
             true,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let residual = initialize(
             "hnet.skip".into(),
@@ -311,7 +326,7 @@ impl Parameters {
             width,
             &vec![0.0; width * width],
             true,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let bias_bound = (width as f32).sqrt().recip();
         let residual_bias: Vec<_> = (0..width)
@@ -326,7 +341,7 @@ impl Parameters {
             width,
             &residual_bias,
             false,
-            outer_lr,
+            AdamGroup::Outer,
         )?;
         let padding = initialize(
             "hnet.width_padding".into(),
@@ -334,10 +349,12 @@ impl Parameters {
             added,
             &vec![0.0; added],
             false,
-            1.0,
+            AdamGroup::Backbone,
         )?;
         let parameters = Self {
             optimizer,
+            outer_lr_multiplier,
+            outer_adam_lr,
             encoder,
             decoder,
             encoder_norm,
@@ -494,6 +511,12 @@ impl Parameters {
         Ok(())
     }
 
+    pub fn outer_adam_peak_lr(&self) -> f32 {
+        self.outer_adam_lr.unwrap_or_else(|| {
+            adam_debug_config(warmup_steps()).learning_rate * self.outer_lr_multiplier
+        })
+    }
+
     pub fn update(
         &mut self,
         runtime: &Runtime,
@@ -505,6 +528,10 @@ impl Parameters {
             return Ok(());
         }
         let adam = adam_debug_config(step);
+        let outer_lr = self.outer_adam_lr.map_or_else(
+            || adam.learning_rate * self.outer_lr_multiplier,
+            |peak| peak * warmup_multiplier(step),
+        );
         for parameter in self
             .encoder
             .iter_mut()
@@ -528,7 +555,10 @@ impl Parameters {
                 &mut parameter.state,
                 &parameter.gradient,
                 CompactAdamStep {
-                    learning_rate: adam.learning_rate * parameter.lr_multiplier,
+                    learning_rate: match parameter.adam_group {
+                        AdamGroup::Outer => outer_lr,
+                        AdamGroup::Backbone => adam.learning_rate,
+                    },
                     weight_decay: if parameter.decay {
                         adam.weight_decay
                     } else {

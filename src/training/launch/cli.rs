@@ -37,6 +37,10 @@ pub(super) struct TrainArgs {
     #[arg(long, requires = "hnet_training_bytes")]
     pub(super) hnet_ratio_loss_weight: Option<f32>,
 
+    /// Peak Adam learning rate for H-Net's byte-resolution parameters.
+    #[arg(long, requires = "hnet_training_bytes")]
+    pub(super) hnet_outer_adam_lr: Option<f32>,
+
     /// Score the full framed byte holdout with the averaged H-Net parameters.
     #[arg(long, requires = "hnet_action")]
     pub(super) hnet_holdout_bytes: Option<PathBuf>,

@@ -49,6 +49,7 @@ pub(crate) fn launch_from_args() -> AppResult {
             output.dir(),
             config,
             args.hnet_ratio_loss_weight,
+            args.hnet_outer_adam_lr,
         );
     }
     if let Some(checkpoint) = args.inspect_feedback_depths.as_deref() {

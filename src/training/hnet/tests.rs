@@ -396,7 +396,7 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
     assert!(trainer.buffers.backward.dlogits.is_empty());
     assert!(trainer.buffers.next_latent.is_none());
     let stream = trainer.runtime.stream.clone();
-    let mut parameters = Parameters::new(&mut trainer, 1, 4.0, 92)?;
+    let mut parameters = Parameters::new(&mut trainer, 1, 4.0, 92, None)?;
     let mut scratch = HierarchyScratch::new(&trainer.runtime, 2, 128, OUTER_WIDTH as u32)?;
     let before = trainer.buffers.optimizer_state.blocks[0]
         .ln_1

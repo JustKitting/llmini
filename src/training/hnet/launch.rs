@@ -62,6 +62,7 @@ pub(in crate::training) fn run(
     output: &Path,
     config: TrainConfig,
     ratio_loss_weight: Option<f32>,
+    outer_adam_lr: Option<f32>,
 ) -> AppResult {
     let ratio = RatioObjective {
         weight: ratio_loss_weight.unwrap_or(RATIO.weight),
@@ -69,6 +70,9 @@ pub(in crate::training) fn run(
     };
     if !ratio.weight.is_finite() || ratio.weight < 0.0 {
         return Err("H-Net ratio loss weight must be finite and nonnegative".into());
+    }
+    if outer_adam_lr.is_some_and(|lr| !lr.is_finite() || lr <= 0.0) {
+        return Err("H-Net outer Adam learning rate must be finite and positive".into());
     }
     if training.canonicalize()? == holdout.canonicalize()? {
         return Err("H-Net training and holdout must use separate byte documents".into());
@@ -88,13 +92,14 @@ pub(in crate::training) fn run(
         OUTER_LAYERS,
         ratio.target,
         config.seed ^ 0x485f_4e45,
+        outer_adam_lr,
     )?;
     let mut scratch =
         HierarchyScratch::new(&trainer.runtime, batch_size, stride, OUTER_WIDTH as u32)?;
     let mut rng = Gpt2Rng::new(config.seed ^ 0x5f4e_4554);
     println!("run_dir={}", output.display());
     println!(
-        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} ratio_loss_weight={} seed={} steps={}",
+        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} ratio_loss_weight={} outer_adam_lr={} seed={} steps={}",
         training.display(),
         holdout.display(),
         batch_size,
@@ -105,6 +110,7 @@ pub(in crate::training) fn run(
         OUTER_LAYERS,
         ratio.target,
         ratio.weight,
+        parameters.outer_adam_peak_lr(),
         config.seed,
         config.step_cap
     );
@@ -223,7 +229,8 @@ pub(in crate::training) fn run(
         "batch_size": batch_size, "context_bytes": stride, "routed_context": GPT2_SEQ_LEN,
         "encoder_layers": OUTER_LAYERS,
         "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": ratio.target,
-        "ratio_loss_weight": ratio.weight, "attempts": attempts, "completed_steps": updates,
+        "ratio_loss_weight": ratio.weight, "outer_adam_lr": parameters.outer_adam_peak_lr(),
+        "attempts": attempts, "completed_steps": updates,
         "trained_bytes": trained_bytes, "train_seconds": elapsed, "holdout": metrics,
         "outer_inputs": routing.outer_inputs, "routed_chunks": routing.routed_chunks,
         "backbone_rows": routing.backbone_rows, "training_routing": routing.report(),
