@@ -56,7 +56,15 @@ pub(in crate::training) fn run(
     holdout: &Path,
     output: &Path,
     config: TrainConfig,
+    ratio_loss_weight: Option<f32>,
 ) -> AppResult {
+    let ratio = RatioObjective {
+        weight: ratio_loss_weight.unwrap_or(RATIO.weight),
+        ..RATIO
+    };
+    if !ratio.weight.is_finite() || ratio.weight < 0.0 {
+        return Err("H-Net ratio loss weight must be finite and nonnegative".into());
+    }
     if training.canonicalize()? == holdout.canonicalize()? {
         return Err("H-Net training and holdout must use separate byte documents".into());
     }
@@ -73,7 +81,7 @@ pub(in crate::training) fn run(
     let mut parameters = Parameters::new(
         &mut trainer,
         OUTER_LAYERS,
-        RATIO.target,
+        ratio.target,
         config.seed ^ 0x485f_4e45,
     )?;
     let mut scratch =
@@ -81,7 +89,7 @@ pub(in crate::training) fn run(
     let mut rng = Gpt2Rng::new(config.seed ^ 0x5f4e_4554);
     println!("run_dir={}", output.display());
     println!(
-        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} seed={} steps={}",
+        "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} ratio_loss_weight={} seed={} steps={}",
         training.display(),
         holdout.display(),
         batch_size,
@@ -90,7 +98,8 @@ pub(in crate::training) fn run(
         OUTER_WIDTH,
         OUTER_LAYERS,
         OUTER_LAYERS,
-        RATIO.target,
+        ratio.target,
+        ratio.weight,
         config.seed,
         config.step_cap
     );
@@ -117,7 +126,7 @@ pub(in crate::training) fn run(
                 .ok_or("H-Net training file stopped supplying targets")?
         };
         let step = trainer
-            .train_hnet_step(&mut scratch, &mut parameters, &batch, RATIO, &mut rng)
+            .train_hnet_step(&mut scratch, &mut parameters, &batch, ratio, &mut rng)
             .map_err(|error| format!("H-Net attempt {}: {error}", index + 1))?;
         trainer.runtime.stream.synchronize()?;
         let step_time = start.elapsed().as_secs_f64();
@@ -181,8 +190,8 @@ pub(in crate::training) fn run(
         "training_documents": training, "holdout_documents": holdout, "seed": config.seed,
         "batch_size": batch_size, "context_bytes": stride, "routed_context": GPT2_SEQ_LEN,
         "encoder_layers": OUTER_LAYERS,
-        "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": RATIO.target,
-        "ratio_loss_weight": RATIO.weight, "attempts": attempts, "completed_steps": updates,
+        "decoder_layers": OUTER_LAYERS, "outer_width": OUTER_WIDTH, "target_ratio": ratio.target,
+        "ratio_loss_weight": ratio.weight, "attempts": attempts, "completed_steps": updates,
         "trained_bytes": trained_bytes, "train_seconds": elapsed, "holdout": metrics,
         "outer_inputs": routing.outer_inputs, "routed_chunks": routing.routed_chunks,
         "backbone_rows": routing.backbone_rows, "training_routing": routing.report(),

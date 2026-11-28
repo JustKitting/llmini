@@ -33,6 +33,10 @@ pub(super) struct TrainArgs {
     ])]
     pub(super) hnet_training_bytes: Option<PathBuf>,
 
+    /// Weight of the H-Net compression ratio loss. The default is 0.03.
+    #[arg(long, requires = "hnet_training_bytes")]
+    pub(super) hnet_ratio_loss_weight: Option<f32>,
+
     /// Score the full framed byte holdout with the averaged H-Net parameters.
     #[arg(long, requires = "hnet_action")]
     pub(super) hnet_holdout_bytes: Option<PathBuf>,

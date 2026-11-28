@@ -48,6 +48,7 @@ pub(crate) fn launch_from_args() -> AppResult {
                 .expect("clap requires the H-Net holdout"),
             output.dir(),
             config,
+            args.hnet_ratio_loss_weight,
         );
     }
     if let Some(checkpoint) = args.inspect_feedback_depths.as_deref() {
