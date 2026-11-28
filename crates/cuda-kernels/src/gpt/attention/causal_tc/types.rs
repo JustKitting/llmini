@@ -24,7 +24,10 @@ impl KdaSequenceRanges {
         sequence: u32,
         spans: &[[u32; 2]],
     ) -> Result<Self, DriverError> {
-        let rows = batch.checked_mul(sequence).filter(|&size| size > 0).ok_or(INVALID_RANGE)?;
+        let rows = batch
+            .checked_mul(sequence)
+            .filter(|&size| size > 0)
+            .ok_or(INVALID_RANGE)?;
         if !sequence.is_multiple_of(KDA_HEAD_DIM) {
             return Err(INVALID_RANGE);
         }
@@ -87,8 +90,10 @@ impl KdaSequenceRanges {
         if next != total_chunks {
             return Err(INVALID_RANGE);
         }
+        let chunks = DeviceBuffer::from_host(stream, ranges.as_flattened())?;
+        stream.synchronize()?;
         Ok(Self {
-            chunks: DeviceBuffer::from_host(stream, ranges.as_flattened())?,
+            chunks,
             batch,
             sequence,
         })

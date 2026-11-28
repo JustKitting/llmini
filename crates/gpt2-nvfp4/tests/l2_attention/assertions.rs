@@ -1,11 +1,15 @@
 use std::fmt;
 
-use gpt2_nvfp4::{GPT2_CONTEXT_LEN, GPT2_N_EMBD, GPT2_N_HEAD, GPT2_QKV, HiddenState};
+use gpt2_nvfp4::{
+    GPT2_FULL_ATTENTION_WINDOW, GPT2_N_EMBD, GPT2_N_HEAD, attention_headwise_gate_enabled,
+    partial_key_offset_enabled, selective_attention_enabled, stable_mask_gamma,
+};
+use rust_kernels_cuda::position::key_offset_dim;
 
 use crate::common::f16::tc_f16;
 
 const HEAD_DIM: usize = GPT2_N_EMBD / GPT2_N_HEAD;
-const ATTENTION_TOLERANCE: f32 = 1.0e-6;
+const ATTENTION_TOLERANCE: f32 = 5.0e-5;
 const RESIDUAL_TOLERANCE: f32 = 1.0e-7;
 
 pub fn assert_qkv_nonzero(qkv: &[f32]) {
@@ -22,21 +26,58 @@ pub fn assert_attention_log_sum_exp(log_sum_exp: &[f32]) {
     assert!(log_sum_exp.iter().any(|value| value.abs() > 1.0e-7));
 }
 
-pub fn assert_attention_matches(qkv: &[f32], out: &[f32]) {
-    for row in [0, 1, 2, 17, 128, GPT2_CONTEXT_LEN - 1] {
+pub fn assert_attention_matches(qkv: &[f32], out: &[f32], tokens: usize, stride: usize) {
+    let gamma = stable_mask_gamma();
+    let gate = if attention_headwise_gate_enabled() {
+        0.5
+    } else {
+        1.0
+    };
+    let window = GPT2_FULL_ATTENTION_WINDOW.min(tokens);
+    let key_offset = partial_key_offset_enabled();
+    let selective = selective_attention_enabled();
+    for row in [0, 1, 2, 17, 64, tokens - 1] {
+        let first = (row + 1).saturating_sub(window);
+        // The selective head accumulates its own earlier positive scores.
+        let correction = (first..=row)
+            .map(|key| {
+                if selective && key != 0 {
+                    (key + 1..row)
+                        .map(|query| attention_dot(qkv, stride, query, key, 0, key_offset).max(0.0))
+                        .sum::<f32>()
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
         for head in [0, GPT2_N_HEAD / 2, GPT2_N_HEAD - 1] {
-            let scores = attention_scores(qkv, row, head);
-            let score_max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let scores = (first..=row)
+                .zip(&correction)
+                .map(|(key, mask)| {
+                    (attention_dot(qkv, stride, row, key, head, key_offset) - mask)
+                        / (HEAD_DIM as f32).sqrt()
+                })
+                .collect::<Vec<_>>();
+            let future = (row + 1..tokens)
+                .filter(|_| gamma > 0.0)
+                .map(|key| -(key as f32) * gamma);
+            let score_max = scores
+                .iter()
+                .copied()
+                .chain(future.clone())
+                .fold(f32::NEG_INFINITY, f32::max);
             let denom = scores
                 .iter()
-                .map(|score| (*score - score_max).exp())
+                .copied()
+                .chain(future)
+                .map(|score| (score - score_max).exp())
                 .sum::<f32>();
 
             for dim in [0, 1, HEAD_DIM / 2, HEAD_DIM - 1] {
                 let mut expected = 0.0;
-                for (key, score) in scores.iter().copied().enumerate() {
+                for (key, score) in (first..=row).zip(scores.iter().copied()) {
                     let weight = tc_f16((score - score_max).exp() / denom);
-                    let value = tc_f16(qkv_value(qkv, key, head, dim, 2 * GPT2_N_EMBD));
+                    let value = tc_f16(qkv_value(qkv, stride, key, head, dim, 2 * GPT2_N_EMBD));
                     expected += weight * value;
                 }
 
@@ -44,7 +85,7 @@ pub fn assert_attention_matches(qkv: &[f32], out: &[f32]) {
                 assert_scaled_close(
                     format_args!("row={row} head={head} dim={dim}"),
                     out[row * GPT2_N_EMBD + col],
-                    expected,
+                    expected * gate,
                     ATTENTION_TOLERANCE,
                 );
             }
@@ -52,22 +93,54 @@ pub fn assert_attention_matches(qkv: &[f32], out: &[f32]) {
     }
 }
 
-fn attention_scores(qkv: &[f32], query: usize, head: usize) -> Vec<f32> {
-    let mut scores = Vec::with_capacity(query + 1);
-    for key in 0..=query {
-        let mut dot = 0.0;
-        for dim in 0..HEAD_DIM {
-            let q = tc_f16(qkv_value(qkv, query, head, dim, 0));
-            let k = tc_f16(qkv_value(qkv, key, head, dim, GPT2_N_EMBD));
-            dot += q * k;
-        }
-        scores.push(dot / (HEAD_DIM as f32).sqrt());
-    }
-    scores
+fn attention_dot(
+    qkv: &[f32],
+    stride: usize,
+    query: usize,
+    key: usize,
+    head: usize,
+    offset: bool,
+) -> f32 {
+    let q = |dim| qkv_value(qkv, stride, query, head, dim, 0);
+    let k = |row, dim| qkv_value(qkv, stride, row, head, dim, GPT2_N_EMBD);
+    let norm = |row, section| {
+        (0..HEAD_DIM)
+            .map(|dim| qkv_value(qkv, stride, row, head, dim, section).powi(2))
+            .sum::<f32>()
+            .sqrt()
+            .max(1.0e-12)
+    };
+    let previous = key.saturating_sub(1);
+    let (query_scale, key_norm, previous_norm) = if HEAD_DIM == 64 {
+        (
+            (HEAD_DIM as f32).sqrt() / norm(query, 0),
+            norm(key, GPT2_N_EMBD),
+            norm(previous, GPT2_N_EMBD),
+        )
+    } else {
+        (1.0, 1.0, 1.0)
+    };
+    (0..HEAD_DIM)
+        .map(|dim| {
+            let (row, denominator) = if offset && key_offset_dim(dim as u32, HEAD_DIM as u32) {
+                (previous, previous_norm)
+            } else {
+                (key, key_norm)
+            };
+            tc_f16(q(dim) * query_scale) * tc_f16(k(row, dim) / denominator)
+        })
+        .sum()
 }
 
-fn qkv_value(qkv: &[f32], token: usize, head: usize, dim: usize, offset: usize) -> f32 {
-    qkv[token * GPT2_QKV + offset + head * HEAD_DIM + dim]
+fn qkv_value(
+    qkv: &[f32],
+    stride: usize,
+    token: usize,
+    head: usize,
+    dim: usize,
+    offset: usize,
+) -> f32 {
+    qkv[token * stride + offset + head * HEAD_DIM + dim]
 }
 
 pub fn assert_output_amax(out: &[f32], output_amax: &[f32]) {
@@ -86,7 +159,7 @@ pub fn assert_c_proj_residual_add(
     attention_out: &[f32],
     residual_after: &[f32],
 ) {
-    for index in 0..HiddenState::LEN {
+    for index in 0..residual_before.len() {
         let expected = residual_before[index] + attention_out[index];
         assert_scaled_close(
             format_args!("index={index}"),

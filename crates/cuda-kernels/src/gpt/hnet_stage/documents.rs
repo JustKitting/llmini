@@ -27,11 +27,14 @@ impl HnetDocumentSpans {
         {
             return Err(DriverError(1));
         }
+        let positions = DocumentPositions::from_spans(stream, batch, stride, spans)?;
+        let device_spans = DeviceBuffer::from_host(stream, spans.as_flattened())?;
+        stream.synchronize()?;
         Ok(Self {
             batch,
             stride,
-            positions: DocumentPositions::from_spans(stream, batch, stride, spans)?,
-            device_spans: DeviceBuffer::from_host(stream, spans.as_flattened())?,
+            positions,
+            device_spans,
             spans: spans.to_vec(),
         })
     }

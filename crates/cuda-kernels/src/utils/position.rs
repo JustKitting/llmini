@@ -42,10 +42,9 @@ impl DocumentPositions {
                 *row = [position as u32, end - start];
             }
         }
-        Ok(Self {
-            rows: DeviceBuffer::from_host(stream, layout.as_flattened())?,
-            stride,
-        })
+        let rows = DeviceBuffer::from_host(stream, layout.as_flattened())?;
+        stream.synchronize()?;
+        Ok(Self { rows, stride })
     }
 
     pub(crate) fn bind(

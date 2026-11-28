@@ -8,7 +8,7 @@ use gpt2_nvfp4::{
 };
 use rust_kernels_cuda::attention::{AttentionModule, CausalAttentionBackwardTcArgs};
 use rust_kernels_cuda::f16_tc_matmul::F16TcMatmulModule;
-use rust_kernels_cuda::nvfp4::Nvfp4RowwiseDeviceTensor;
+use rust_kernels_cuda::nvfp4::{Nvfp4DeviceTensor, Nvfp4RowwiseDeviceTensor};
 
 mod common;
 #[path = "attention_core_backward/data.rs"]
@@ -51,8 +51,9 @@ fn causal_attention_backward_wrapper_matches_direct_kernel() -> Result<(), Box<d
         DeviceBuffer::<f32>::zeroed(&stream, QkvActivation::LEN.div_ceil(32))?;
     let mut direct_d_qkv_chunk_amax =
         DeviceBuffer::<f32>::zeroed(&stream, QkvActivation::LEN.div_ceil(32))?;
-    let mut wrapper_scratch = AttentionCoreScratchBuffers::new(&stream)?;
-    let mut direct_scratch = AttentionCoreScratchBuffers::new(&stream)?;
+    let mut scratch = AttentionCoreScratchBuffers::new_with_windowed_attention(&stream, true)?;
+    let qk_scale = Nvfp4DeviceTensor::new(&dummy_bytes, &dummy_scales, &dummy_global_scales);
+    let mut d_qk_scale = DeviceBuffer::zeroed(&stream, 16)?;
 
     let wrapper_chunk_count = gpt2_causal_attention_backward(AttentionCoreBackwardArgs {
         documents: None,
@@ -64,47 +65,57 @@ fn causal_attention_backward_wrapper_matches_direct_kernel() -> Result<(), Box<d
         tc_module: &tc_module,
         saved,
         d_attention_out: &d_out,
+        qk_scale,
         d_qkv: &mut wrapper_d_qkv,
         d_qkv_chunk_amax: &mut wrapper_d_qkv_chunk_amax,
-        scratch: wrapper_scratch.args(),
+        d_qk_scale: &mut d_qk_scale,
+        accumulate_value_grad: false,
+        scratch: scratch.args(),
         backward_mask_seed: 0,
     })?
     .expect("KDA backward must return producer amax chunks");
 
-    let direct_core = direct_scratch.args();
-    let direct_chunk_count =
-        module.kda_attention_backward_tc_detached_chunk_state(CausalAttentionBackwardTcArgs {
-            reuse_forward_probs: false,
-            forward_probs_f16: None,
-            stream: &stream,
-            tc_module: &tc_module,
-            qkv: &qkv,
-            attention_out: &attention_out,
-            kda_v_new: None,
-            kda_akk_inv: None,
-            kda_w: None,
-            kda_aqk: None,
-            d_out: &d_out,
-            log_sum_exp: &log_sum_exp,
-            softmax_d: direct_core.softmax_d,
-            qk_norm_max: direct_core.qk_norm_max,
-            d_qkv: &mut direct_d_qkv,
-            d_qkv_chunk_amax: &mut direct_d_qkv_chunk_amax,
-            scratch: direct_core.tc,
-            row_count: GPT2_TOKEN_ROWS as u32,
-            seq_len: GPT2_SEQ_LEN as u32,
-            batch_size: GPT2_BATCH_SIZE as u32,
-            embedding_dim: GPT2_N_EMBD as u32,
-            qkv_dim: GPT2_QKV as u32,
-            head_count: GPT2_N_HEAD as u32,
-            head_dim: (GPT2_N_EMBD / GPT2_N_HEAD) as u32,
-            attention_window: GPT2_SEQ_LEN as u32,
-            partial_key_offset: false,
-            selective_attention: false,
-            qk_norm_offset: 0,
-            backward_mask_seed: 0,
-            backward_tile_budget: 0.0,
-        })?;
+    let direct_core = scratch.args();
+    let args = CausalAttentionBackwardTcArgs {
+        reuse_forward_probs: false,
+        forward_probs_f16: None,
+        stream: &stream,
+        tc_module: &tc_module,
+        qkv: &qkv,
+        attention_out: &attention_out,
+        kda_v_new: None,
+        kda_akk_inv: None,
+        kda_w: None,
+        kda_aqk: None,
+        d_out: &d_out,
+        qk_scale,
+        log_sum_exp: &log_sum_exp,
+        softmax_d: direct_core.softmax_d,
+        qk_norm_max: direct_core.qk_norm_max,
+        d_qkv: &mut direct_d_qkv,
+        d_qkv_chunk_amax: &mut direct_d_qkv_chunk_amax,
+        d_qk_scale: &mut d_qk_scale,
+        accumulate_value_grad: false,
+        scratch: direct_core.tc,
+        row_count: GPT2_TOKEN_ROWS as u32,
+        seq_len: GPT2_SEQ_LEN as u32,
+        batch_size: GPT2_BATCH_SIZE as u32,
+        embedding_dim: GPT2_N_EMBD as u32,
+        qkv_dim: GPT2_QKV as u32,
+        head_count: GPT2_N_HEAD as u32,
+        head_dim: (GPT2_N_EMBD / GPT2_N_HEAD) as u32,
+        attention_window: GPT2_SEQ_LEN as u32,
+        partial_key_offset: false,
+        selective_attention: false,
+        qk_norm_offset: 0,
+        backward_mask_seed: 0,
+        backward_tile_budget: 0.0,
+    };
+    let direct_chunk_count = if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD {
+        module.kda_attention_backward_tc(args)?
+    } else {
+        module.kda_attention_backward_tc_detached_chunk_state(args)?
+    };
 
     let wrapper = wrapper_d_qkv.to_host_vec(&stream)?;
     let direct = direct_d_qkv.to_host_vec(&stream)?;

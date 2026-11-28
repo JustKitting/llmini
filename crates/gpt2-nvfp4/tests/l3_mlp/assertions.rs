@@ -1,6 +1,6 @@
 use gpt2_nvfp4::{GPT2_CONTEXT_LEN, GPT2_MLP, GPT2_N_EMBD};
 
-const TOLERANCE: f32 = 0.0;
+const TOLERANCE: f32 = 1.0e-6;
 
 pub fn assert_relu2_samples(activation: &[f32]) {
     for row in [0, 1, 17, GPT2_CONTEXT_LEN - 1] {

@@ -107,11 +107,20 @@ pub fn upload_nvfp4<S: Nvfp4Shape>(
     stream: &CudaStream,
     tensor: &Nvfp4Tensor<S>,
 ) -> TestResult<UploadedNvfp4> {
-    upload_nvfp4_parts(
+    upload_nvfp4_k(stream, tensor, S::COLS.max(128).next_power_of_two())
+}
+
+fn upload_nvfp4_k<S: Nvfp4Shape>(
+    stream: &CudaStream,
+    tensor: &Nvfp4Tensor<S>,
+    k: usize,
+) -> TestResult<UploadedNvfp4> {
+    upload_nvfp4_parts::<S>(
         stream,
         tensor.bytes.as_ref(),
         tensor.scales.as_ref(),
         tensor.global_scale,
+        k,
     )
 }
 
@@ -120,20 +129,31 @@ pub fn upload_nvfp4_bytes<S: Nvfp4Shape>(
     bytes: Vec<u8>,
 ) -> TestResult<UploadedNvfp4> {
     assert_eq!(bytes.len(), S::BYTE_LEN);
-    upload_nvfp4_parts(stream, &bytes, &vec![E4M3_ONE; S::SCALE_LEN], 1.0)
+    let k = if S::ROWS == 1 {
+        S::COLS.max(128).next_power_of_two()
+    } else {
+        S::ROWS
+    };
+    upload_nvfp4_parts::<S>(stream, &bytes, &vec![E4M3_ONE; S::SCALE_LEN], 1.0, k)
 }
 
-fn upload_nvfp4_parts(
+fn upload_nvfp4_parts<S: Nvfp4Shape>(
     stream: &CudaStream,
     bytes: &[u8],
     scales: &[u8],
     global_scale: f32,
+    k: usize,
 ) -> TestResult<UploadedNvfp4> {
-    Ok(UploadedNvfp4 {
+    let scales =
+        rust_kernels_cuda::nvfp4::csf::encode_host(scales, (S::ROWS * S::COLS).div_ceil(k), k);
+    let global = [global_scale];
+    let uploaded = UploadedNvfp4 {
         bytes: DeviceBuffer::from_host(stream, bytes)?,
-        scales: DeviceBuffer::from_host(stream, scales)?,
-        global_scale: DeviceBuffer::from_host(stream, &[global_scale])?,
-    })
+        scales: DeviceBuffer::from_host(stream, &scales)?,
+        global_scale: DeviceBuffer::from_host(stream, &global)?,
+    };
+    stream.synchronize()?;
+    Ok(uploaded)
 }
 
 pub fn upload_zero_nvfp4<S: Nvfp4Shape>(stream: &CudaStream) -> TestResult<UploadedNvfp4> {
