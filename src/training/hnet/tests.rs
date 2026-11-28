@@ -294,6 +294,15 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
         target: 4.0,
         weight: 0.03,
     };
+    // The reverse path materializes the schedule-free training weights.
+    // Compare both forwards with that same NVFP4 representation.
+    crate::training::schedule_free::materialize_backbone_training_weights(
+        &trainer.runtime,
+        &mut trainer.uploaded,
+        &mut trainer.buffers.optimizer,
+        &trainer.buffers.optimizer_state,
+        &trainer.buffers.backward,
+    )?;
     let padded = trainer.score_hnet_bytes(&mut scratch, &full, &byte_embedding, weights(), ratio)?;
     let compact = trainer.score_hnet_bytes(&mut scratch, &batch, &byte_embedding, weights(), ratio)?;
     assert_eq!(compact.routed_chunks, padded.routed_chunks);
@@ -374,10 +383,13 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
         assert!(values.iter().all(|value| value.is_finite()));
         assert!(values.iter().any(|value| *value != 0.0));
     }
-    assert_eq!(
-        trainer.score_hnet_bytes(&mut scratch, &full, &byte_embedding, weights(), ratio)?,
-        padded
-    );
+    let replayed = trainer.score_hnet_bytes(&mut scratch, &full, &byte_embedding, weights(), ratio)?;
+    assert_eq!(replayed.routed_chunks, padded.routed_chunks);
+    assert_eq!(replayed.backbone_rows, padded.backbone_rows);
+    assert_eq!(replayed.losses.len(), padded.losses.len());
+    for (index, (before, after)) in padded.losses.iter().zip(&replayed.losses).enumerate() {
+        assert_eq!(before.to_bits(), after.to_bits(), "byte target {index}");
+    }
     Ok(())
 }
 
