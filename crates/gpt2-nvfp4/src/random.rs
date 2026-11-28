@@ -8,6 +8,11 @@ impl Gpt2Rng {
         Self { state: seed }
     }
 
+    /// A seed that resumes this generator at its next draw.
+    pub const fn state(&self) -> u64 {
+        self.state
+    }
+
     pub fn next_u32(&mut self) -> u32 {
         self.next_u64() as u32
     }

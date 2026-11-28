@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Trainer,
-    bytes::ByteDocuments,
+    bytes::{ByteBatch, ByteDocuments},
     hierarchy::HierarchyScratch,
     parameters::{OUTER_WIDTH, Parameters, WeightViews},
     snapshot::{BACKBONE_FILE, OUTER_FILE, Snapshot},
@@ -141,6 +141,8 @@ pub(in crate::training) fn run(
                 .next_training_batch(batch_size, stride, alignment)?
                 .ok_or("H-Net training file stopped supplying targets")?
         };
+        let outer_rng_state = rng.state();
+        let backbone_rng_state = trainer.rng.state();
         let step = trainer
             .train_hnet_step(&mut scratch, &mut parameters, &batch, ratio, &mut rng)
             .map_err(|error| format!("H-Net attempt {}: {error}", index + 1))?;
@@ -197,6 +199,31 @@ pub(in crate::training) fn run(
             );
         }
         if stop_on_nonfinite && nonfinite {
+            let capture = capture_nonfinite(
+                &trainer,
+                &parameters,
+                output,
+                stride,
+                &batch,
+                json!({
+                    "attempt": attempts,
+                    "applied_updates": trainer.buffers.optimizer_state.step,
+                    "source": training,
+                    "trained_bytes": trained_bytes,
+                    "seed": config.seed,
+                    "outer_rng_state": outer_rng_state,
+                    "backbone_rng_state": backbone_rng_state,
+                    "ratio_target": ratio.target,
+                    "ratio_loss_weight": ratio.weight,
+                    "routed_context": GPT2_SEQ_LEN,
+                    "routed_stride": step.backbone_rows / batch_size,
+                    "weights_view": "represented_training",
+                }),
+            );
+            match capture {
+                Ok(()) => println!("hnet_nonfinite_capture={}", output.join("nonfinite").display()),
+                Err(error) => eprintln!("hnet_nonfinite_capture_failed attempt={attempts}: {error}"),
+            }
             return Err(format!("nonfinite H-Net training at attempted step {attempts}").into());
         }
         if config
@@ -211,12 +238,7 @@ pub(in crate::training) fn run(
     }
 
     materialize_averaged_weights(&mut trainer, &mut parameters)?;
-    let backbone = output.join("hnet-backbone.ckpt.partial");
-    let outer = output.join("hnet-outer.ckpt.partial");
-    trainer.save_model(&backbone)?;
-    parameters.save_weights(&trainer.runtime.stream, &outer, stride)?;
-    std::fs::rename(backbone, output.join(BACKBONE_FILE))?;
-    std::fs::rename(outer, output.join(OUTER_FILE))?;
+    save_hnet_checkpoint(&trainer, &parameters, output, stride)?;
     let updates = trainer.buffers.optimizer_state.step;
     println!("hnet_checkpoint_saved attempt={attempts} completed_steps={updates}");
 
@@ -244,6 +266,41 @@ pub(in crate::training) fn run(
 
 fn open(path: &Path) -> AppResult<ByteDocuments<BufReader<File>>> {
     Ok(ByteDocuments::new(BufReader::new(File::open(path)?))?)
+}
+
+fn capture_nonfinite(
+    trainer: &Trainer,
+    parameters: &Parameters,
+    output: &Path,
+    stride: u32,
+    batch: &ByteBatch,
+    mut metadata: serde_json::Value,
+) -> AppResult {
+    let staging = output.join("nonfinite.partial");
+    std::fs::create_dir(&staging)?;
+    save_hnet_checkpoint(trainer, parameters, &staging, stride)?;
+    metadata["batch"] = serde_json::to_value(batch)?;
+    let file = File::create_new(staging.join("batch.json"))?;
+    let mut json_output = std::io::BufWriter::new(file);
+    serde_json::to_writer(&mut json_output, &metadata)?;
+    json_output.flush()?;
+    std::fs::rename(staging, output.join("nonfinite"))?;
+    Ok(())
+}
+
+fn save_hnet_checkpoint(
+    trainer: &Trainer,
+    parameters: &Parameters,
+    output: &Path,
+    stride: u32,
+) -> AppResult {
+    let backbone = output.join("hnet-backbone.ckpt.partial");
+    let outer = output.join("hnet-outer.ckpt.partial");
+    trainer.save_model(&backbone)?;
+    parameters.save_weights(&trainer.runtime.stream, &outer, stride)?;
+    std::fs::rename(backbone, output.join(BACKBONE_FILE))?;
+    std::fs::rename(outer, output.join(OUTER_FILE))?;
+    Ok(())
 }
 
 fn score_holdout(
