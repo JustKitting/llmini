@@ -37,6 +37,7 @@ pub(super) fn forward_with_boundaries<'a>(
     boundary: &mut dyn FnMut(usize, bool, &mut HiddenStateDevice<'_>) -> Result<bool, DriverError>,
 ) -> Result<HiddenStateDevice<'a>, DriverError> {
     let Gpt2ForwardArgs {
+        documents,
         value_rms,
         value_projection_observer,
         mlp_paired,
@@ -90,6 +91,7 @@ pub(super) fn forward_with_boundaries<'a>(
         hook(block_index, &mut hidden)?;
         hidden = block.forward_with_boundaries(
             BlockForwardArgs {
+                documents,
                 value_rms,
                 value_projection_observer,
                 mlp_paired: &mut *mlp_paired,

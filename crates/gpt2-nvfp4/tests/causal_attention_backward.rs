@@ -55,6 +55,7 @@ fn causal_attention_backward_wrapper_matches_direct_kernel() -> Result<(), Box<d
     let mut direct_scratch = AttentionCoreScratchBuffers::new(&stream)?;
 
     let wrapper_chunk_count = gpt2_causal_attention_backward(AttentionCoreBackwardArgs {
+        documents: None,
         block_index: 0,
         use_full_attention: false,
         reuse_forward_probs: false,

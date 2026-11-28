@@ -29,6 +29,7 @@ pub fn backward_with_boundaries(
     ) -> Result<bool, DriverError>,
 ) -> Result<(), DriverError> {
     let Gpt2BackwardArgs {
+        documents,
         stream,
         modules,
         input,
@@ -99,6 +100,7 @@ pub fn backward_with_boundaries(
     let head_changed = boundary(crate::GPT2_N_LAYER * 2, true, d_embedding_residual)?;
     run_blocks(
         BlocksBackwardRun {
+            documents,
             stream,
             modules,
             saved,

@@ -1,12 +1,11 @@
 use cuda_core::DeviceBuffer;
-use gpt2_nvfp4::{
-    AttentionCoreScratchBuffers, GPT2_MLP_ROUTE_TILE, Gpt2Rng, RowwiseNvfp4Buffers,
-};
+use gpt2_nvfp4::{AttentionCoreScratchBuffers, GPT2_MLP_ROUTE_TILE, Gpt2Rng, RowwiseNvfp4Buffers};
 use rust_kernels_cuda::{
+    attention::KdaSequenceRanges,
     embedding::EmbeddingArgs,
     hnet_byte_head::{BYTE_BOS, BYTE_LOGIT_STRIDE, ByteHeadModule, ByteLossArgs, ByteProjection},
     hnet_rms_norm::{RmsForward, RmsNormModule, RmsShape, RmsTape},
-    hnet_stage::{HnetStage, RatioObjective, StageShape},
+    hnet_stage::{HnetDocumentSpans, HnetStage, RatioObjective, StagePlan, StageShape},
     linear_backward::{
         LinearBackwardInputTranspose, LinearBackwardMsEdenArgs, LinearBackwardMsEdenScratchBuffers,
         LinearBackwardWeightTranspose,
@@ -24,6 +23,7 @@ use super::{
 use crate::{AppResult, training::runtime::Runtime, upload::UploadedNvfp4};
 
 pub(super) struct HierarchyBatch<'a> {
+    pub packed: Option<&'a PackedOuter>,
     pub inputs: &'a DeviceBuffer<u32>,
     pub embeddings: &'a mut DeviceBuffer<f32>,
     pub valid_lengths: &'a DeviceBuffer<u32>,
@@ -32,6 +32,7 @@ pub(super) struct HierarchyBatch<'a> {
 }
 
 struct EmbeddedBatch {
+    packed: Option<PackedOuter>,
     inputs: DeviceBuffer<u32>,
     targets: DeviceBuffer<u32>,
     lengths: DeviceBuffer<u32>,
@@ -39,9 +40,15 @@ struct EmbeddedBatch {
     scored_targets: u32,
 }
 
+pub(super) struct PackedOuter {
+    documents: HnetDocumentSpans,
+    ranges: KdaSequenceRanges,
+}
+
 impl EmbeddedBatch {
     fn view(&mut self) -> HierarchyBatch<'_> {
         HierarchyBatch {
+            packed: self.packed.as_ref(),
             inputs: &self.inputs,
             embeddings: &mut self.embeddings,
             valid_lengths: &self.lengths,
@@ -143,7 +150,13 @@ impl HierarchyScratch {
         )
     }
 
-    pub fn new(runtime: &Runtime, batch: u32, stride: u32, width: u32, rms: bool) -> AppResult<Self> {
+    pub fn new(
+        runtime: &Runtime,
+        batch: u32,
+        stride: u32,
+        width: u32,
+        rms: bool,
+    ) -> AppResult<Self> {
         let shape = StageShape {
             batch,
             outer_stride: stride,
@@ -291,7 +304,13 @@ impl Trainer {
         let mut embedded = embed_byte_batch(&self.runtime, batch, shape, embedding)
             .map_err(|error| format!("byte embedding: {error}"))?;
         let adjoints = self.backward_hnet(
-            scratch, embedded.view(), embedding, weights, gradients, ratio, rng,
+            scratch,
+            embedded.view(),
+            embedding,
+            weights,
+            gradients,
+            ratio,
+            rng,
         )?;
         let mut lookup = DeviceBuffer::zeroed(&stream, embedding.len)?;
         self.runtime
@@ -325,18 +344,21 @@ impl Trainer {
             &mut embedded.embeddings,
             &embedded.lengths,
             &weights,
+            embedded.packed.as_ref(),
         )?;
         let stream = self.runtime.stream.clone();
         let stage = &scratch.stage;
-        let plan = stage.route(
+        let plan = route(
+            stage,
             &stream,
             &projections.query,
             &projections.key,
             &embedded.lengths,
             shape,
             ratio,
+            embedded.packed.as_ref(),
         )?;
-        let (inner, _) = self.forward_routed_features(
+        let (inner, _, _) = self.forward_routed_features(
             stage,
             &plan,
             &projections.encoded,
@@ -357,6 +379,7 @@ impl Trainer {
             &mut self.buffers.scratch.attention_core,
             weights.decoder,
             &mut decoder_input,
+            embedded.packed.as_ref(),
         )?;
         let (decoded, _) = normalize_outer(
             &scratch.norms,
@@ -411,45 +434,50 @@ impl Trainer {
             batch.embeddings,
             batch.valid_lengths,
             &weights,
+            batch.packed,
         )?;
         let stream = self.runtime.stream.clone();
         let stage = &scratch.stage;
-        let plan = stage.route(
+        let plan = route(
+            stage,
             &stream,
             &query,
             &key,
             batch.valid_lengths,
             scratch.shape,
             ratio,
+            batch.packed,
         )
         .map_err(|error| format!("chunk routing: {error}"))?;
         let backbone_rows = plan.batch() * plan.inner_stride();
         let routed_chunks = plan.routed_chunks();
-        let inner = self.forward_routed_backbone(
-            stage,
-            &plan,
-            &represented,
-            weights.width_padding,
-            &scratch.norms,
-            weights.backbone_norm.device(),
-        )
-        .map_err(|error| {
-            if error.is::<super::RoutedCapacityExceeded>() {
-                error
-            } else {
-                format!("routed backbone forward (stride {}): {error}", plan.inner_stride()).into()
-            }
-        })?;
+        let inner = self
+            .forward_routed_backbone(
+                stage,
+                &plan,
+                &represented,
+                weights.width_padding,
+                &scratch.norms,
+                weights.backbone_norm.device(),
+            )
+            .map_err(|error| {
+                if error.is::<super::RoutedCapacityExceeded>() {
+                    error
+                } else {
+                    format!(
+                        "routed backbone forward (stride {}): {error}",
+                        plan.inner_stride()
+                    )
+                    .into()
+                }
+            })?;
         drop(represented);
         let smoothed = stage
             .smooth_chunks(&plan, &inner.output)
             .map_err(|error| format!("chunk smoothing: {error}"))?;
-        let mut decoder_input = stage.decoder_input(
-            &smoothed,
-            &residual,
-            weights.stage.residual_bias.device(),
-        )
-        .map_err(|error| format!("decoder input: {error}"))?;
+        let mut decoder_input = stage
+            .decoder_input(&smoothed, &residual, weights.stage.residual_bias.device())
+            .map_err(|error| format!("decoder input: {error}"))?;
         drop(residual);
         let decoder = forward_stack(
             &inner.trainer.runtime,
@@ -457,6 +485,7 @@ impl Trainer {
             &mut inner.trainer.buffers.scratch.attention_core,
             weights.decoder,
             &mut decoder_input,
+            batch.packed,
         )
         .map_err(|error| format!("outer decoder: {error}"))?;
         let (decoded, decoder_normalization) = normalize_outer(
@@ -470,21 +499,22 @@ impl Trainer {
         .map_err(|error| format!("outer decoder normalization: {error}"))?;
         drop(decoder_input);
         // The decoder tape is independent of the byte loss and projection scratch.
-        let (byte_losses, d_readout, byte_readout) = scratch.byte.readout(
-            &inner.trainer.runtime,
-            &decoded,
-            &batch,
-            weights.byte_readout,
-            scratch.shape,
-            rng,
-        )
-        .map_err(|error| format!("byte readout backward: {error}"))?;
+        let (byte_losses, d_readout, byte_readout) = scratch
+            .byte
+            .readout(
+                &inner.trainer.runtime,
+                &decoded,
+                &batch,
+                weights.byte_readout,
+                scratch.shape,
+                rng,
+            )
+            .map_err(|error| format!("byte readout backward: {error}"))?;
         drop(decoded);
-        let (d_decoded, decoder_norm) =
-            scratch
-                .norms
-                .backward(&stream, decoder_normalization, &d_readout)
-                .map_err(|error| format!("outer decoder normalization backward: {error}"))?;
+        let (d_decoded, decoder_norm) = scratch
+            .norms
+            .backward(&stream, decoder_normalization, &d_readout)
+            .map_err(|error| format!("outer decoder normalization backward: {error}"))?;
         drop(d_readout);
         let mut d_skip = backward_stack(
             &inner.trainer.runtime,
@@ -495,6 +525,7 @@ impl Trainer {
             d_decoded,
             OUTER_LAYERS,
             rng,
+            batch.packed,
         )
         .map_err(|error| {
             format!(
@@ -508,30 +539,33 @@ impl Trainer {
             .backward(&smoothed, &d_skip)
             .map_err(|error| format!("chunk routing backward: {error}"))?;
         drop(smoothed);
-        let (inner_adjoint, backbone_norm) = inner
-            .backward(&route_adjoint.d_inner)
-            .map_err(|error| {
-                format!("routed backbone backward (stride {}): {error}", plan.inner_stride())
+        let (inner_adjoint, backbone_norm) =
+            inner.backward(&route_adjoint.d_inner).map_err(|error| {
+                format!(
+                    "routed backbone backward (stride {}): {error}",
+                    plan.inner_stride()
+                )
             })?;
         let mut d_encoded = stage.scatter(&plan, &inner_adjoint.d_features)?;
         let ratio_loss = plan.into_ratio_loss();
         drop(query);
         drop(key);
-        let stage = scratch.stage_projection.backward(
-            &self.runtime,
-            &mut scratch.outer,
-            tape,
-            &route_adjoint,
-            &d_skip,
-            &mut d_encoded,
-            [rng.next_u32(), rng.next_u32()],
-        )
-        .map_err(|error| format!("router projections backward: {error}"))?;
-        let (d_encoder, encoder_norm) =
-            scratch
-                .norms
-                .backward(&stream, encoder_normalization, &d_encoded)
-                .map_err(|error| format!("outer encoder normalization backward: {error}"))?;
+        let stage = scratch
+            .stage_projection
+            .backward(
+                &self.runtime,
+                &mut scratch.outer,
+                tape,
+                &route_adjoint,
+                &d_skip,
+                &mut d_encoded,
+                [rng.next_u32(), rng.next_u32()],
+            )
+            .map_err(|error| format!("router projections backward: {error}"))?;
+        let (d_encoder, encoder_norm) = scratch
+            .norms
+            .backward(&stream, encoder_normalization, &d_encoded)
+            .map_err(|error| format!("outer encoder normalization backward: {error}"))?;
         drop(d_encoded);
         // Rebuild the original encoder tape after the decoder tape is gone.
         // The byte input, weights and stream are the same as in the forward pass.
@@ -549,6 +583,7 @@ impl Trainer {
             &mut self.buffers.scratch.attention_core,
             weights.encoder,
             batch.embeddings,
+            batch.packed,
         )
         .map_err(|error| format!("outer encoder tape reconstruction: {error}"))?;
         let embeddings = backward_stack(
@@ -560,6 +595,7 @@ impl Trainer {
             d_encoder,
             0,
             rng,
+            batch.packed,
         )
         .map_err(|error| format!("outer encoder backward: {error}"))?;
         Ok(HierarchyAdjoints {
@@ -585,6 +621,7 @@ fn project_encoder<'a>(
     embeddings: &mut DeviceBuffer<f32>,
     lengths: &DeviceBuffer<u32>,
     weights: &HierarchyWeights<'a>,
+    packed: Option<&PackedOuter>,
 ) -> AppResult<(StageProjections<'a>, RmsTape<'a>)> {
     drop(
         forward_stack(
@@ -593,6 +630,7 @@ fn project_encoder<'a>(
             attention,
             weights.encoder,
             embeddings,
+            packed,
         )
         .map_err(|error| format!("outer encoder: {error}"))?,
     );
@@ -621,7 +659,13 @@ pub(super) fn replay_route(
     outer_rms_norm: bool,
 ) -> AppResult<(u32, u32)> {
     let batch_size = batch.lengths.len() as u32;
-    let mut scratch = HierarchyScratch::new(runtime, batch_size, batch.stride, embedding.scale_k, outer_rms_norm)?;
+    let mut scratch = HierarchyScratch::new(
+        runtime,
+        batch_size,
+        batch.stride,
+        embedding.scale_k,
+        outer_rms_norm,
+    )?;
     let shape = scratch.shape;
     let mut attention = AttentionCoreScratchBuffers::for_kda(
         &runtime.stream,
@@ -637,14 +681,17 @@ pub(super) fn replay_route(
         &mut embedded.embeddings,
         &embedded.lengths,
         &weights,
+        embedded.packed.as_ref(),
     )?;
-    let plan = scratch.stage.route(
+    let plan = route(
+        &scratch.stage,
         &runtime.stream,
         &projections.query,
         &projections.key,
         &embedded.lengths,
         shape,
         ratio,
+        embedded.packed.as_ref(),
     )?;
     runtime.stream.synchronize()?;
     Ok((plan.inner_stride(), plan.routed_chunks()))
@@ -689,6 +736,24 @@ fn embed_byte_batch(
         return Err("byte batch or lookup table has the wrong dimensions for H-Net".into());
     }
     let stream = &runtime.stream;
+    let packed = (!batch.document_spans.is_empty())
+        .then(|| -> Result<PackedOuter, cuda_core::DriverError> {
+            Ok(PackedOuter {
+                documents: HnetDocumentSpans::from_host(
+                    stream,
+                    shape.batch,
+                    shape.outer_stride,
+                    &batch.document_spans,
+                )?,
+                ranges: KdaSequenceRanges::from_document_spans(
+                    stream,
+                    shape.batch,
+                    shape.outer_stride,
+                    &batch.document_spans,
+                )?,
+            })
+        })
+        .transpose()?;
     let features = rows * shape.features;
     let inputs = DeviceBuffer::from_host(stream, &batch.inputs)?;
     let targets = DeviceBuffer::from_host(stream, &batch.targets)?;
@@ -703,6 +768,7 @@ fn embed_byte_batch(
         embedding_dim: shape.features,
     })?;
     Ok(EmbeddedBatch {
+        packed,
         inputs,
         targets,
         lengths,
@@ -711,19 +777,53 @@ fn embed_byte_batch(
     })
 }
 
+fn route<'a>(
+    stage: &HnetStage,
+    stream: &'a cuda_core::CudaStream,
+    query: &'a DeviceBuffer<u16>,
+    key: &'a DeviceBuffer<u16>,
+    lengths: &'a DeviceBuffer<u32>,
+    shape: StageShape,
+    objective: RatioObjective,
+    packed: Option<&'a PackedOuter>,
+) -> Result<StagePlan<'a>, cuda_core::DriverError> {
+    if let Some(packed) = packed {
+        stage.route_documents(
+            stream,
+            query,
+            key,
+            lengths,
+            shape,
+            objective,
+            &packed.documents,
+        )
+    } else {
+        stage.route(stream, query, key, lengths, shape, objective)
+    }
+}
+
 fn forward_stack<'a>(
     runtime: &Runtime,
     scratch: &mut OuterScratch,
     attention: &mut AttentionCoreScratchBuffers,
     weights: &[OuterWeights<'a>],
     residual: &mut DeviceBuffer<f32>,
+    packed: Option<&PackedOuter>,
 ) -> AppResult<Vec<OuterTape<'a>>> {
     if weights.is_empty() {
         return Err("H-Net outer stack has no blocks".into());
     }
     weights
         .iter()
-        .map(|&weight| scratch.forward(runtime, attention, weight, residual))
+        .map(|&weight| {
+            scratch.forward(
+                runtime,
+                attention,
+                weight,
+                residual,
+                packed.map(|p| &p.ranges),
+            )
+        })
         .collect()
 }
 
@@ -736,6 +836,7 @@ fn backward_stack(
     mut gradient: DeviceBuffer<f32>,
     layer_offset: usize,
     rng: &mut Gpt2Rng,
+    packed: Option<&PackedOuter>,
 ) -> AppResult<DeviceBuffer<f32>> {
     if tapes.len() != gradients.len() {
         return Err("outer adjoints do not match the H-Net stack".into());
@@ -749,6 +850,7 @@ fn backward_stack(
             adjoints,
             layer_offset + layer,
             [rng.next_u32(), rng.next_u32()],
+            packed.map(|p| &p.ranges),
         )?;
     }
     Ok(gradient)

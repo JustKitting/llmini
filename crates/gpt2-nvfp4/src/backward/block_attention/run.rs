@@ -34,6 +34,7 @@ fn attention_side_backward_impl(
     add_residual: bool,
 ) -> Result<Option<u32>, DriverError> {
     let BlockAttentionBackwardArgs {
+        documents,
         block_index,
         use_full_attention,
         reuse_forward_probs,
@@ -150,6 +151,7 @@ fn attention_side_backward_impl(
         None
     };
     let d_qkv_amax_chunks = causal_attention_backward(AttentionCoreBackwardArgs {
+        documents,
         block_index,
         use_full_attention,
         reuse_forward_probs,
@@ -303,7 +305,7 @@ fn attention_side_backward_impl(
         seeds: seeds.qkv,
     })?;
     let d_ln_1_normalized = if crate::canon_ac_enabled() {
-        modules.canon.backward(CanonBackwardArgs {
+        let canon = CanonBackwardArgs {
             stream,
             residual_f16: saved.ln_1.residual,
             mean: saved.ln_1.mean,
@@ -318,7 +320,12 @@ fn attention_side_backward_impl(
             seq_len: saved.seq_len,
             width: crate::GPT2_EMBEDDING_DIM,
             norm_output_scale: crate::layer_norm_scale(block_index),
-        })?;
+        };
+        if let Some(documents) = documents {
+            modules.canon.backward_documents(canon, &documents.positions)?;
+        } else {
+            modules.canon.backward(canon)?;
+        }
         &*d_qkv
     } else {
         &*d_hidden

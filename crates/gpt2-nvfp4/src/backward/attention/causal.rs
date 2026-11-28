@@ -58,7 +58,17 @@ pub fn causal_attention_backward(
             0.0
         },
     };
-    if args.use_full_attention {
+    if let Some(documents) = args.documents {
+        if args.use_full_attention {
+            args.module
+                .causal_attention_backward_tc_documents(
+                    tc_args, &documents.positions, crate::GPT2_FULL_ATTN_DENSE_DV,
+                )
+                .map(Some)
+        } else {
+            args.module.kda_attention_backward_tc_segmented(tc_args, &documents.kda_ranges).map(Some)
+        }
+    } else if args.use_full_attention {
         if crate::GPT2_FULL_ATTN_DENSE_DV {
             args.module
                 .causal_attention_backward_tc_dense_value(tc_args)

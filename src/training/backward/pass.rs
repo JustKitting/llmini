@@ -1,5 +1,5 @@
 use gpt2_nvfp4::gpt2_backward_with_boundaries;
-use gpt2_nvfp4::{Gpt2BackwardArgs, Gpt2BackwardInput, Gpt2BackwardSeeds};
+use gpt2_nvfp4::{BackboneDocuments, Gpt2BackwardArgs, Gpt2BackwardInput, Gpt2BackwardSeeds};
 use cuda_core::DeviceBuffer;
 use rust_kernels_cuda::residual::ResidualGradAccumulateArgs;
 
@@ -14,7 +14,7 @@ use crate::{
 impl Trainer {
     pub(super) fn enqueue_backward(&mut self, batch: &TokenBatch) -> AppResult {
         self.enqueue_native_backward(
-            batch.batch_size as u32, batch.seq_len as u32, Some(batch), None,
+            batch.batch_size as u32, batch.seq_len as u32, Some(batch), None, None,
         )
     }
 
@@ -23,8 +23,9 @@ impl Trainer {
         batch_size: u32,
         seq_len: u32,
         gradient: &DeviceBuffer<f32>,
+        documents: Option<&BackboneDocuments>,
     ) -> AppResult {
-        self.enqueue_native_backward(batch_size, seq_len, None, Some(gradient))
+        self.enqueue_native_backward(batch_size, seq_len, None, Some(gradient), documents)
     }
 
     fn enqueue_native_backward(
@@ -33,6 +34,7 @@ impl Trainer {
         seq_len: u32,
         token_batch: Option<&TokenBatch>,
         output_gradient: Option<&DeviceBuffer<f32>>,
+        documents: Option<&BackboneDocuments>,
     ) -> AppResult {
         let row_count = batch_size * seq_len;
         self.buffers.optimizer_state.invalidate_scheduled_values();
@@ -114,6 +116,7 @@ impl Trainer {
             let mhc_weights = &self.uploaded.mhc;
             gpt2_backward_with_boundaries(
                 Gpt2BackwardArgs {
+                    documents,
                     stream,
                     modules: self.runtime.backward_modules(),
                     input,

@@ -3,7 +3,7 @@ use gpt2_nvfp4::{
     AttentionCoreScratchBuffers, GPT2_LAYER_NORM_EPSILON, KDA_CHUNK_SIZE, RowwiseNvfp4Buffers,
 };
 use rust_kernels_cuda::{
-    attention::{CausalAttentionBackwardTcArgs, CausalAttentionTcArgs},
+    attention::{CausalAttentionBackwardTcArgs, CausalAttentionTcArgs, KdaSequenceRanges},
     hnet_rms_norm::{RmsForward, RmsNormModule, RmsShape, RmsTape},
     layer_norm::GptLayerNormSaveXhatF16Args,
     layer_norm_backward::{LayerNormBackwardInputAddArgs, LayerNormBackwardParamArgs},
@@ -206,6 +206,7 @@ impl OuterScratch {
         attention: &mut AttentionCoreScratchBuffers,
         weights: OuterWeights<'a>,
         residual: &mut DeviceBuffer<f32>,
+        ranges: Option<&KdaSequenceRanges>,
     ) -> AppResult<OuterTape<'a>> {
         let shape = self.shape;
         let stream = &runtime.stream;
@@ -304,7 +305,7 @@ impl OuterScratch {
             input_dim: shape.width,
             vocab_size: shape.qkv,
         })?;
-        runtime.attention.kda_attention_tc(CausalAttentionTcArgs {
+        let attention_args = CausalAttentionTcArgs {
             stream,
             tc_module: &runtime.f16_tc_matmul,
             qkv: &self.qkv,
@@ -330,7 +331,14 @@ impl OuterScratch {
             partial_key_offset: false,
             selective_attention: false,
             stable_mask_gamma: 0.0,
-        })?;
+        };
+        if let Some(ranges) = ranges {
+            runtime
+                .attention
+                .kda_attention_tc_segmented(attention_args, ranges)?;
+        } else {
+            runtime.attention.kda_attention_tc(attention_args)?;
+        }
         tape.mixed.scratch().quantize_row_amax(
             &runtime.quant,
             stream,
@@ -374,6 +382,7 @@ impl OuterTape<'_> {
         adjoints: OuterBlockGradients<'_>,
         kda_layer: usize,
         [sign_seed, scale_seed]: [u32; 2],
+        ranges: Option<&KdaSequenceRanges>,
     ) -> AppResult<DeviceBuffer<f32>> {
         let shape = self.shape;
         if kda_layer >= 2 * OUTER_LAYERS {
@@ -415,44 +424,50 @@ impl OuterTape<'_> {
         // Full-state correction reduces the active columns after their final
         // write. The unused projection columns stay zero.
         let qkv_scratch = scratch.qkv_backward.as_args();
-        let qkv_amax_chunks =
+        let attention_args = CausalAttentionBackwardTcArgs {
+            stream,
+            tc_module: &runtime.f16_tc_matmul,
+            reuse_forward_probs: false,
+            forward_probs_f16: None,
+            qkv: &self.qkv,
+            attention_out: &self.chunk_states,
+            kda_v_new: None,
+            kda_akk_inv: None,
+            kda_w: None,
+            kda_aqk: None,
+            d_out: &scratch.features,
+            qk_scale: weights.norm_scale.device(),
+            log_sum_exp: &scratch.log_sum_exp,
+            softmax_d: attention.softmax_d,
+            qk_norm_max: &mut scratch.qk_norm_max,
+            d_qkv: &mut scratch.d_qkv,
+            d_qkv_chunk_amax: &mut *qkv_scratch.e_h.chunk_amax,
+            d_qk_scale: &mut scratch.unused_qk_scale_grad,
+            accumulate_value_grad: false,
+            scratch: attention.tc,
+            row_count: shape.rows,
+            seq_len: shape.sequence,
+            batch_size: shape.batch,
+            embedding_dim: shape.width,
+            qkv_dim: shape.qkv,
+            head_count: shape.heads,
+            head_dim: HEAD_DIM,
+            attention_window: shape.sequence,
+            partial_key_offset: false,
+            selective_attention: false,
+            qk_norm_offset: kda_layer as u32 * 2 * shape.heads,
+            backward_mask_seed: 0,
+            backward_tile_budget: 0.0,
+        };
+        let qkv_amax_chunks = if let Some(ranges) = ranges {
             runtime
                 .attention
-                .kda_attention_backward_tc(CausalAttentionBackwardTcArgs {
-                    stream,
-                    tc_module: &runtime.f16_tc_matmul,
-                    reuse_forward_probs: false,
-                    forward_probs_f16: None,
-                    qkv: &self.qkv,
-                    attention_out: &self.chunk_states,
-                    kda_v_new: None,
-                    kda_akk_inv: None,
-                    kda_w: None,
-                    kda_aqk: None,
-                    d_out: &scratch.features,
-                    qk_scale: weights.norm_scale.device(),
-                    log_sum_exp: &scratch.log_sum_exp,
-                    softmax_d: attention.softmax_d,
-                    qk_norm_max: &mut scratch.qk_norm_max,
-                    d_qkv: &mut scratch.d_qkv,
-                    d_qkv_chunk_amax: &mut *qkv_scratch.e_h.chunk_amax,
-                    d_qk_scale: &mut scratch.unused_qk_scale_grad,
-                    accumulate_value_grad: false,
-                    scratch: attention.tc,
-                    row_count: shape.rows,
-                    seq_len: shape.sequence,
-                    batch_size: shape.batch,
-                    embedding_dim: shape.width,
-                    qkv_dim: shape.qkv,
-                    head_count: shape.heads,
-                    head_dim: HEAD_DIM,
-                    attention_window: shape.sequence,
-                    partial_key_offset: false,
-                    selective_attention: false,
-                    qk_norm_offset: kda_layer as u32 * 2 * shape.heads,
-                    backward_mask_seed: 0,
-                    backward_tile_budget: 0.0,
-                })?;
+                .kda_attention_backward_tc_segmented(attention_args, ranges)?
+        } else {
+            runtime
+                .attention
+                .kda_attention_backward_tc(attention_args)?
+        };
         drop(self.qkv);
         drop(self.chunk_states);
         runtime.linear.backward_ms_eden(LinearBackwardMsEdenArgs {
@@ -579,7 +594,7 @@ mod tests {
             .collect();
         let original = DeviceBuffer::from_host(stream, &input)?;
         let mut in_place = DeviceBuffer::from_host(stream, &input)?;
-        let tape = scratch.forward(&runtime, &mut attention, weights, &mut in_place)?;
+        let tape = scratch.forward(&runtime, &mut attention, weights, &mut in_place, None)?;
         let mut separate = DeviceBuffer::zeroed(stream, features)?;
         runtime.lm_head.logits_tma(LmHeadTmaArgs {
             stream,

@@ -1,4 +1,4 @@
-use gpt2_nvfp4::{GPT2_VOCAB_SIZE, Gpt2ForwardArgs, Gpt2Input, HiddenStateDevice, TokenEmbeddingArgs};
+use gpt2_nvfp4::{BackboneDocuments, GPT2_VOCAB_SIZE, Gpt2ForwardArgs, Gpt2Input, HiddenStateDevice, TokenEmbeddingArgs};
 
 use super::next_latent::{
     NextLatForwardArgs, forward as next_latent_forward, loss_weight as next_latent_loss_weight,
@@ -8,7 +8,7 @@ use crate::AppResult;
 
 pub(super) enum ForwardInput<'a> {
     Tokens(&'a TokenBatch),
-    Residual { batch_size: u32, seq_len: u32 },
+    Residual { batch_size: u32, seq_len: u32, documents: Option<&'a BackboneDocuments> },
 }
 
 impl Trainer {
@@ -76,9 +76,9 @@ impl Trainer {
         readout: bool,
         include_next_latent: bool,
     ) -> AppResult<TrainStats> {
-        let (token_batch, batch_size, seq_len) = match input {
-            ForwardInput::Tokens(batch) => (Some(batch), batch.batch_size as u32, batch.seq_len as u32),
-            ForwardInput::Residual { batch_size, seq_len } => (None, batch_size, seq_len),
+        let (token_batch, batch_size, seq_len, documents) = match input {
+            ForwardInput::Tokens(batch) => (Some(batch), batch.batch_size as u32, batch.seq_len as u32, None),
+            ForwardInput::Residual { batch_size, seq_len, documents } => (None, batch_size, seq_len, documents),
         };
         let row_count = batch_size * seq_len;
         let stream = self.runtime.stream.as_ref();
@@ -102,6 +102,7 @@ impl Trainer {
             .as_ref()
             .map(|a| a as &dyn gpt2_nvfp4::MlpProjectionObserver);
         let args = Gpt2ForwardArgs {
+            documents,
             value_rms: &self.runtime.value_rms,
             value_projection_observer: {
                 #[cfg(test)]

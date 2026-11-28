@@ -49,6 +49,7 @@ fn gpt2_forward_runs_through_tied_lm_head() -> TestResult {
     let mut scratch = ForwardScratch::new(&stream)?;
 
     model.forward(Gpt2ForwardArgs {
+        documents: None,
         input: gpt2_nvfp4::Gpt2Input::Tokens(TokenEmbeddingArgs {
             module: &embedding_module,
             stream: &stream,

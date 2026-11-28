@@ -98,7 +98,7 @@ pub(super) fn forward_impl<'a, 'scratch>(
     }
 
     if args.use_full_attention {
-        args.module.apply_rope(ApplyRopeArgs {
+        let rope = ApplyRopeArgs {
             stream: hidden.stream,
             qkv: args.qkv,
             qkv_f16: tape.as_mut().map(|tape| &mut *tape.qkv_f16),
@@ -109,7 +109,12 @@ pub(super) fn forward_impl<'a, 'scratch>(
             qkv_dim: dims.qkv_dim,
             head_count: dims.head_count,
             head_dim: dims.head_dim,
-        })?;
+        };
+        if let Some(documents) = args.documents {
+            args.module.apply_rope_documents(rope, &documents.positions)?;
+        } else {
+            args.module.apply_rope(rope)?;
+        }
     }
 
     let (qkv_f16, attention_out_f16, attention_probs_f16, kda_v_new, kda_akk_inv, kda_w, kda_aqk) =
@@ -172,7 +177,13 @@ pub(super) fn forward_impl<'a, 'scratch>(
             0.0
         },
     };
-    if args.use_full_attention {
+    if let Some(documents) = args.documents {
+        if args.use_full_attention {
+            args.module.causal_attention_tc_documents(attention_args, &documents.positions)?;
+        } else {
+            args.module.kda_attention_tc_segmented(attention_args, &documents.kda_ranges)?;
+        }
+    } else if args.use_full_attention {
         args.module.causal_attention_tc(attention_args)?;
     } else {
         args.module.kda_attention_tc(attention_args)?;

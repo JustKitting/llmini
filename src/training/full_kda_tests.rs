@@ -285,6 +285,7 @@ fn run_credit_case(case: CreditCase) -> AppResult {
         let core = scratch.args();
         if mode == 2 {
             gpt2_nvfp4::causal_attention_backward(AttentionCoreBackwardArgs {
+                documents: None,
                 block_index: 0,
                 use_full_attention: false,
                 reuse_forward_probs: false,

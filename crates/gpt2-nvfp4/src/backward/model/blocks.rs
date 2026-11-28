@@ -12,6 +12,7 @@ use crate::types::{BlockBackwardGrads, BlockForwardSaved};
 use crate::{GPT2_N_LAYER, exclusive_self_attention_enabled, uses_full_attention};
 
 pub(super) struct BlocksBackwardRun<'ctx, 'a, 'scratch, 'out> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub stream: &'a CudaStream,
     pub modules: Gpt2BackwardModules<'a>,
     pub saved: [BlockForwardSaved<'a>; GPT2_N_LAYER],
@@ -49,6 +50,7 @@ pub(super) fn run_blocks(
     for block_index in (0..GPT2_N_LAYER).rev() {
         let current = &mut args.blocks[block_index];
         d_residual_amax_chunks = run_block(
+            args.documents,
             args.stream,
             args.modules,
             args.saved[block_index],
@@ -79,6 +81,7 @@ pub(super) fn run_blocks(
 
 #[allow(clippy::too_many_arguments)]
 fn run_block<'a, 'scratch, 'out>(
+    documents: Option<&'a crate::BackboneDocuments>,
     stream: &'a cuda_core::CudaStream,
     modules: Gpt2BackwardModules<'a>,
     saved: BlockForwardSaved<'a>,
@@ -103,6 +106,7 @@ fn run_block<'a, 'scratch, 'out>(
     let branch = block_index * 2;
     let isolated_mlp = boundary(branch + 1, true, d_residual)?;
     let mlp_args = BlockMlpBackwardArgs {
+        documents,
         block_index,
         stream,
         modules: modules.mlp,
@@ -132,6 +136,7 @@ fn run_block<'a, 'scratch, 'out>(
     let changed = boundary(branch + 1, false, d_residual_after_attention)?;
     let isolated_attention = boundary(branch, true, d_residual_after_attention)?;
     let attention_args = BlockAttentionBackwardArgs {
+        documents,
         block_index,
         use_full_attention,
         reuse_forward_probs: use_full_attention,

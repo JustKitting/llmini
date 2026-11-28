@@ -54,7 +54,7 @@ impl Gpt2BlockWeights {
             if let Some(tape) = tape.as_mut() {
                 tape.qkv_input_nvfp4.swap_storage(&mut hidden_nvfp4);
             }
-            args.canon_module.forward_quantized(CanonQuantizeArgs {
+            let canon = CanonQuantizeArgs {
                 stream: hidden.stream,
                 input: &*hidden.normalized,
                 weight: args.canon_a.weight,
@@ -65,12 +65,18 @@ impl Gpt2BlockWeights {
                 row_count: hidden.row_count,
                 seq_len: hidden.seq_len,
                 width: crate::GPT2_EMBEDDING_DIM,
-            })?;
+            };
+            if let Some(documents) = args.documents {
+                args.canon_module.forward_quantized_documents(canon, &documents.positions)?;
+            } else {
+                args.canon_module.forward_quantized(canon)?;
+            }
         }
 
         let attention_tape = tape.as_mut().map(|tape| tape.attention_forward());
 
         let attention_args = AttentionForwardArgs {
+            documents: args.documents,
             value_rms: args.value_rms,
             value_projection_observer: args.value_projection_observer,
             block_index: args.block_index,
@@ -118,7 +124,7 @@ impl Gpt2BlockWeights {
             if let Some(tape) = tape.as_mut() {
                 tape.mlp_up_input_nvfp4.swap_storage(&mut hidden_nvfp4);
             }
-            args.canon_module.forward_quantized(CanonQuantizeArgs {
+            let canon = CanonQuantizeArgs {
                 stream: hidden.stream,
                 input: &*hidden.normalized,
                 weight: args.canon_c.weight,
@@ -129,7 +135,12 @@ impl Gpt2BlockWeights {
                 row_count: hidden.row_count,
                 seq_len: hidden.seq_len,
                 width: crate::GPT2_EMBEDDING_DIM,
-            })?;
+            };
+            if let Some(documents) = args.documents {
+                args.canon_module.forward_quantized_documents(canon, &documents.positions)?;
+            } else {
+                args.canon_module.forward_quantized(canon)?;
+            }
         }
 
         let mlp_tape = tape.as_mut().map(|tape| tape.mlp_forward());

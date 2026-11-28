@@ -65,6 +65,7 @@ pub(in crate::training) fn run(
     config: TrainConfig,
     ratio_loss_weight: Option<f32>,
     outer_adam_lr: Option<f32>,
+    document_boundaries: bool,
 ) -> AppResult {
     let ratio = RatioObjective {
         weight: ratio_loss_weight.unwrap_or(RATIO.weight),
@@ -84,7 +85,7 @@ pub(in crate::training) fn run(
     let batch_size = GPT2_BATCH_SIZE as u32;
     let alignment = GPT2_MLP_ROUTE_TILE as u32;
     let stride = documents.training_stride(GPT2_SEQ_LEN as u32, alignment)?;
-    let mut pending = documents.next_training_batch(batch_size, stride, alignment)?;
+    let mut pending = documents.next_training_batch(batch_size, stride, alignment, document_boundaries)?;
     if pending.is_none() {
         return Err("the H-Net training file has no byte targets".into());
     }
@@ -103,6 +104,7 @@ pub(in crate::training) fn run(
     let mut rng = Gpt2Rng::new(config.seed ^ 0x5f4e_4554);
     println!("run_dir={}", output.display());
     println!("hnet_outer_qk_clip={}", parameters.outer_qk_clip_enabled());
+    println!("hnet_document_boundaries={document_boundaries}");
     println!(
         "hnet_training_bytes={} hnet_holdout_bytes={} batch={} sequence_bytes={} routed_context={} outer_width={} encoder_layers={} decoder_layers={} ratio={} ratio_loss_weight={} outer_adam_lr={} seed={} steps={}",
         training.display(),
@@ -138,12 +140,12 @@ pub(in crate::training) fn run(
         // Each reopening preserves the complete document boundaries at the epoch edge.
         let batch = if let Some(batch) = pending.take() {
             batch
-        } else if let Some(batch) = documents.next_training_batch(batch_size, stride, alignment)? {
+        } else if let Some(batch) = documents.next_training_batch(batch_size, stride, alignment, document_boundaries)? {
             batch
         } else {
             documents = open(training)?;
             documents
-                .next_training_batch(batch_size, stride, alignment)?
+                .next_training_batch(batch_size, stride, alignment, document_boundaries)?
                 .ok_or("H-Net training file stopped supplying targets")?
         };
         let outer_rng_state = rng.state();
@@ -191,7 +193,7 @@ pub(in crate::training) fn run(
         elapsed += step_time;
         attempts = index + 1;
         trained_bytes += u64::from(batch.raw_bytes);
-        let outer_inputs: u32 = batch.lengths.iter().sum();
+        let outer_inputs = batch.active_inputs();
         let routed_chunks = step.routed_chunks;
         routing.add(outer_inputs, batch.inputs.len(), routed_chunks, step.backbone_rows);
         let optimizer = step.optimizer;

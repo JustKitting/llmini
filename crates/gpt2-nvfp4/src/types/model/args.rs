@@ -22,6 +22,7 @@ pub enum Gpt2Input<'a> {
 }
 
 pub struct Gpt2ForwardArgs<'a> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub value_rms: &'a rust_kernels_cuda::value_rms::ValueRmsModule,
     pub value_projection_observer: Option<&'a dyn crate::ValueProjectionObserver>,
     pub mlp_paired: &'a mut DeviceBuffer<f32>,

@@ -16,6 +16,52 @@ pub struct KdaSequenceRanges {
 }
 
 impl KdaSequenceRanges {
+    /// Partition native chunks at every aligned document start, including the
+    /// padding between documents in the preceding recurrence.
+    pub fn from_document_spans(
+        stream: &CudaStream,
+        batch: u32,
+        sequence: u32,
+        spans: &[[u32; 2]],
+    ) -> Result<Self, DriverError> {
+        let rows = batch.checked_mul(sequence).filter(|&size| size > 0).ok_or(INVALID_RANGE)?;
+        if !sequence.is_multiple_of(KDA_HEAD_DIM) {
+            return Err(INVALID_RANGE);
+        }
+        let mut ranges = Vec::with_capacity(spans.len() + batch as usize);
+        let mut previous_end = 0;
+        let mut spans = spans.iter().peekable();
+        for row in 0..batch {
+            let row_start = row * sequence;
+            let row_end = row_start + sequence;
+            let mut begin = row_start;
+            while let Some(&&[start, end]) = spans.peek() {
+                if start >= row_end {
+                    break;
+                }
+                if start < begin
+                    || start < previous_end
+                    || !start.is_multiple_of(KDA_HEAD_DIM)
+                    || end <= start
+                    || end > row_end
+                {
+                    return Err(INVALID_RANGE);
+                }
+                if start > begin {
+                    ranges.push([begin / KDA_HEAD_DIM, start / KDA_HEAD_DIM]);
+                }
+                begin = start;
+                previous_end = end;
+                spans.next();
+            }
+            ranges.push([begin / KDA_HEAD_DIM, row_end / KDA_HEAD_DIM]);
+        }
+        if spans.next().is_some() || previous_end > rows {
+            return Err(INVALID_RANGE);
+        }
+        Self::from_host(stream, batch, sequence, &ranges)
+    }
+
     pub fn from_host(
         stream: &CudaStream,
         batch: u32,

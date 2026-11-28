@@ -82,6 +82,7 @@ impl BlockAttentionBackwardSeeds {
 }
 
 pub struct BlockAttentionBackwardArgs<'a, 'scratch, 'out> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub block_index: usize,
     pub use_full_attention: bool,
     pub reuse_forward_probs: bool,

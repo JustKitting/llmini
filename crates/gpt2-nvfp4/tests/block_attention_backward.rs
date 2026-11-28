@@ -40,6 +40,7 @@ fn block_attention_side_backward_runs_full_chain() -> TestResult {
     let (d_residual_after_attention, d_residual_in, d_hidden, d_qkv, backward_grads) =
         grads.block();
     attention_side_backward(BlockAttentionBackwardArgs {
+        documents: None,
         block_index: GPT2_VALUE_RESIDUAL_START_LAYER,
         use_full_attention: false,
         reuse_forward_probs: false,

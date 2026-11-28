@@ -77,6 +77,7 @@ pub(super) fn outer_qkv_gradient_section(
 }
 
 pub(in crate::training) struct RoutedBackboneTape<'trainer, 'stage, 'plan, 'scale> {
+    documents: Option<gpt2_nvfp4::BackboneDocuments>,
     trainer: &'trainer mut Trainer,
     stage: &'stage HnetStage,
     plan: &'stage StagePlan<'plan>,
@@ -95,9 +96,10 @@ impl Trainer {
         norm: &'stage RmsNormModule,
         scale: Nvfp4DeviceTensor<'scale>,
     ) -> AppResult<RoutedBackboneTape<'trainer, 'stage, 'plan, 'scale>> {
-        let (output, norm_tape) =
+        let (output, norm_tape, documents) =
             self.forward_routed_features(stage, plan, encoded, learned_padding, norm, scale, true)?;
         Ok(RoutedBackboneTape {
+            documents,
             trainer: self,
             stage,
             plan,
@@ -116,7 +118,7 @@ impl Trainer {
         norm: &RmsNormModule,
         scale: Nvfp4DeviceTensor<'scale>,
         training: bool,
-    ) -> AppResult<(DeviceBuffer<u16>, RmsTape<'scale>)> {
+    ) -> AppResult<(DeviceBuffer<u16>, RmsTape<'scale>, Option<gpt2_nvfp4::BackboneDocuments>)> {
         self.ensure_ready()?;
         if self.engram.is_some() || self.latent_feedback.is_some() {
             return Err(
@@ -167,16 +169,22 @@ impl Trainer {
             learned_padding,
             &mut self.buffers.residual,
         )?;
+        let documents = plan.read_inner_document_spans()?
+            .map(|spans| gpt2_nvfp4::BackboneDocuments::from_spans(
+                &self.runtime.stream, batch_size, seq_len, &spans,
+            ))
+            .transpose()?;
         self.forward_pass(
             ForwardInput::Residual {
                 batch_size,
                 seq_len,
+                documents: documents.as_ref(),
             },
             false,
             false,
             false,
         )?;
-        Ok(norm.represented(RmsForward {
+        let (output, tape) = norm.represented(RmsForward {
             stream: &self.runtime.stream,
             residual: &self.buffers.residual,
             lengths: plan.inner_lengths(),
@@ -187,7 +195,8 @@ impl Trainer {
                 width: inner_width,
                 output_width: plan.features(),
             },
-        })?)
+        })?;
+        Ok((output, tape, documents))
     }
 }
 
@@ -215,6 +224,7 @@ impl RoutedBackboneTape<'_, '_, '_, '_> {
             self.plan.batch(),
             self.plan.inner_stride(),
             &output_gradient,
+            self.documents.as_ref(),
         )?;
         let width = self.stage.split_input_adjoint(
             self.plan,

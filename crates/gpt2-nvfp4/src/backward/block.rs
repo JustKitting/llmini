@@ -24,6 +24,7 @@ pub struct BlockMlpBackwardModules<'a> {
 }
 
 pub struct BlockMlpBackwardArgs<'a, 'scratch, 'out> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub block_index: usize,
     pub stream: &'a CudaStream,
     pub modules: BlockMlpBackwardModules<'a>,
@@ -55,6 +56,7 @@ fn mlp_side_backward_impl(
     add_residual: bool,
 ) -> Result<u32, DriverError> {
     let BlockMlpBackwardArgs {
+        documents,
         block_index,
         stream,
         modules,
@@ -102,7 +104,7 @@ fn mlp_side_backward_impl(
     })?;
 
     let d_ln_2_normalized = if crate::canon_ac_enabled() {
-        modules.canon.backward(CanonBackwardArgs {
+        let canon = CanonBackwardArgs {
             stream,
             residual_f16: saved.ln_2.residual,
             mean: saved.ln_2.mean,
@@ -117,7 +119,12 @@ fn mlp_side_backward_impl(
             seq_len: saved.seq_len,
             width: crate::GPT2_EMBEDDING_DIM,
             norm_output_scale: crate::layer_norm_scale(block_index),
-        })?;
+        };
+        if let Some(documents) = documents {
+            modules.canon.backward_documents(canon, &documents.positions)?;
+        } else {
+            modules.canon.backward(canon)?;
+        }
         &*d_mlp_up
     } else {
         &*d_hidden

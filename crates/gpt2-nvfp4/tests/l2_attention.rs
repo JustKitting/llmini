@@ -59,6 +59,7 @@ fn attention_forward_quantizes_projects_and_applies_causal_attention() -> TestRe
     let c_proj_bias = upload_zero_nvfp4::<HiddenVectorShape>(&stream)?;
 
     AttentionWeights::forward(AttentionForwardArgs {
+        documents: None,
         use_full_attention: true,
         module: &attention_module,
         tc_module: &tc_module,

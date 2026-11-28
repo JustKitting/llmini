@@ -15,6 +15,7 @@ use crate::types::{
 };
 
 pub struct BlockForwardArgs<'a, 'scratch> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub value_rms: &'a rust_kernels_cuda::value_rms::ValueRmsModule,
     pub value_projection_observer: Option<&'a dyn crate::ValueProjectionObserver>,
     pub mlp_paired: &'scratch mut DeviceBuffer<f32>,

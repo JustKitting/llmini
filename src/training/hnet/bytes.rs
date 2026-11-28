@@ -33,9 +33,80 @@ pub(super) struct ByteBatch {
     pub stride: u32,
     pub scored_targets: u32,
     pub raw_bytes: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub document_spans: Vec<[u32; 2]>,
 }
 
 impl ByteBatch {
+    pub fn active_inputs(&self) -> u32 {
+        if self.document_spans.is_empty() {
+            self.lengths.iter().sum()
+        } else {
+            self.document_spans
+                .iter()
+                .map(|&[begin, end]| end - begin)
+                .sum()
+        }
+    }
+
+    /// Insert masked alignment gaps within each physical row. The original
+    /// input/target pairs and their order, including replay context, survive.
+    pub fn align_document_spans(&mut self, alignment: u32) -> io::Result<()> {
+        let chunk = gpt2_nvfp4::KDA_CHUNK_SIZE as u32;
+        if !self.document_spans.is_empty() || !alignment.is_multiple_of(chunk) || alignment == 0 {
+            return Err(invalid_data("invalid packed H-Net document alignment"));
+        }
+        let mut positions = Vec::new();
+        for (row, length) in self.lengths.iter_mut().enumerate() {
+            if *length == 0 {
+                continue;
+            }
+            let first = row * self.stride as usize;
+            let mut placements = Vec::new();
+            let mut source = 0u32;
+            let mut offset = 0u32;
+            for end in (1..*length)
+                .filter(|&column| self.inputs[first + column as usize] == BYTE_BOS)
+                .chain(std::iter::once(*length))
+            {
+                let start = offset
+                    .checked_next_multiple_of(chunk)
+                    .ok_or_else(|| invalid_data("aligned H-Net document start overflows"))?;
+                offset = start
+                    .checked_add(end - source)
+                    .filter(|&end| end <= self.stride)
+                    .ok_or_else(|| {
+                        invalid_data("aligned H-Net documents exceed the outer byte context")
+                    })?;
+                placements.push((source, end, start));
+                positions.push((row as u32, start, offset));
+                source = end;
+            }
+            for &(start, end, destination) in placements.iter().rev() {
+                for values in [&mut self.inputs, &mut self.targets] {
+                    values.copy_within(
+                        first + start as usize..first + end as usize,
+                        first + destination as usize,
+                    );
+                }
+            }
+            let mut previous_end = first;
+            for (start, end, destination) in placements {
+                let destination = first + destination as usize;
+                self.inputs[previous_end..destination].fill(BYTE_BOS);
+                self.targets[previous_end..destination].fill(BYTE_PADDING_TARGET);
+                previous_end = destination + (end - start) as usize;
+            }
+            *length = offset;
+        }
+        self.compact_stride(alignment)?;
+        self.document_spans = positions
+            .into_iter()
+            .map(|(row, first, end)| [row * self.stride + first, row * self.stride + end])
+            .collect();
+        Ok(())
+    }
+
     fn compact_stride(&mut self, alignment: u32) -> io::Result<()> {
         let active = self
             .lengths
@@ -74,6 +145,7 @@ impl ByteBatch {
             stride,
             scored_targets: 0,
             raw_bytes: 0,
+            document_spans: Vec::new(),
         })
     }
 }
@@ -116,10 +188,15 @@ impl<R: Read> ByteDocuments<R> {
         batch: u32,
         stride: u32,
         alignment: u32,
+        document_boundaries: bool,
     ) -> io::Result<Option<ByteBatch>> {
         let mut result = self.next_batch(batch, stride)?;
         if let (Some(_), Some(batch)) = (self.packed_max_inputs, &mut result) {
-            batch.compact_stride(alignment)?;
+            if document_boundaries {
+                batch.align_document_spans(alignment)?;
+            } else {
+                batch.compact_stride(alignment)?;
+            }
         }
         Ok(result)
     }
@@ -351,6 +428,86 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "uses the archived 20,000-attempt packed FineWeb corpus"]
+    fn packed_hnet_training_corpus_preserves_exact_input_target_pairs() -> io::Result<()> {
+        use std::{fs::File, io::BufReader};
+
+        let input = std::env::var_os("HNET_PACKED_TRAINING_BYTES")
+            .expect("set HNET_PACKED_TRAINING_BYTES to packed-training.bytes");
+        let mut original = ByteDocuments::new(BufReader::new(File::open(&input)?))?;
+        let mut segmented = ByteDocuments::new(BufReader::new(File::open(&input)?))?;
+        let alignment = gpt2_nvfp4::GPT2_MLP_ROUTE_TILE as u32;
+        let capacity = original.training_stride(gpt2_nvfp4::GPT2_SEQ_LEN as u32, alignment)?;
+        let mut attempts = 0;
+        let mut bytes = 0u64;
+        let mut targets = 0u64;
+        let mut documents = 0;
+        let mut peak_stride = 0;
+        while let Some(reference) = original.next_training_batch(8, capacity, alignment, false)? {
+            let packed = segmented
+                .next_training_batch(8, capacity, alignment, true)?
+                .unwrap();
+            let spans = &packed.document_spans;
+            for (raw_values, packed_values) in [
+                (&reference.inputs, &packed.inputs),
+                (&reference.targets, &packed.targets),
+            ] {
+                let expected = reference
+                    .lengths
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(row, &len)| {
+                        let start = row * reference.stride as usize;
+                        &raw_values[start..start + len as usize]
+                    });
+                let actual = spans
+                    .iter()
+                    .flat_map(|&[start, end]| &packed_values[start as usize..end as usize]);
+                assert!(
+                    expected.eq(actual),
+                    "outer document layout changed a pair at attempt {}",
+                    attempts + 1
+                );
+            }
+            let mut previous = 0;
+            for &[start, end] in spans {
+                assert!(start.is_multiple_of(gpt2_nvfp4::KDA_CHUNK_SIZE as u32));
+                assert!(start >= previous);
+                assert!(
+                    packed.targets[previous as usize..start as usize]
+                        .iter()
+                        .all(|&x| x == BYTE_PADDING_TARGET)
+                );
+                previous = end;
+            }
+            assert!(
+                packed.targets[previous as usize..]
+                    .iter()
+                    .all(|&x| x == BYTE_PADDING_TARGET)
+            );
+            assert_eq!(packed.active_inputs(), reference.active_inputs());
+            assert_eq!(packed.raw_bytes, reference.raw_bytes);
+            assert_eq!(packed.scored_targets, reference.scored_targets);
+            attempts += 1;
+            bytes += u64::from(packed.raw_bytes);
+            targets += u64::from(packed.scored_targets);
+            documents += spans.len();
+            peak_stride = peak_stride.max(packed.stride);
+        }
+        assert!(
+            segmented
+                .next_training_batch(8, capacity, alignment, true)?
+                .is_none()
+        );
+        assert_eq!(attempts, 20_000);
+        assert_eq!(bytes, 1_328_126_815);
+        println!(
+            "packed_attempts={attempts} raw_bytes={bytes} target_symbols={targets} document_spans={documents} peak_stride={peak_stride}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn packed_training_trims_only_trailing_padding_from_each_row() -> io::Result<()> {
         let mut framed = hnet_packed_data::MAGIC.to_vec();
         framed.extend(4_u32.to_le_bytes());
@@ -371,21 +528,25 @@ mod tests {
         let mut compact = ByteDocuments::new(framed.as_slice())?;
         for stride in [4, 8] {
             let full = fixed.next_batch(2, 8)?.unwrap();
-            let short = compact.next_training_batch(2, 8, 2)?.unwrap();
+            let short = compact.next_training_batch(2, 8, 2, false)?.unwrap();
             assert_eq!(short.stride, stride);
             assert_eq!(short.lengths, full.lengths);
             assert_eq!(short.scored_targets, full.scored_targets);
             assert_eq!(short.raw_bytes, full.raw_bytes);
-            for (full, short) in [(&full.inputs, &short.inputs), (&full.targets, &short.targets)] {
+            for (full, short) in [
+                (&full.inputs, &short.inputs),
+                (&full.targets, &short.targets),
+            ] {
                 assert_eq!(short.len(), 2 * stride as usize);
-                for (padded, retained) in
-                    full.chunks_exact(8).zip(short.chunks_exact(stride as usize))
+                for (padded, retained) in full
+                    .chunks_exact(8)
+                    .zip(short.chunks_exact(stride as usize))
                 {
                     assert_eq!(&padded[..stride as usize], retained);
                 }
             }
         }
-        assert!(compact.next_training_batch(2, 8, 2)?.is_none());
+        assert!(compact.next_training_batch(2, 8, 2, false)?.is_none());
         Ok(())
     }
 

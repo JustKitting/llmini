@@ -161,8 +161,8 @@ fn check_outer_block_causality_and_adjoint(rms: bool) -> AppResult {
     }
     let mut input_dev = DeviceBuffer::from_host(stream, &input)?;
     let mut altered_dev = DeviceBuffer::from_host(stream, &altered)?;
-    let tape = scratch.forward(&runtime, &mut attention, weights, &mut input_dev)?;
-    scratch.forward(&runtime, &mut attention, weights, &mut altered_dev)?;
+    let tape = scratch.forward(&runtime, &mut attention, weights, &mut input_dev, None)?;
+    scratch.forward(&runtime, &mut attention, weights, &mut altered_dev, None)?;
     let output = input_dev.to_host_vec(stream)?;
     let altered_output = altered_dev.to_host_vec(stream)?;
     assert!(output.iter().all(|x| x.is_finite()));
@@ -192,6 +192,7 @@ fn check_outer_block_causality_and_adjoint(rms: bool) -> AppResult {
         adjoint.view(),
         super::OUTER_LAYERS,
         [17, 19],
+        None,
     )?;
     let norms = scratch.qk_norm_report(&runtime)?;
     let head_count = WIDTH / gpt2_nvfp4::KDA_CHUNK_SIZE;
@@ -403,6 +404,16 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
 #[test]
 #[ignore = "runs one complete H-Net update on CUDA"]
 fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
+    check_native_hnet_step(false)
+}
+
+#[test]
+#[ignore = "runs a complete native NVFP4 H-Net update over packed documents"]
+fn native_packed_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
+    check_native_hnet_step(true)
+}
+
+fn check_native_hnet_step(packed: bool) -> AppResult {
     use rust_kernels_cuda::{
         embedding::EmbeddingArgs,
         hnet_byte_head::{BYTE_BOS, BYTE_EOS},
@@ -461,19 +472,41 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
         .z_master
         .to_host_vec(&stream)?;
 
-    let mut framed = MAGIC.to_vec();
-    framed.extend(2_u32.to_le_bytes());
-    for bytes in [
+    let texts = [
         b"abcdef abcdef abcdef".as_slice(),
         b"The training loss follows the byte targets.".as_slice(),
-    ] {
-        framed.extend((bytes.len() as u32).to_le_bytes());
-        framed.push(1);
-        framed.extend(bytes);
-    }
-    let batch = ByteDocuments::new(framed.as_slice())?
-        .next_batch(2, 128)?
-        .unwrap();
+    ];
+    let batch = if packed {
+        let mut data = crate::hnet_packed_data::MAGIC.to_vec();
+        data.extend(2_u32.to_le_bytes());
+        data.extend(128_u32.to_le_bytes());
+        for row in [&texts[..], &texts[0..1]] {
+            let symbols = row.iter().flat_map(|text| {
+                std::iter::once(BYTE_BOS as u16)
+                    .chain(text.iter().copied().map(u16::from))
+                    .chain(std::iter::once(BYTE_EOS as u16))
+            }).collect::<Vec<_>>();
+            data.extend((symbols.len() as u32).to_le_bytes());
+            data.extend(1_u32.to_le_bytes());
+            for word in symbols {
+                data.extend(word.to_le_bytes());
+            }
+        }
+        let batch = ByteDocuments::new(data.as_slice())?.next_training_batch(2, 128, 128, true)?.unwrap();
+        assert_eq!(batch.document_spans.len(), 3);
+        assert_eq!(batch.document_spans[1][0], 64);
+        assert_eq!(batch.raw_bytes, (texts[0].len() * 2 + texts[1].len()) as u32);
+        batch
+    } else {
+        let mut framed = MAGIC.to_vec();
+        framed.extend(2_u32.to_le_bytes());
+        for bytes in texts {
+            framed.extend((bytes.len() as u32).to_le_bytes());
+            framed.push(1);
+            framed.extend(bytes);
+        }
+        ByteDocuments::new(framed.as_slice())?.next_batch(2, 128)?.unwrap()
+    };
     let step = trainer.train_hnet_step(
         &mut scratch,
         &mut parameters,
@@ -545,6 +578,27 @@ fn native_hnet_step_updates_the_outer_and_inner_parameters() -> AppResult {
             assert_eq!(loss, 0.0);
         } else {
             assert!(loss.is_finite() && loss > 0.0);
+        }
+    }
+    if packed {
+        let [start, end] = batch.document_spans[1];
+        let length = end - start;
+        let mut independent = super::bytes::ByteBatch::empty(2, 128)?;
+        independent.inputs[..length as usize].copy_from_slice(&batch.inputs[start as usize..end as usize]);
+        independent.targets[..length as usize].copy_from_slice(&batch.targets[start as usize..end as usize]);
+        independent.lengths[0] = length;
+        independent.document_spans.push([0, length]);
+        independent.raw_bytes = texts[1].len() as u32;
+        independent.scored_targets = length;
+        let independent_scores = trainer.score_hnet_bytes(
+            &mut scratch, &independent, averaged.embedding, averaged.hierarchy(),
+            RatioObjective { target: 4.0, weight: 0.03 },
+        )?;
+        for (&packed_loss, &isolated_loss) in losses.losses[start as usize..end as usize]
+            .iter().zip(&independent_scores.losses[..length as usize])
+        {
+            assert!((packed_loss - isolated_loss).abs() < 2.0e-4,
+                "packed document loss {packed_loss} differs from isolated loss {isolated_loss}");
         }
     }
     let weights = averaged.hierarchy();

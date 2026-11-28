@@ -77,6 +77,7 @@ pub enum Gpt2BackwardInput<'a, 'out> {
 }
 
 pub struct Gpt2BackwardArgs<'a, 'scratch, 'out> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub stream: &'a CudaStream,
     pub modules: Gpt2BackwardModules<'a>,
     pub input: Gpt2BackwardInput<'a, 'out>,

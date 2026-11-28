@@ -1,6 +1,7 @@
 mod activations;
 mod backward;
 mod config;
+mod documents;
 mod random;
 mod tensor;
 mod types;
@@ -32,6 +33,7 @@ pub use backward::{
 };
 
 pub use config::AttentionDims;
+pub use documents::BackboneDocuments;
 pub use config::{
     GPT2_ATTENTION_BACKWARD_TILE_BUDGET, GPT2_BATCH_SIZE, GPT2_BOUNDED_SWIGLU,
     GPT2_BOUNDED_SWIGLU_ENGRAM_MHC, GPT2_CANON_KERNEL_SIZE, GPT2_CANON_WEIGHT_COUNT,

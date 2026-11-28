@@ -54,6 +54,7 @@ pub struct AttentionProjectionTensors<'a> {
 }
 
 pub struct AttentionForwardArgs<'a, 'scratch> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub value_rms: &'a rust_kernels_cuda::value_rms::ValueRmsModule,
     pub value_projection_observer: Option<&'a dyn ValueProjectionObserver>,
     pub block_index: usize,
