@@ -1,5 +1,6 @@
 use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 use gpt2_nvfp4::{GPT2_N_EMBD, GPT2_TOKEN_ROWS, LinearScratch};
+use rust_kernels_cuda::engram_multi::GATE_BACKWARD_TILE_WIDTH;
 
 // Engram insertions execute serially on Runtime::stream. Their forward tapes
 // and parameter gradients remain separate; these temporaries die at the end of
@@ -23,7 +24,14 @@ impl BackwardScratch {
         Ok(Self {
             linear: LinearScratch::new(s, memory, GPT2_N_EMBD)?,
             d_un: DeviceBuffer::zeroed(s, total)?,
-            d_u: DeviceBuffer::zeroed(s, total)?,
+            d_u: DeviceBuffer::zeroed(
+                s,
+                if streams == 4 && GPT2_N_EMBD <= GATE_BACKWARD_TILE_WIDTH {
+                    0
+                } else {
+                    total
+                },
+            )?,
             d_keys: (0..streams)
                 .map(|_| DeviceBuffer::zeroed(s, single))
                 .collect::<Result<_, _>>()?,

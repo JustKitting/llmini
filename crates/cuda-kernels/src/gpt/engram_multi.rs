@@ -7,6 +7,7 @@ use crate::{
 };
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, thread};
 const T: u32 = 256;
+pub const GATE_BACKWARD_TILE_WIDTH: usize = 2048;
 #[inline(always)]
 fn sig(x: f32) -> f32 {
     1.0 / (1.0 + exp_f32(-x))
@@ -314,6 +315,100 @@ pub mod kernels {
         gk: &[f32],
         stats: &[f32],
         du: &[f32],
+        direct: DisjointSlice<f32>,
+        dk0: DisjointSlice<f32>,
+        dk1: DisjointSlice<f32>,
+        dk2: DisjointSlice<f32>,
+        dk3: DisjointSlice<f32>,
+        dv: DisjointSlice<f32>,
+        d_dot: DisjointSlice<f32>,
+        n: u32,
+        d: u32,
+    ) {
+        gate_backward::<false>(
+            h,
+            k,
+            v,
+            gh,
+            gk,
+            stats,
+            du,
+            &[],
+            &[],
+            &[],
+            &[],
+            direct,
+            dk0,
+            dk1,
+            dk2,
+            dk3,
+            dv,
+            d_dot,
+            n,
+            d,
+        );
+    }
+
+    /// Keep the normalization adjoint on chip until both gate consumers finish.
+    #[kernel]
+    pub fn engram4_gate_norm_backward_kernel(
+        h: &[f32],
+        k: &[f32],
+        v: &[f32],
+        gh: &[f32],
+        gk: &[f32],
+        stats: &[f32],
+        u: &[f32],
+        dun: &[f32],
+        gu: &[f32],
+        inv_u: &[f32],
+        direct: DisjointSlice<f32>,
+        dk0: DisjointSlice<f32>,
+        dk1: DisjointSlice<f32>,
+        dk2: DisjointSlice<f32>,
+        dk3: DisjointSlice<f32>,
+        dv: DisjointSlice<f32>,
+        d_dot: DisjointSlice<f32>,
+        n: u32,
+        d: u32,
+    ) {
+        gate_backward::<true>(
+            h,
+            k,
+            v,
+            gh,
+            gk,
+            stats,
+            &[],
+            u,
+            dun,
+            gu,
+            inv_u,
+            direct,
+            dk0,
+            dk1,
+            dk2,
+            dk3,
+            dv,
+            d_dot,
+            n,
+            d,
+        );
+    }
+
+    #[inline(always)]
+    fn gate_backward<const FUSED_NORM: bool>(
+        h: &[f32],
+        k: &[f32],
+        v: &[f32],
+        gh: &[f32],
+        gk: &[f32],
+        stats: &[f32],
+        du: &[f32],
+        u: &[f32],
+        dun: &[f32],
+        gu: &[f32],
+        inv_u: &[f32],
         mut direct: DisjointSlice<f32>,
         mut dk0: DisjointSlice<f32>,
         mut dk1: DisjointSlice<f32>,
@@ -324,8 +419,9 @@ pub mod kernels {
         n: u32,
         d: u32,
     ) {
+        static mut NORM_ADJOINT: SharedArray<f32, GATE_BACKWARD_TILE_WIDTH> = SharedArray::UNINIT;
         let token = thread::blockIdx_x();
-        if token >= n {
+        if token >= n || (FUSED_NORM && d as usize > GATE_BACKWARD_TILE_WIDTH) {
             return;
         }
         let t = thread::threadIdx_x();
@@ -344,10 +440,34 @@ pub mod kernels {
             let r = token * 4 + stream;
             let b = (r * d) as usize;
             let gamma_base = (stream * d) as usize;
+            let (inv, mean) = if FUSED_NORM {
+                let mut correction = 0.;
+                let mut j = t;
+                while j < d {
+                    let i = b + j as usize;
+                    correction += u[i] * dun[i] * gu[gamma_base + j as usize];
+                    j += T;
+                }
+                let inv = inv_u[r as usize];
+                (inv, sum(s, correction) * inv * inv / d as f32)
+            } else {
+                (0., 0.)
+            };
             let mut a = 0.;
             let mut j = t;
             while j < d {
-                a += du[b + j as usize] * v[value_base + j as usize];
+                let i = b + j as usize;
+                let adjoint = if FUSED_NORM {
+                    let residual = unsafe { *direct.get_unchecked_mut(i) };
+                    let adjoint =
+                        residual + inv * (dun[i] * gu[gamma_base + j as usize] - u[i] * mean);
+                    // The same lane reads this slot when combining the shared value gradient.
+                    unsafe { NORM_ADJOINT[j as usize] = adjoint };
+                    adjoint
+                } else {
+                    du[i]
+                };
+                a += adjoint * v[value_base + j as usize];
                 j += T;
             }
             let ih = stats[(r * 4) as usize];
@@ -381,6 +501,11 @@ pub mod kernels {
             j = t;
             while j < d {
                 let i = b + j as usize;
+                let adjoint = if FUSED_NORM {
+                    unsafe { NORM_ADJOINT[j as usize] }
+                } else {
+                    du[i]
+                };
                 unsafe {
                     *direct.get_unchecked_mut(i) += ih
                         * (g * k[i]
@@ -396,9 +521,9 @@ pub mod kernels {
                             * gk[gamma_base + j as usize]
                             - k[i] * mk);
                     if stream == 0 {
-                        *dv.get_unchecked_mut(value_base + j as usize) = du[i] * gate;
+                        *dv.get_unchecked_mut(value_base + j as usize) = adjoint * gate;
                     } else {
-                        *dv.get_unchecked_mut(value_base + j as usize) += du[i] * gate;
+                        *dv.get_unchecked_mut(value_base + j as usize) += adjoint * gate;
                     }
                 }
                 j += T;

@@ -277,6 +277,47 @@ fn check_four_stream_adjoint(dilation: usize) -> Result<(), Box<dyn Error>> {
         N as u32,
         D as u32,
     )?;
+    let separate_adjoint = [&dh, dk0, dk1, dk2, dk3, &dv, &dot]
+        .map(|buffer| buffer.to_host_vec(&stream))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut dh = DeviceBuffer::from_host(&stream, &upstream)?;
+    module.engram4_gate_norm_backward_kernel(
+        &stream,
+        rows(N),
+        &hidden,
+        &b[1],
+        &b[2],
+        &b[3],
+        &b[4],
+        &stats,
+        &u,
+        &dun,
+        &b[5],
+        &inv,
+        &mut dh,
+        dk0,
+        dk1,
+        dk2,
+        dk3,
+        &mut dv,
+        &mut dot,
+        N as u32,
+        D as u32,
+    )?;
+    for (actual, expected) in [&dh, dk0, dk1, dk2, dk3, &dv, &dot]
+        .into_iter()
+        .zip(separate_adjoint)
+    {
+        let actual = actual.to_host_vec(&stream)?;
+        assert!(
+            actual
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(expected.iter().map(|x| x.to_bits())),
+            "gate/norm fusion must preserve every residual, key, value and gate adjoint"
+        );
+    }
     let mut dgh = DeviceBuffer::zeroed(&stream, S * D)?;
     let mut dgk = DeviceBuffer::zeroed(&stream, S * D)?;
     let mut dgu = DeviceBuffer::zeroed(&stream, S * D)?;

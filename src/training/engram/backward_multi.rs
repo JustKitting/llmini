@@ -3,6 +3,7 @@ use super::*;
 use crate::training::runtime::Runtime;
 use gpt2_nvfp4::GPT2_N_EMBD;
 use rust_kernels_cuda::{
+    engram_multi::GATE_BACKWARD_TILE_WIDTH,
     linear_backward::{
         LinearBackwardInputTranspose, LinearBackwardMsEdenArgs, LinearBackwardWeightTranspose,
     },
@@ -39,43 +40,69 @@ impl Module {
             self.seq,
             self.cfg.convolution_dilation,
         )?;
-        multi.engram4_norm_backward_kernel(
-            s,
-            rows(n * 4),
-            &self.gated,
-            &scratch.d_un,
-            &w.fp[2].weight,
-            &self.inv_u,
-            dres,
-            &mut scratch.d_u,
-            n,
-            d,
-        )?;
         // One token block sums all four dV contributions before shared V's
         // only dense backward. Direct residual/query gradients add in place.
         let [d_key0, d_key1, d_key2, d_key3] = scratch.d_keys.as_mut_slice() else {
             return Err(DriverError(1));
         };
-        multi.engram4_gate_backward_kernel(
-            s,
-            rows(n),
-            &self.hidden,
-            &self.key,
-            &self.value,
-            &w.fp[0].weight,
-            &w.fp[1].weight,
-            &self.stats,
-            &scratch.d_u,
-            dres,
-            d_key0,
-            d_key1,
-            d_key2,
-            d_key3,
-            &mut scratch.d_value,
-            &mut scratch.d_dot,
-            n,
-            d,
-        )?;
+        if GPT2_N_EMBD <= GATE_BACKWARD_TILE_WIDTH {
+            multi.engram4_gate_norm_backward_kernel(
+                s,
+                rows(n),
+                &self.hidden,
+                &self.key,
+                &self.value,
+                &w.fp[0].weight,
+                &w.fp[1].weight,
+                &self.stats,
+                &self.gated,
+                &scratch.d_un,
+                &w.fp[2].weight,
+                &self.inv_u,
+                dres,
+                d_key0,
+                d_key1,
+                d_key2,
+                d_key3,
+                &mut scratch.d_value,
+                &mut scratch.d_dot,
+                n,
+                d,
+            )?;
+        } else {
+            multi.engram4_norm_backward_kernel(
+                s,
+                rows(n * 4),
+                &self.gated,
+                &scratch.d_un,
+                &w.fp[2].weight,
+                &self.inv_u,
+                dres,
+                &mut scratch.d_u,
+                n,
+                d,
+            )?;
+            multi.engram4_gate_backward_kernel(
+                s,
+                rows(n),
+                &self.hidden,
+                &self.key,
+                &self.value,
+                &w.fp[0].weight,
+                &w.fp[1].weight,
+                &self.stats,
+                &scratch.d_u,
+                dres,
+                d_key0,
+                d_key1,
+                d_key2,
+                d_key3,
+                &mut scratch.d_value,
+                &mut scratch.d_dot,
+                n,
+                d,
+            )?;
+        }
         let [gh, gk, gu, gw] = &mut self.fg;
         multi.engram4_parameter_backward_kernel(
             s,
