@@ -119,6 +119,7 @@ impl TcScratchBuffers {
 
     pub fn args(&mut self) -> CausalAttentionBackwardTcScratch<'_> {
         CausalAttentionBackwardTcScratch {
+            reuse_score_storage: false,
             q_f32: &mut self.q_f32,
             k_f32: &mut self.k_f32,
             v_f32: &mut self.v_f32,

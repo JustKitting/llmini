@@ -9,6 +9,7 @@ use super::scratch::AttentionCoreScratch;
 use crate::{GPT2_BATCH_SIZE, GPT2_FULL_ATTENTION_WINDOW, GPT2_N_EMBD, GPT2_N_HEAD, GPT2_N_LAYER, GPT2_SEQ_LEN};
 
 pub struct AttentionCoreScratchBuffers {
+    reuse_score_storage: bool,
     softmax_d: DeviceBuffer<f32>,
     qk_norm_max: DeviceBuffer<f32>,
     q: DeviceBuffer<f32>,
@@ -37,18 +38,25 @@ pub struct AttentionCoreScratchBuffers {
 
 impl AttentionCoreScratchBuffers {
     pub fn new(stream: &CudaStream) -> Result<Self, DriverError> {
-        Self::new_backbone(stream, GPT2_SEQ_LEN)
+        Self::new_backbone(stream, GPT2_SEQ_LEN, false)
     }
 
     /// Reserve one causal band for each attention matrix and retain the
     /// capacity required by the compact KDA path.
-    pub fn new_with_windowed_attention(stream: &CudaStream) -> Result<Self, DriverError> {
+    pub fn new_with_windowed_attention(
+        stream: &CudaStream,
+        reuse_score_storage: bool,
+    ) -> Result<Self, DriverError> {
         let columns =
             windowed_score_columns(GPT2_SEQ_LEN as u32, GPT2_FULL_ATTENTION_WINDOW as u32) as usize;
-        Self::new_backbone(stream, columns)
+        Self::new_backbone(stream, columns, reuse_score_storage)
     }
 
-    fn new_backbone(stream: &CudaStream, score_columns: usize) -> Result<Self, DriverError> {
+    fn new_backbone(
+        stream: &CudaStream,
+        score_columns: usize,
+        reuse_score_storage: bool,
+    ) -> Result<Self, DriverError> {
         let compact = GPT2_BATCH_SIZE * GPT2_SEQ_LEN * GPT2_N_EMBD;
         let batch_head_rows = GPT2_BATCH_SIZE * GPT2_N_HEAD * GPT2_SEQ_LEN;
         let matrix_storage = (batch_head_rows * score_columns).max(compact);
@@ -59,6 +67,7 @@ impl AttentionCoreScratchBuffers {
             batch_head_rows,
             2 * GPT2_N_LAYER * GPT2_N_HEAD,
             matrix_storage,
+            reuse_score_storage,
         )
     }
 
@@ -84,6 +93,7 @@ impl AttentionCoreScratchBuffers {
             head_rows as usize,
             2 * heads as usize,
             0,
+            false,
         )
     }
 
@@ -94,8 +104,10 @@ impl AttentionCoreScratchBuffers {
         batch_head_rows: usize,
         qk_norm_count: usize,
         separate_forward_storage: usize,
+        reuse_score_storage: bool,
     ) -> Result<Self, DriverError> {
         Ok(Self {
+            reuse_score_storage,
             softmax_d: DeviceBuffer::zeroed(stream, batch_head_rows)?,
             qk_norm_max: DeviceBuffer::zeroed(stream, qk_norm_count)?,
             q: DeviceBuffer::zeroed(stream, compact)?,
@@ -111,7 +123,10 @@ impl AttentionCoreScratchBuffers {
             p: DeviceBuffer::zeroed(stream, compact)?,
             ds: DeviceBuffer::zeroed(stream, compact)?,
             p_half: DeviceBuffer::zeroed(stream, separate_forward_storage)?,
-            ds_half: DeviceBuffer::zeroed(stream, matrix_storage)?,
+            ds_half: DeviceBuffer::zeroed(
+                stream,
+                if reuse_score_storage { compact } else { matrix_storage },
+            )?,
             d_q: DeviceBuffer::zeroed(stream, compact)?,
             d_k: DeviceBuffer::zeroed(stream, compact)?,
             d_v: DeviceBuffer::zeroed(stream, compact)?,
@@ -128,6 +143,7 @@ impl AttentionCoreScratchBuffers {
             softmax_d: &mut self.softmax_d,
             qk_norm_max: &mut self.qk_norm_max,
             tc: CausalAttentionBackwardTcScratch {
+                reuse_score_storage: self.reuse_score_storage,
                 q_f32: &mut self.q,
                 k_f32: &mut self.k,
                 v_f32: &mut self.v,

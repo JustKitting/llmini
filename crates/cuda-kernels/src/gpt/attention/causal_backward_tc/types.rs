@@ -5,6 +5,7 @@ use crate::f16_tc_matmul::F16TcMatmulModule;
 use crate::nvfp4::Nvfp4DeviceTensor;
 
 pub struct CausalAttentionBackwardTcScratch<'a> {
+    pub reuse_score_storage: bool,
     pub q_f32: &'a mut DeviceBuffer<f32>,
     pub k_f32: &'a mut DeviceBuffer<f32>,
     pub v_f32: &'a mut DeviceBuffer<f32>,
@@ -84,6 +85,7 @@ impl CausalAttentionBackwardTcArgs<'_, '_, '_> {
 impl<'a> CausalAttentionBackwardTcScratch<'a> {
     pub fn reborrow(&mut self) -> CausalAttentionBackwardTcScratch<'_> {
         CausalAttentionBackwardTcScratch {
+            reuse_score_storage: self.reuse_score_storage,
             q_f32: self.q_f32,
             k_f32: self.k_f32,
             v_f32: self.v_f32,

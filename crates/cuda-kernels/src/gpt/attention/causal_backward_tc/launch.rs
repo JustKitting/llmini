@@ -159,6 +159,20 @@ impl AttentionModule {
         }
         if reuse_forward_probs {
             let probs_half = forward_probs_f16.unwrap_or(&*scratch.p_half);
+            let mut score_storage;
+            let ds_half = if scratch.reuse_score_storage {
+                // Only the saved probabilities are read in this branch.
+                // Forward scores are dead and the same stream orders all uses.
+                score_storage = unsafe {
+                    crate::kda_launch::BorrowedHalfScratch::new(
+                        &*scratch.scores,
+                        scratch.scores.len(),
+                    )
+                };
+                &mut *score_storage
+            } else {
+                &mut *scratch.ds_half
+            };
             if backward_tile_budget > 0.0 {
                 let tiles = seq_len.div_ceil(CTA_M);
                 kernels.sparsify_attention_probs_f16_kernel(
@@ -177,7 +191,7 @@ impl AttentionModule {
                     probs_half,
                     softmax_d,
                     &*scratch.p,
-                    &mut *scratch.ds_half,
+                    ds_half,
                 )?;
                 if selective_attention {
                     assert!(
@@ -196,7 +210,7 @@ impl AttentionModule {
                     kernels.selective_attention_row_sums_sparse_kernel(
                         stream,
                         linear_config(packed_selective_scores, SELECTIVE_ROW_SUM_THREADS_PER_BLOCK),
-                        &*scratch.ds_half,
+                        &*ds_half,
                         &*scratch.p,
                         &mut *scratch.ds,
                         params,
@@ -210,7 +224,7 @@ impl AttentionModule {
                         qkv,
                         &*scratch.p,
                         &*scratch.ds,
-                        &mut *scratch.ds_half,
+                        ds_half,
                         params,
                     )?;
                     let tiles = seq_len.div_ceil(CTA_M);
@@ -225,7 +239,7 @@ impl AttentionModule {
                     )?;
                     run_qk_grad_matmuls_sparse(
                         &tc_ctx,
-                        &*scratch.ds_half,
+                        &*ds_half,
                         &*scratch.q,
                         &*scratch.k,
                         &*scratch.p,
@@ -235,7 +249,7 @@ impl AttentionModule {
                 } else {
                     run_grad_matmuls_sparse(
                         &tc_ctx,
-                        &*scratch.ds_half,
+                        &*ds_half,
                         &*scratch.q,
                         &*scratch.k,
                         &*scratch.d_out,
@@ -254,7 +268,7 @@ impl AttentionModule {
                     &*scratch.v,
                     probs_half,
                     softmax_d,
-                    &mut *scratch.ds_half,
+                    ds_half,
                 )?;
                 if selective_attention {
                     assert!(
@@ -264,7 +278,7 @@ impl AttentionModule {
                     kernels.selective_attention_row_sums_dense_kernel(
                         stream,
                         linear_config(packed_selective_scores, SELECTIVE_ROW_SUM_THREADS_PER_BLOCK),
-                        &*scratch.ds_half,
+                        &*ds_half,
                         &mut *scratch.ds,
                         params,
                     )?;
@@ -276,13 +290,17 @@ impl AttentionModule {
                         ),
                         qkv,
                         &*scratch.ds,
-                        &mut *scratch.ds_half,
+                        ds_half,
                         params,
                     )?;
                 }
-                run_grad_matmuls(&tc_ctx, &mut scratch, forward_probs_f16)?;
+                run_grad_matmuls(
+                    &tc_ctx, ds_half, scratch.q, scratch.k, scratch.d_out,
+                    probs_half, scratch.d_q, scratch.d_k, scratch.d_v,
+                )?;
             }
         } else {
+            assert!(!scratch.reuse_score_storage, "recomputed probabilities need independent score and derivative buffers");
             run_pair_scores(&tc_ctx, &mut scratch)?;
             kernels.attention_prob_ds_f16_kernel(
                 stream,
@@ -295,7 +313,10 @@ impl AttentionModule {
                 scratch.ds_half,
                 params,
             )?;
-            run_grad_matmuls(&tc_ctx, &mut scratch, None)?;
+            run_grad_matmuls(
+                &tc_ctx, scratch.ds_half, scratch.q, scratch.k, scratch.d_out,
+                scratch.p_half, scratch.d_q, scratch.d_k, scratch.d_v,
+            )?;
         }
         assert_eq!(
             params.embedding_dim,

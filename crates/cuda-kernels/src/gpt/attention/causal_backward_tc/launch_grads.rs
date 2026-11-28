@@ -5,19 +5,24 @@ use super::matmul::{
     run_tc_matmul_a_transposed_rhs_sparse, run_tc_matmul_a_transposed_rhs_sparse_scaled,
     run_tc_matmul_rhs, run_tc_matmul_rhs_sparse,
 };
-use super::types::CausalAttentionBackwardTcScratch;
-
+#[expect(clippy::too_many_arguments, reason = "attention gradient buffers are explicit")]
 pub(super) fn run_grad_matmuls(
     ctx: &AttentionTcMatmulContext<'_>,
-    scratch: &mut CausalAttentionBackwardTcScratch<'_>,
-    forward_probs_f16: Option<&DeviceBuffer<u16>>,
+    ds: &DeviceBuffer<u16>,
+    q: &DeviceBuffer<u16>,
+    k: &DeviceBuffer<u16>,
+    d_out: &DeviceBuffer<u16>,
+    probs: &DeviceBuffer<u16>,
+    d_q: &mut DeviceBuffer<f32>,
+    d_k: &mut DeviceBuffer<f32>,
+    d_v: &mut DeviceBuffer<f32>,
 ) -> Result<(), DriverError> {
     run_tc_matmul_rhs(
         ctx.stream,
         ctx.tc_module,
-        scratch.ds_half,
-        scratch.k,
-        scratch.d_q,
+        ds,
+        k,
+        d_q,
         ctx.batch_head,
         ctx.seq_len,
         ctx.head_dim,
@@ -27,17 +32,16 @@ pub(super) fn run_grad_matmuls(
     run_tc_matmul_a_transposed_rhs(
         ctx.stream,
         ctx.tc_module,
-        scratch.ds_half,
-        scratch.q,
-        scratch.d_k,
+        ds,
+        q,
+        d_k,
         ctx.batch_head,
         ctx.seq_len,
         ctx.head_dim,
         ctx.seq_len,
         ctx.attention_window,
     )?;
-    let probs_half = forward_probs_f16.unwrap_or(&*scratch.p_half);
-    run_v_grad_matmul(ctx, probs_half, scratch.d_out, None, scratch.d_v)
+    run_v_grad_matmul(ctx, probs, d_out, None, d_v)
 }
 
 #[expect(

@@ -91,6 +91,7 @@ impl AttentionModule {
         );
         let mm = kda_launch::MatmulRunner::new(stream, tc_module, dims.chunk_batch);
         let CausalAttentionBackwardTcScratch {
+            reuse_score_storage: _,
             q_f32: qg,
             k_f32: kg,
             v_f32: vbeta,
