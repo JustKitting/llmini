@@ -32,20 +32,30 @@ pub struct BlockTapeBuffers {
 }
 
 impl BlockTapeBuffers {
-    pub fn new(stream: &CudaStream, block_index: usize) -> Result<Self, DriverError> {
+    pub fn new(
+        stream: &CudaStream,
+        block_index: usize,
+        cache_kda: bool,
+    ) -> Result<Self, DriverError> {
+        let full_attention = uses_full_attention(block_index);
+        let kda_intermediate = || {
+            (cache_kda && !full_attention)
+                .then(|| zero(stream, HiddenState::LEN))
+                .transpose()
+        };
         Ok(Self {
             ln_1: LayerNormTapeBuffers::new(stream)?,
             qkv_input: RowwiseTapeBuffers::gpt2_rows(stream, HiddenState::LEN)?,
             qkv: zero(stream, QkvActivation::LEN)?,
             attention_out: zero(stream, HiddenState::LEN)?,
-            headwise_gate_input: if !uses_full_attention(block_index)
+            headwise_gate_input: if !full_attention
                 && (attention_headwise_gate_enabled() || uses_exclusive_self_attention(false))
             {
                 Some(zero(stream, HiddenState::LEN)?)
             } else {
                 None
             },
-            attention_probs: if uses_full_attention(block_index) && block_index != GPT2_N_LAYER - 1
+            attention_probs: if full_attention && block_index != GPT2_N_LAYER - 1
             {
                 Some(zero(
                     stream,
@@ -57,26 +67,10 @@ impl BlockTapeBuffers {
             } else {
                 None
             },
-            kda_v_new: if uses_full_attention(block_index) {
-                None
-            } else {
-                Some(zero(stream, HiddenState::LEN)?)
-            },
-            kda_akk_inv: if uses_full_attention(block_index) {
-                None
-            } else {
-                Some(zero(stream, HiddenState::LEN)?)
-            },
-            kda_w: if uses_full_attention(block_index) {
-                None
-            } else {
-                Some(zero(stream, HiddenState::LEN)?)
-            },
-            kda_aqk: if uses_full_attention(block_index) {
-                None
-            } else {
-                Some(zero(stream, HiddenState::LEN)?)
-            },
+            kda_v_new: kda_intermediate()?,
+            kda_akk_inv: kda_intermediate()?,
+            kda_w: kda_intermediate()?,
+            kda_aqk: kda_intermediate()?,
             attention_log_sum_exp: zero(stream, AttentionLogSumExp::LEN)?,
             c_proj_input: RowwiseTapeBuffers::gpt2_rows(stream, HiddenState::LEN)?,
             ln_2: LayerNormTapeBuffers::new(stream)?,

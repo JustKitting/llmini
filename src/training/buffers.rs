@@ -103,7 +103,9 @@ impl TrainBuffers {
             next_latent_scratch: token_head
                 .then(|| NextLatScratchBuffers::new(stream))
                 .transpose()?,
-            tape: ForwardTapeBuffers::new(stream)?,
+            // Routed H-Net needs capacity for the longest chunk sequence in
+            // the batch. Its backward pass reconstructs the KDA intermediates.
+            tape: ForwardTapeBuffers::new(stream, token_head)?,
             backward,
             scratch: BackwardScratchBuffers::new(stream, token_head)?,
             optimizer: OptimizerScratch::new(stream)?,

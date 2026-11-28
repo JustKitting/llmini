@@ -12,9 +12,9 @@ pub struct ForwardTapeBuffers {
 }
 
 impl ForwardTapeBuffers {
-    pub fn new(stream: &CudaStream) -> Result<Self, DriverError> {
+    pub fn new(stream: &CudaStream, cache_kda: bool) -> Result<Self, DriverError> {
         Ok(Self {
-            blocks: block_array(|index| BlockTapeBuffers::new(stream, index))?,
+            blocks: block_array(|index| BlockTapeBuffers::new(stream, index, cache_kda))?,
             final_norm: LayerNormTapeBuffers::new(stream)?,
             lm_head_input: RowwiseTapeBuffers::gpt2_rows(stream, HiddenState::LEN)?,
         })
