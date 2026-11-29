@@ -682,7 +682,7 @@ fn qkv_weight_subnormal_scale_survives_csf_and_tensor_core_projection() -> Resul
     )?;
     let activation_global = DeviceBuffer::from_host(&stream, &[1.0; ROWS])?;
     let mut descriptors = TmaNvfp4DeviceScaleDescriptors::new(&stream)?;
-    tma.prepare_tma_nvfp4_csf_scales_into(
+    tma.prepare_tma_nvfp4_csf_weight_into(
         &stream,
         &activation,
         &activation_scales,
@@ -694,16 +694,22 @@ fn qkv_weight_subnormal_scale_survives_csf_and_tensor_core_projection() -> Resul
         &mut descriptors,
     )?;
     let mut projection = DeviceBuffer::zeroed(&stream, ROWS * QKV_DIM)?;
-    tma.gemm_tma_nvfp4_rowwise_a_scale_padded_output(
+    let bias_bytes = DeviceBuffer::zeroed(&stream, QKV_DIM / 2)?;
+    let bias_scales = DeviceBuffer::from_host(&stream, &csf::encode_host(&[], 1, QKV_DIM))?;
+    let bias_global = DeviceBuffer::from_host(&stream, &[1.0])?;
+    let bias = Nvfp4DeviceTensor::new(&bias_bytes, &bias_scales, &bias_global);
+    tma.gemm_tma_nvfp4_rowwise_a_scale_affine_columns(
         &stream,
         &descriptors,
         &mut projection,
+        bias,
         ROWS as u32,
         INPUT_DIM as u32,
         QKV_DIM as u32,
         QKV_DIM as u32,
         &activation_global,
         &global,
+        None,
     )?;
     for row in projection.to_host_vec(&stream)?.chunks_exact(QKV_DIM) {
         assert_eq!(&row[KEY..KEY + 4], &[0.005859375, -0.005859375, 0.0, 0.0]);
