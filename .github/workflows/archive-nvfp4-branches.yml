@@ -1,0 +1,30 @@
+name: Archive and prune older NVFP4 branches
+on:
+  push:
+    branches: [maintenance/llmini-nvfp4-cleanup-20261129]
+permissions:
+  contents: write
+concurrency:
+  group: llmini-branch-cleanup-20261129
+  cancel-in-progress: false
+jobs:
+  prune:
+    if: github.repository == 'JustKitting/llmini' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Archive verified tips and prune their branch names
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          directory="$RUNNER_TEMP/llmini"
+          git init --quiet --bare "$directory"
+          git -C "$directory" remote add origin "https://github.com/JustKitting/llmini.git"
+          git -C "$directory" fetch --no-tags origin "$GITHUB_SHA"
+          git -C "$directory" show "$GITHUB_SHA:branch-archive/prune-archived.sh" > "$RUNNER_TEMP/prune-archived.sh"
+          basic=$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 -w0)
+          printf '::add-mask::%s\n' "$basic"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="Authorization: Basic $basic"
+          bash "$RUNNER_TEMP/prune-archived.sh" "$directory" "$GITHUB_SHA" "$GITHUB_REF"
