@@ -27,6 +27,10 @@ pub(super) struct TrainArgs {
     #[arg(long, conflicts_with_all=["inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
     latent_feedback: bool,
 
+    /// Probability of a one-pass latent feedback update. The default is 0.15.
+    #[arg(long, requires = "latent_feedback", value_parser = pass_probability)]
+    pub(super) feedback_one_pass_probability: Option<f32>,
+
     /// Train four-stream mHC with independent attention/MLP mixers and a learned HyperHead.
     #[arg(long, conflicts_with_all=["latent_feedback","inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]
     mhc: bool,
@@ -144,6 +148,9 @@ impl TrainArgs {
         if self.latent_feedback {
             config.latent_feedback = true;
         }
+        if let Some(probability) = self.feedback_one_pass_probability {
+            config.feedback_one_pass_probability = probability;
+        }
         if self.mhc {
             config.mhc = true;
         }
@@ -168,6 +175,14 @@ impl TrainArgs {
         }
         config
     }
+}
+
+fn pass_probability(value: &str) -> Result<f32, String> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|&probability| crate::training::latent_feedback::valid_one_pass_probability(probability))
+        .ok_or_else(|| "expected a probability in [0, 1)".to_owned())
 }
 
 fn positive_seconds(value: &str) -> Result<f64, String> {

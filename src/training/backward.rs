@@ -83,10 +83,16 @@ impl Trainer {
     }
 
     pub fn train_step(&mut self, batch: &TokenBatch, sync_loss: bool) -> AppResult<TrainStats> {
-        let passes = self
-            .latent_feedback
-            .as_mut()
-            .map_or(1, |feedback| feedback.next_training_passes(self.base_seed));
+        let passes = if let Some(feedback) = &mut self.latent_feedback {
+            let weights = self
+                .uploaded
+                .latent_feedback
+                .as_ref()
+                .ok_or("latent feedback is missing its model weights")?;
+            feedback.next_training_passes(self.base_seed, weights.one_pass_probability)
+        } else {
+            1
+        };
         self.train_step_with_passes(batch, sync_loss, passes)
     }
 

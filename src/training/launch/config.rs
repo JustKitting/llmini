@@ -15,6 +15,7 @@ const DEFAULT_SHAKESPEARE_PROMPT: &str = "KING:";
 pub(in crate::training) struct TrainConfig {
     pub(in crate::training) seed: u64,
     pub(in crate::training) latent_feedback: bool,
+    pub(in crate::training) feedback_one_pass_probability: f32,
     pub(in crate::training) mhc: bool,
     pub(in crate::training) engram_mhc: bool,
     pub(in crate::training) engram_table_params: Option<usize>,
@@ -30,6 +31,7 @@ impl TrainConfig {
         Self {
             seed: env_u64("TRAIN_SEED").unwrap_or(DEFAULT_SEED),
             latent_feedback: env_bool("TRAIN_LATENT_FEEDBACK").unwrap_or(false),
+            feedback_one_pass_probability: crate::training::latent_feedback::ONE_PASS_PROBABILITY,
             mhc: super::super::mhc::enabled(),
             engram_mhc: super::super::engram::multistream_enabled(),
             engram_table_params: None,

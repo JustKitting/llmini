@@ -3,6 +3,7 @@ use cuda_core::DeviceBuffer;
 use gpt2_nvfp4::{GPT2_N_EMBD, Gpt2Rng};
 pub(crate) struct Weights {
     pub(crate) weight: UploadedNvfp4,
+    pub(crate) one_pass_probability: f32,
 }
 impl Weights {
     pub(in crate::training) fn new(r: &Runtime, seed: u64) -> AppResult<Self> {
@@ -46,6 +47,9 @@ impl Weights {
             },
         )?;
         s.synchronize()?;
-        Ok(Self { weight })
+        Ok(Self {
+            weight,
+            one_pass_probability: super::ONE_PASS_PROBABILITY,
+        })
     }
 }

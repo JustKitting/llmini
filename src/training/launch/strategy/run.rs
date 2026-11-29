@@ -31,7 +31,7 @@ impl TrainConfig {
         {
             return Err("full recurrent KDA credit supports the standalone backbone or complete four-stream Engram/mHC graph".into());
         }
-        if self.engram_mhc {
+        let mut trainer = if self.engram_mhc {
             if self.latent_feedback {
                 Trainer::new_feedback_engram_mhc(self.seed, self.engram_table_params)
             } else if let Some(requested) = self.engram_table_params {
@@ -53,7 +53,11 @@ impl TrainConfig {
             Trainer::new_feedback(self.seed)
         } else {
             Trainer::new(self.seed)
+        }?;
+        if let Some(weights) = &mut trainer.uploaded.latent_feedback {
+            weights.one_pass_probability = self.feedback_one_pass_probability;
         }
+        Ok(trainer)
     }
 }
 

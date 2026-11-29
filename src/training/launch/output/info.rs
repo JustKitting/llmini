@@ -546,7 +546,7 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
         push_info(
             &mut info,
             "latent_feedback_one_pass_probability",
-            crate::training::latent_feedback::ONE_PASS_PROBABILITY,
+            config.feedback_one_pass_probability,
         );
         push_info(
             &mut info,

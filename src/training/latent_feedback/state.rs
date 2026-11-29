@@ -90,8 +90,8 @@ impl Feedback {
         })
     }
 
-    pub(in crate::training) fn next_training_passes(&mut self, seed: u64) -> usize {
-        super::sample_training_passes(seed, &mut self.next_training_attempt)
+    pub(in crate::training) fn next_training_passes(&mut self, seed: u64, probability: f32) -> usize {
+        super::sample_training_passes(seed, &mut self.next_training_attempt, probability)
     }
 
     pub fn named_gradients(&self) -> Vec<(&str, &DeviceBuffer<f32>)> {

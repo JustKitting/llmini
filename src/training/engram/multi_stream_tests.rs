@@ -43,6 +43,7 @@ fn native_full_credit_engram_mhc_launcher_complete_graph_checkpoint_and_causalit
     let config = crate::training::launch::TrainConfig {
         seed: 0x47505432,
         latent_feedback: false,
+        feedback_one_pass_probability: crate::training::latent_feedback::ONE_PASS_PROBABILITY,
         mhc: true,
         engram_mhc: true,
         engram_table_params: None,

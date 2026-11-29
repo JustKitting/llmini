@@ -49,6 +49,7 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
     let config = TrainConfig {
         seed: 0x47505432,
         latent_feedback: true,
+        feedback_one_pass_probability: 0.31,
         mhc: combined,
         engram_mhc: combined,
         engram_table_params: combined.then_some(500_000_000),
@@ -223,7 +224,16 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
     crate::checkpoint::write_uploaded_model_to(&t.runtime.stream, &t.uploaded, &mut checkpoint)?;
     drop(b);
     drop(t);
-    let mut t = Trainer::from_checkpoint_reader(config.seed.wrapping_add(1), checkpoint.as_slice())?;
+    let mut t =
+        Trainer::from_checkpoint_reader(config.seed.wrapping_add(1), checkpoint.as_slice())?;
+    assert_eq!(
+        t.uploaded
+            .latent_feedback
+            .as_ref()
+            .unwrap()
+            .one_pass_probability,
+        0.31
+    );
     drop(checkpoint);
     let b = batch(&t)?;
     println!("feedback_test_stage=checkpoint_reload");
@@ -280,19 +290,21 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
 
 #[test]
 fn feedback_pass_sampler_is_deterministic_and_matches_reference_mix() {
-    let mut next_attempt = 0;
-    let mut replay_attempt = 0;
-    let count = (0..100_000)
-        .map(|_| {
-            let passes = sample_training_passes(0x47505432, &mut next_attempt);
-            assert_eq!(
-                passes,
-                sample_training_passes(0x47505432, &mut replay_attempt)
-            );
-            passes
-        })
-        .filter(|&passes| passes == 1)
-        .count();
-    assert_eq!(next_attempt, 100_000);
-    assert!((14500..15500).contains(&count), "one-pass count {count}");
+    for (probability, expected) in [(0.15, 14_500..15_500), (0.31, 30_500..31_500)] {
+        let mut next_attempt = 0;
+        let mut replay_attempt = 0;
+        let count = (0..100_000)
+            .map(|_| {
+                let passes = sample_training_passes(0x47505432, &mut next_attempt, probability);
+                assert_eq!(
+                    passes,
+                    sample_training_passes(0x47505432, &mut replay_attempt, probability)
+                );
+                passes
+            })
+            .filter(|&passes| passes == 1)
+            .count();
+        assert_eq!(next_attempt, 100_000);
+        assert!(expected.contains(&count), "one-pass count {count}");
+    }
 }

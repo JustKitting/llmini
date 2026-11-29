@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     AppResult,
-    training::latent_feedback::{EPSILON, EVAL_PASSES, ONE_PASS_PROBABILITY, Weights},
+    training::latent_feedback::{EPSILON, EVAL_PASSES, Weights, valid_one_pass_probability},
 };
 use cuda_core::CudaStream;
 use gpt2_nvfp4::GPT2_N_EMBD;
@@ -14,12 +14,12 @@ use std::{collections::HashMap, io::Write};
 
 pub(super) const TENSOR_COUNT: u32 = 2;
 
-fn config() -> Vec<f32> {
-    vec![
+fn config(one_pass_probability: f32) -> [f32; 6] {
+    [
         1.0,
         GPT2_N_EMBD as f32,
         EPSILON,
-        ONE_PASS_PROBABILITY,
+        one_pass_probability,
         EVAL_PASSES as f32,
         0.02,
     ]
@@ -30,7 +30,7 @@ pub(super) fn write(
     w: &Weights,
 ) -> AppResult {
     write_nv(writer, s, "latent_feedback.fusion.weight", &w.weight)?;
-    let values = config();
+    let values = config(w.one_pass_probability);
     let bytes = values
         .iter()
         .flat_map(|x| x.to_le_bytes())
@@ -44,7 +44,13 @@ pub(super) fn load(
     let c = tensors
         .remove("latent_feedback.config")
         .ok_or("missing feedback architecture descriptor")?;
-    let expected = config();
+    let probability = c
+        .bytes
+        .get(12..16)
+        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .filter(|&value| valid_one_pass_probability(value))
+        .ok_or("invalid checkpoint feedback pass probability")?;
+    let expected = config(probability);
     let bytes = expected
         .iter()
         .flat_map(|x| x.to_le_bytes())
@@ -59,5 +65,8 @@ pub(super) fn load(
     {
         return Err("feedback matrix shape/CSF layout mismatch".into());
     }
-    Ok(Weights { weight })
+    Ok(Weights {
+        weight,
+        one_pass_probability: probability,
+    })
 }

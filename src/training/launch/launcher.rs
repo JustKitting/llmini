@@ -67,6 +67,11 @@ pub(crate) fn launch_from_args() -> AppResult {
         );
     }
     let config = args.config();
+    if args.feedback_one_pass_probability.is_some()
+        && super::config::load_model_path().is_some()
+    {
+        return Err("an explicit feedback schedule requires fresh training".into());
+    }
     if args.bounded_swiglu_engram_mhc != gpt2_nvfp4::GPT2_BOUNDED_SWIGLU_ENGRAM_MHC {
         return Err("select --bounded-swiglu-engram-mhc --full-kda-backward with the matching GPT2_MLP_KIND=bounded-swiglu GPT2_KDA_BACKWARD=full native build".into());
     }

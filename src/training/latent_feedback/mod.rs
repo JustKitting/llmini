@@ -13,12 +13,16 @@ use cuda_core::{CudaStream, DeviceBuffer, DriverError};
 pub(crate) const EPSILON: f32 = 1e-5;
 pub(crate) const ONE_PASS_PROBABILITY: f32 = 0.15;
 pub(crate) const EVAL_PASSES: usize = 4;
-fn sample_training_passes(seed: u64, next_attempt: &mut u64) -> usize {
+pub(crate) fn valid_one_pass_probability(probability: f32) -> bool {
+    (0.0..1.0).contains(&probability)
+}
+
+fn sample_training_passes(seed: u64, next_attempt: &mut u64, probability: f32) -> usize {
     let attempt = *next_attempt;
     *next_attempt = attempt.wrapping_add(1);
     let mut r =
         gpt2_nvfp4::Gpt2Rng::new(seed ^ attempt.wrapping_mul(0x9e3779b97f4a7c15) ^ 0x4c4f524d);
-    if f64::from(r.next_u32()) / 4294967296.0 < f64::from(ONE_PASS_PROBABILITY) {
+    if f64::from(r.next_u32()) / 4294967296.0 < f64::from(probability) {
         1
     } else {
         2
