@@ -23,7 +23,7 @@ impl TrainConfig {
     pub(in crate::training) fn create_trainer(&self) -> AppResult<Trainer> {
         let layout = self.growth_plan()?.map_or_else(
             || LayerLayout::from(GPT2_N_LAYER),
-            |plan| LayerLayout {
+            |(plan, _)| LayerLayout {
                 depth: plan.depth(0),
                 inherit_block_policy: !self.depth_growth_positional_policy,
             },
@@ -66,7 +66,7 @@ impl TrainConfig {
             },
             self.engram_four_grams,
             layout,
-            self.depth_growth,
+            self.depth_growth.is_some(),
         )
     }
 }
@@ -109,7 +109,7 @@ impl CudaTrainingStrategy {
 
         while let Some(item) = train_iter.next() {
             let step = completed_steps;
-            if let Some(plan) = growth {
+            if let Some((plan, method)) = growth {
                 let depth = plan.depth(step);
                 let previous_depth = trainer.active_depth();
                 if depth != previous_depth {
@@ -122,7 +122,7 @@ impl CudaTrainingStrategy {
                         self.config.eval_repeats,
                     )?;
                     wall_clock.exclude(started.elapsed());
-                    trainer.select_training_depth(depth)?;
+                    trainer.select_training_depth(depth, method)?;
                     println!("depth_growth active_depth={depth} completed_attempts={step}");
                     let started = Instant::now();
                     let after = evaluate_validation(

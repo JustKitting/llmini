@@ -1,6 +1,6 @@
 use cuda_core::{CudaStream, DeviceBuffer, memory};
 use gpt2_nvfp4::{
-    GPT2_BATCH_SIZE, GPT2_N_HEAD, GPT2_N_LAYER, GPT2_SEQ_LEN, depth_growth::GrowthTransition,
+    GPT2_BATCH_SIZE, GPT2_N_HEAD, GPT2_N_LAYER, GPT2_SEQ_LEN, depth_growth::{GrowthMethod, GrowthTransition},
     exclusive_self_attention_enabled,
 };
 
@@ -8,9 +8,9 @@ use super::Trainer;
 use crate::training::launch::TrainConfig;
 use crate::{AppResult, training::TokenDataLoader};
 
-fn configured_growth_trainer(positional_policy: bool) -> AppResult<Trainer> {
+fn configured_growth_trainer(positional_policy: bool, method: GrowthMethod) -> AppResult<Trainer> {
     TrainConfig {
-        depth_growth: true,
+        depth_growth: Some(method),
         depth_growth_positional_policy: positional_policy,
         seed: 0x47505432,
         latent_feedback: false,
@@ -113,18 +113,24 @@ fn optimizer_clock(trainer: &Trainer) -> (u32, u32, String) {
 #[test]
 #[ignore = "uses the native B8/S2048 FineWeb/Engram/mHC CUDA trainer"]
 fn native_depth_growth_copies_state_and_reduces_only_active_parameters() -> AppResult {
-    verify_growth(false)
+    verify_growth(false, GrowthMethod::Lidas)
 }
 
 #[test]
 #[ignore = "uses the native B8/S2048 FineWeb/Engram/mHC CUDA trainer"]
 fn native_positional_growth_keeps_baseline_block_policies() -> AppResult {
-    verify_growth(true)
+    verify_growth(true, GrowthMethod::Lidas)
 }
 
-fn verify_growth(positional_policy: bool) -> AppResult {
+#[test]
+#[ignore = "uses the native B8/S2048 FineWeb/Engram/mHC CUDA trainer"]
+fn native_positional_midas_growth_copies_the_middle_block() -> AppResult {
+    verify_growth(true, GrowthMethod::Midas)
+}
+
+fn verify_growth(positional_policy: bool, method: GrowthMethod) -> AppResult {
     assert_eq!((GPT2_BATCH_SIZE, GPT2_SEQ_LEN, GPT2_N_LAYER), (8, 2048, 16));
-    let mut trainer = configured_growth_trainer(positional_policy)?;
+    let mut trainer = configured_growth_trainer(positional_policy, method)?;
     let expected_layout = |depth| super::LayerLayout {
         depth,
         inherit_block_policy: !positional_policy,
@@ -152,12 +158,12 @@ fn verify_growth(positional_policy: bool) -> AppResult {
     let mut previous = 0;
     for depth in [4, 8, 12, 16] {
         let clock = optimizer_clock(&trainer);
-        let copies = GrowthTransition::new(previous, depth)
+        let copies = GrowthTransition::new(previous, depth, method)
             .into_iter()
             .flat_map(GrowthTransition::copies)
             .map(|(source, destination)| Ok((destination, block_state(&trainer, source)?)))
             .collect::<AppResult<Vec<_>>>()?;
-        trainer.select_training_depth(depth)?;
+        trainer.select_training_depth(depth, method)?;
         assert_eq!(trainer.layer_layout(), expected_layout(depth));
         if positional_policy {
             assert_eq!(trainer.layer_layout().source_slot(depth - 1), depth - 1);
@@ -226,10 +232,10 @@ fn verify_growth(positional_policy: bool) -> AppResult {
 #[test]
 #[ignore = "uses the native NVFP4 CUDA evaluator and a partial Engram/mHC checkpoint"]
 fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
-    let mut trainer = configured_growth_trainer(false)?;
+    let mut trainer = configured_growth_trainer(false, GrowthMethod::Lidas)?;
     let windows = TokenDataLoader::fineweb_validation_tokens()?;
     let batch = trainer.batch_from_windows(&windows, crate::training::data::VALIDATION_WINDOWS)?;
-    trainer.select_training_depth(8)?;
+    trainer.select_training_depth(8, GrowthMethod::Lidas)?;
     trainer.materialize_evaluation_weights()?;
     let expected = trainer.eval_token_losses(&batch)?;
     assert!(expected.iter().all(|loss| loss.is_finite()));
@@ -240,7 +246,7 @@ fn partial_growth_checkpoint_replays_the_active_prefix() -> AppResult {
     let path = directory.join("model.ckpt");
     let result = (|| -> AppResult {
         trainer.save_model(&path)?;
-        trainer.select_training_depth(12)?;
+        trainer.select_training_depth(12, GrowthMethod::Lidas)?;
         assert_eq!(trainer.active_depth(), 12);
         trainer.load_model(&path)?;
         assert_eq!(trainer.layer_layout(), super::LayerLayout::grown(8));

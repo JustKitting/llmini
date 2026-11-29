@@ -2,6 +2,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 
 use clap::Parser;
+use gpt2_nvfp4::depth_growth::GrowthMethod;
 
 use super::config::TrainConfig;
 
@@ -10,6 +11,7 @@ use super::config::TrainConfig;
 #[command(version)]
 #[command(group(clap::ArgGroup::new("checkpoint_action").args(["evaluate_model","inspect_model","inspect_gradients","inspect_feedback_depths"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("evaluation_input").args(["validation_documents","validation_answers"]).multiple(false)))]
+#[command(group(clap::ArgGroup::new("growth_method").args(["depth_growth", "midas_depth_growth"])))]
 #[command(group(clap::ArgGroup::new("complete_engram").args(["engram_mhc","bounded_swiglu_engram_mhc","value_rms_engram_mhc","stationary_rope_engram_mhc"]).multiple(true)))]
 pub(super) struct TrainArgs {
     /// Hash-bound native replay record for a verified numerical graph repair.
@@ -79,8 +81,12 @@ pub(super) struct TrainArgs {
     #[arg(long, conflicts_with = "checkpoint_action")]
     depth_growth: bool,
 
+    /// Train with MIDAS whole-block growth and the same Prop-1 attempt budget.
+    #[arg(long, conflicts_with = "checkpoint_action")]
+    midas_depth_growth: bool,
+
     /// Use the same position-based normalization and MLP routing as the fixed-depth model.
-    #[arg(long, requires = "depth_growth")]
+    #[arg(long, requires = "growth_method")]
     depth_growth_positional_policy: bool,
 
     /// Training-time ceiling in seconds; overrides TRAIN_MAX_SECONDS.
@@ -154,7 +160,11 @@ pub(super) struct TrainArgs {
 impl TrainArgs {
     pub(super) fn config(&self) -> TrainConfig {
         let mut config = TrainConfig::from_env();
-        config.depth_growth = self.depth_growth;
+        config.depth_growth = if self.midas_depth_growth {
+            Some(GrowthMethod::Midas)
+        } else {
+            self.depth_growth.then_some(GrowthMethod::Lidas)
+        };
         config.depth_growth_positional_policy = self.depth_growth_positional_policy;
         if self.latent_feedback {
             config.latent_feedback = true;
@@ -204,20 +214,30 @@ mod depth_growth_cli_tests {
     #[test]
     fn depth_growth_is_opt_in_and_excludes_checkpoint_actions() {
         let base = TrainArgs::try_parse_from(["rust-kernels"]).unwrap();
-        assert!(!base.config().depth_growth);
-        let growth = TrainArgs::try_parse_from(["rust-kernels", "--depth-growth", "--steps", "20000"]).unwrap();
-        assert!(growth.config().depth_growth);
-        assert_eq!(growth.config().step_cap, 20_000);
-        assert!(!growth.config().depth_growth_positional_policy);
-        let positional = TrainArgs::try_parse_from([
-            "rust-kernels", "--depth-growth", "--depth-growth-positional-policy",
-        ]).unwrap();
-        assert!(positional.config().depth_growth_positional_policy);
+        assert_eq!(base.config().depth_growth, None);
+        for (flag, method) in [
+            ("--depth-growth", GrowthMethod::Lidas),
+            ("--midas-depth-growth", GrowthMethod::Midas),
+        ] {
+            let growth =
+                TrainArgs::try_parse_from(["rust-kernels", flag, "--steps", "15000"]).unwrap();
+            assert_eq!(growth.config().depth_growth, Some(method));
+            assert_eq!(growth.config().step_cap, 15_000);
+            assert!(!growth.config().depth_growth_positional_policy);
+            let positional = TrainArgs::try_parse_from([
+                "rust-kernels", flag, "--depth-growth-positional-policy",
+            ]).unwrap();
+            assert_eq!(positional.config().depth_growth, Some(method));
+            assert!(positional.config().depth_growth_positional_policy);
+            assert!(TrainArgs::try_parse_from([
+                "rust-kernels", flag, "--inspect-model", "model.ckpt",
+            ]).is_err());
+        }
         assert!(TrainArgs::try_parse_from([
             "rust-kernels", "--depth-growth-positional-policy",
         ]).is_err());
         assert!(TrainArgs::try_parse_from([
-            "rust-kernels", "--depth-growth", "--inspect-model", "model.ckpt",
+            "rust-kernels", "--depth-growth", "--midas-depth-growth",
         ]).is_err());
     }
 }

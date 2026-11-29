@@ -1,4 +1,4 @@
-//! LIDAS layer ancestry and Prop-1 timing for the four-layer hybrid cadence.
+//! LIDAS and MIDAS layer ancestry with Prop-1 timing.
 
 use crate::config::KIMI_FULL_ATTENTION_PERIOD as GROWTH;
 
@@ -45,6 +45,12 @@ pub struct GrowthPlan {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrowthMethod {
+    Lidas,
+    Midas,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GrowthTransition {
     previous_depth: usize,
     insert_at: usize,
@@ -85,14 +91,18 @@ impl GrowthPlan {
 }
 
 impl GrowthTransition {
-    pub fn new(previous_depth: usize, next_depth: usize) -> Option<Self> {
+    pub fn new(previous_depth: usize, next_depth: usize, method: GrowthMethod) -> Option<Self> {
         if previous_depth < GROWTH
             || !previous_depth.is_multiple_of(GROWTH)
             || previous_depth.checked_add(GROWTH)? != next_depth
         {
             return None;
         }
-        let insert_at = (previous_depth + GROWTH) / 2;
+        let insert_at = match method {
+            GrowthMethod::Lidas => next_depth / 2,
+            // Insert after the middle complete block (the earlier middle block at even depth).
+            GrowthMethod::Midas => (previous_depth / GROWTH).div_ceil(2) * GROWTH,
+        };
         Some(Self {
             previous_depth,
             insert_at,
@@ -140,7 +150,7 @@ mod tests {
     fn copied_blocks_keep_their_source_policy_at_each_stage() {
         let mut slots: Vec<_> = (0..GROWTH).collect();
         for depth in (GROWTH * 2..=GROWTH * 4).step_by(GROWTH) {
-            let transition = GrowthTransition::new(slots.len(), depth).unwrap();
+            let transition = GrowthTransition::new(slots.len(), depth, GrowthMethod::Lidas).unwrap();
             slots.resize(depth, usize::MAX);
             for (source, destination) in transition.copies() {
                 slots[destination] = slots[source];
@@ -162,14 +172,17 @@ mod tests {
 
     #[test]
     fn in_place_insertion_preserves_the_suffix_and_the_attention_kind() {
-        for (old, expected) in [
-            (4, vec![0, 1, 2, 3, 0, 1, 2, 3]),
-            (8, vec![0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7]),
-            (12, vec![0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11]),
+        for (method, old, expected) in [
+            (GrowthMethod::Lidas, 4, vec![0, 1, 2, 3, 0, 1, 2, 3]),
+            (GrowthMethod::Lidas, 8, vec![0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7]),
+            (GrowthMethod::Lidas, 12, vec![0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11]),
+            (GrowthMethod::Midas, 4, vec![0, 1, 2, 3, 0, 1, 2, 3]),
+            (GrowthMethod::Midas, 8, vec![0, 1, 2, 3, 0, 1, 2, 3, 4, 5, 6, 7]),
+            (GrowthMethod::Midas, 12, vec![0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11]),
         ] {
             let mut slots: Vec<_> = (0..old).collect();
             slots.resize(old + GROWTH, usize::MAX);
-            let insertion = GrowthTransition::new(old, slots.len()).unwrap();
+            let insertion = GrowthTransition::new(old, slots.len(), method).unwrap();
             for (source, destination) in insertion.copies() {
                 assert_eq!(
                     uses_full_attention(source),
