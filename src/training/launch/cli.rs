@@ -11,7 +11,7 @@ use super::config::TrainConfig;
 #[command(group(clap::ArgGroup::new("checkpoint_action").args(["evaluate_model","inspect_model","inspect_gradients","inspect_feedback_depths"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("evaluation_input").args(["validation_documents","validation_answers"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("model_evaluation").args(["evaluate_model","evaluate_hnet"]).multiple(false)))]
-#[command(group(clap::ArgGroup::new("hnet_action").args(["hnet_training_bytes","evaluate_hnet","replay_hnet_overflow"]).multiple(false)))]
+#[command(group(clap::ArgGroup::new("hnet_action").args(["hnet_training_bytes","evaluate_hnet","replay_hnet_overflow","replay_hnet_nonfinite"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("hnet_evaluation_input").args(["hnet_holdout_bytes","validation_answers"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("complete_engram").args(["engram_mhc","bounded_swiglu_engram_mhc","value_rms_engram_mhc","stationary_rope_engram_mhc"]).multiple(true)))]
 pub(super) struct TrainArgs {
@@ -63,6 +63,13 @@ pub(super) struct TrainArgs {
         "hnet_holdout_bytes", "validation_answers", "latent_feedback", "mhc", "complete_engram"
     ])]
     pub(super) replay_hnet_overflow: Option<PathBuf>,
+
+    /// Replay the failed CUDA backward pass from an H-Net nonfinite capture.
+    #[arg(long, conflicts_with_all = [
+        "dataset", "training_shards", "checkpoint_action", "steps", "max_seconds", "eval_interval",
+        "hnet_holdout_bytes", "validation_answers", "latent_feedback", "mhc", "complete_engram"
+    ])]
+    pub(super) replay_hnet_nonfinite: Option<PathBuf>,
 
     /// Train the complete latent-feedback architecture (replaces the Engram experiment).
     #[arg(long, conflicts_with_all=["inspect_model","inspect_gradients","evaluate_model","inspect_feedback_depths"])]

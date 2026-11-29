@@ -476,6 +476,81 @@ pub(in crate::training) fn replay_overflow(path: &Path) -> AppResult {
     Ok(())
 }
 
+#[derive(burn::serde::Deserialize)]
+#[serde(crate = "burn::serde")]
+struct NonfiniteCapture {
+    attempt: usize,
+    applied_updates: u32,
+    seed: u64,
+    outer_rng_state: u64,
+    backbone_rng_state: u64,
+    weights_view: String,
+    routed_context: u32,
+    routed_stride: u32,
+    ratio_target: f32,
+    ratio_loss_weight: f32,
+    batch: ByteBatch,
+}
+
+pub(in crate::training) fn replay_nonfinite(path: &Path) -> AppResult {
+    let capture: NonfiniteCapture =
+        serde_json::from_reader(BufReader::new(File::open(path.join("batch.json"))?))?;
+    let batch = &capture.batch;
+    if capture.weights_view != "represented_training"
+        || capture.routed_context as usize != GPT2_SEQ_LEN
+        || !capture.ratio_target.is_finite()
+        || capture.ratio_target <= 1.0
+        || !capture.ratio_loss_weight.is_finite()
+        || capture.ratio_loss_weight < 0.0
+        || capture.applied_updates as usize >= capture.attempt
+        || batch.scored_targets == 0
+        || batch.inputs.iter().any(|&token| token > BYTE_BOS)
+    {
+        return Err("invalid H-Net nonfinite capture".into());
+    }
+    let mut trainer =
+        Trainer::from_hnet_backbone_checkpoint(capture.seed, File::open(path.join(BACKBONE_FILE))?)?;
+    let snapshot = Snapshot::load(&trainer.runtime, &path.join(OUTER_FILE), OUTER_LAYERS)?;
+    let context = snapshot.byte_context.ok_or("missing captured H-Net byte context")?;
+    let mut parameters =
+        Parameters::new(&mut trainer, OUTER_LAYERS, capture.ratio_target, capture.seed, None)?;
+    let mut scratch = HierarchyScratch::new(
+        &trainer.runtime,
+        GPT2_BATCH_SIZE as u32,
+        context,
+        OUTER_WIDTH as u32,
+        snapshot.outer_rms_norm,
+    )?;
+    trainer.rng = Gpt2Rng::new(capture.backbone_rng_state);
+    let mut outer_rng = Gpt2Rng::new(capture.outer_rng_state);
+    // The saved tensors already contain the represented training weights.
+    // Avoid requantizing them from the newly allocated optimizer buffers.
+    trainer.buffers.optimizer_state.step = capture.applied_updates;
+    trainer.buffers.optimizer_state.mark_training_weights_ready();
+    let ratio = RatioObjective { target: capture.ratio_target, weight: capture.ratio_loss_weight };
+    let (_, gradients) = parameters.training_views();
+    let weights = snapshot.weights();
+    let (adjoints, lookup) = trainer.backward_hnet_bytes(
+        &mut scratch, batch, weights.embedding, weights.hierarchy(), gradients, ratio,
+        &mut outer_rng, true,
+    )?;
+    let stream = &trainer.runtime.stream;
+    parameters.bind_gradients(stream, &adjoints, &lookup)?;
+    let loss: f32 = adjoints.byte_losses.to_host_vec(stream)?.into_iter().sum();
+    let norm = trainer.buffers.grad_clip.clip(stream, &trainer.runtime.optimizer)?.norm;
+    let mut report = trainer.completed_gradient_components(capture.attempt, norm)?;
+    let stride = adjoints.backbone_rows / GPT2_BATCH_SIZE as u32;
+    report["scope"] = json!("captured_hnet_backward");
+    report["source"] = json!(path);
+    report["byte_ce"] = json!(loss / batch.scored_targets as f32);
+    report["ratio_loss"] = json!(adjoints.ratio_loss.to_host_vec(stream)?[0]);
+    report["captured_routed_stride"] = json!(capture.routed_stride);
+    report["replayed_routed_stride"] = json!(stride);
+    report["routed_chunks"] = json!(adjoints.routed_chunks);
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 fn save_hnet_checkpoint(
     trainer: &Trainer,
     parameters: &Parameters,

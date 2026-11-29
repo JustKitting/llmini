@@ -20,7 +20,7 @@ mod parameters;
 mod projection;
 mod snapshot;
 
-pub(super) use launch::replay_overflow;
+pub(super) use launch::{replay_nonfinite, replay_overflow};
 pub(super) use launch::run as run_hnet_training;
 pub(super) use launch::{EvaluationData, evaluate as evaluate_hnet};
 
