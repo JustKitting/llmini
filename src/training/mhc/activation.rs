@@ -11,7 +11,7 @@ impl Mhc {
         index: usize,
         r: &Runtime,
         w: &Weights,
-        _reconstructed: bool,
+        pack_prepared: bool,
     ) -> Result<(), DriverError> {
         let s = r.stream.as_ref();
         let n = self.n;
@@ -19,18 +19,20 @@ impl Mhc {
         let stream_input = boundary_input(&self.checkpoints, &self.replay_inputs, index);
         let projection = &mut self.projections[index];
         let weights = &w.units[index];
-        let packed = projection.input_q.scratch();
-        self.rms_quant
-            .forward(rust_kernels_cuda::mhc_rms_quant::RmsQuantArgs {
-                stream: s,
-                input: stream_input,
-                inverse: &mut projection.inverse,
-                amax: &mut self.row_amax,
-                payload: packed.bytes,
-                scales: packed.scales,
-                global_scales: packed.global_scales,
-                rows: n,
-            })?;
+        if !pack_prepared {
+            let packed = projection.input_q.scratch();
+            self.rms_quant
+                .forward(rust_kernels_cuda::mhc_rms_quant::RmsQuantArgs {
+                    stream: s,
+                    input: stream_input,
+                    inverse: &mut projection.inverse,
+                    amax: &mut self.row_amax,
+                    payload: packed.bytes,
+                    scales: packed.scales,
+                    global_scales: packed.global_scales,
+                    rows: n,
+                })?;
+        }
         let input = projection.input_q.rowwise();
         r.tma_gemm.prepare_tma_nvfp4_csf_weight_into(
             s,
@@ -72,7 +74,7 @@ impl Mhc {
             verification.observe(
                 s,
                 index,
-                _reconstructed,
+                false,
                 stream_input,
                 projection,
                 n as usize,

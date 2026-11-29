@@ -102,6 +102,13 @@ impl Runtime {
             self.cuda_module.clone(),
         )
     }
+    pub(in crate::training) fn mhc_post_rms_quant_module(
+        &self,
+    ) -> Result<rust_kernels_cuda::mhc_rms_quant::MhcPostRmsQuantModule, cuda_core::DriverError> {
+        rust_kernels_cuda::mhc_rms_quant::MhcPostRmsQuantModule::from_module(
+            self.cuda_module.clone(),
+        )
+    }
     pub fn new() -> AppResult<Self> {
         if gpt2_nvfp4::GPT2_STATIONARY_ROPE
             && crate::training::env::env_bool("TRAIN_PARTIAL_KEY_OFFSET") == Some(false)

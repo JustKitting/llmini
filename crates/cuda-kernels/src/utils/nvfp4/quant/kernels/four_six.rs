@@ -1,7 +1,7 @@
 use cuda_device::{DisjointSlice, SharedArray, cuda_module, kernel, thread};
 
 use crate::block_reduce::block_max_shared_f32_for_warps;
-use crate::f16_tc_matmul::convert::{load_f32x2_global, store_f32x2_global};
+use crate::f16_tc_matmul::convert::{load_f32x2_global, load_f32x2_shared, store_f32x2_global};
 use crate::float_ptx::{abs_f32, max_f32, sqrt_f32};
 use crate::nvfp4_tma_matmul::cute::Sm120ScaleLayout;
 use crate::warp_reduce::thread_lane_warp;
@@ -312,7 +312,7 @@ pub(crate) mod module {
     ) {
         static mut ROW_AMAX: SharedArray<f32, ROWWISE_WARPS_PER_BLOCK> = SharedArray::UNINIT;
         unsafe {
-            rowwise_derived_amax_8192_cached_body::<false, false>(
+            rowwise_derived_amax_8192_cached_body::<false, false, false>(
                 x.as_ptr(),
                 amax,
                 out_fp4,
@@ -344,16 +344,20 @@ pub(crate) mod module {
     }
 
     #[inline(always)]
-    fn load_8192_cached_values<const NORMALIZE: bool, const CENTER_RELU2: bool>(
+    fn load_8192_cached_values<const NORMALIZE: bool, const CENTER_RELU2: bool, const SHARED_ROW: bool>(
         x: *const f32,
         row: u32,
         group_in_row: u32,
         lane_in_group: usize,
         factor: f32,
     ) -> CachedFourSixValues {
-        let base = row as usize * 8192 + group_in_row as usize * GROUP_SIZE + 4 * lane_in_group;
-        let (value_0, value_1) = load_f32x2_global(x, base);
-        let (value_2, value_3) = load_f32x2_global(x, base + 2);
+        let row_base = if SHARED_ROW { 0 } else { row as usize * 8192 };
+        let base = row_base + group_in_row as usize * GROUP_SIZE + 4 * lane_in_group;
+        let ((value_0, value_1), (value_2, value_3)) = if SHARED_ROW {
+            (load_f32x2_shared(x, base), load_f32x2_shared(x, base + 2))
+        } else {
+            (load_f32x2_global(x, base), load_f32x2_global(x, base + 2))
+        };
         let values = CachedFourSixValues {
             value_0: transform_8192_value::<NORMALIZE, CENTER_RELU2>(value_0, factor),
             value_1: transform_8192_value::<NORMALIZE, CENTER_RELU2>(value_1, factor),
@@ -430,6 +434,7 @@ pub(crate) mod module {
     pub(crate) fn rowwise_derived_amax_8192_cached_body<
         const NORMALIZE: bool,
         const CENTER_RELU2: bool,
+        const SHARED_ROW: bool,
     >(
         x: *const f32,
         mut amax: DisjointSlice<f32>,
@@ -456,56 +461,56 @@ pub(crate) mod module {
         let group_5 = group_4 + ROWWISE_GROUPS_PER_BLOCK;
         let group_6 = group_5 + ROWWISE_GROUPS_PER_BLOCK;
         let group_7 = group_6 + ROWWISE_GROUPS_PER_BLOCK;
-        let values_0 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_0 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_0,
             lane_in_group,
             factor,
         );
-        let values_1 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_1 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_1,
             lane_in_group,
             factor,
         );
-        let values_2 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_2 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_2,
             lane_in_group,
             factor,
         );
-        let values_3 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_3 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_3,
             lane_in_group,
             factor,
         );
-        let values_4 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_4 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_4,
             lane_in_group,
             factor,
         );
-        let values_5 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_5 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_5,
             lane_in_group,
             factor,
         );
-        let values_6 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_6 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_6,
             lane_in_group,
             factor,
         );
-        let values_7 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2>(
+        let values_7 = load_8192_cached_values::<NORMALIZE, CENTER_RELU2, SHARED_ROW>(
             x,
             row,
             group_7,
@@ -676,7 +681,7 @@ pub(crate) mod module {
                 *inverse_out.get_unchecked_mut(row as usize) = inverse;
             }
         }
-        rowwise_derived_amax_8192_cached_body::<true, false>(
+        rowwise_derived_amax_8192_cached_body::<true, false, false>(
             x.as_ptr(),
             amax,
             payload,
