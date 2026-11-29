@@ -8,6 +8,8 @@ use std::{fs, num::NonZeroU32, path::Path};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod lidas_failure_replay;
 mod window;
 #[cfg(test)]
 mod window_tests;
