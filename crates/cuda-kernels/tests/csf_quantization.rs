@@ -324,21 +324,55 @@ fn golden(name: &str) -> (usize, u64) {
     }
 }
 
-// Captured from accepted 3cef1e18 / PTX ed481715982c2173 before changing the
-// paired kernel's lane ownership. Cover every physical width in the 1B trace.
+// Captured from accepted 3cef1e18 / PTX ed481715982c2173 before changing
+// the paired kernel's lane ownership.
+const PAIRED_CSF_TRAINING_GOLDENS: [(usize, usize, u64, u64); 7] = [
+    (8192, 8192, 0x258705cdb73cf2e3, 0x5460038dfe95083b),
+    (2048, 2048, 0xc767db537bb93848, 0xe209c1a7ee267d69),
+    (8320, 8320, 0xe627903e0762f69b, 0x0d53564598e8a387),
+    (32000, 32000, 0xcaae3e499b3dd73d, 0x13d4b585c9932905),
+    (6272, 6272, 0x7076b4b9dbd97345, 0x650f4d41c293d152),
+    (4096, 4096, 0x1345a54fe6703b1c, 0x93fb35508258bf8c),
+    (6272, 6176, 0xe1a2a0430404dbcd, 0x4663fbd48a7b926f),
+];
+
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
 fn paired_csf_full_training_shapes_preserve_original_bytes() -> Result<(), Box<dyn Error>> {
-    for (cols, active, row, trans) in [
-        (8192, 8192, 0x258705cdb73cf2e3, 0x5460038dfe95083b),
-        (2048, 2048, 0xc767db537bb93848, 0xe209c1a7ee267d69),
-        (8320, 8320, 0xe627903e0762f69b, 0x0d53564598e8a387),
-        (32000, 32000, 0xcaae3e499b3dd73d, 0x13d4b585c9932905),
-        (6272, 6272, 0x7076b4b9dbd97345, 0x650f4d41c293d152),
-        (4096, 4096, 0x1345a54fe6703b1c, 0x93fb35508258bf8c),
-        (6272, 6176, 0xe1a2a0430404dbcd, 0x4663fbd48a7b926f),
-    ] {
+    for (cols, active, row, trans) in PAIRED_CSF_TRAINING_GOLDENS {
         check_pair_csf_reference(8192, cols, active, row, trans)?;
+    }
+    Ok(())
+}
+
+#[ignore = "requires reference and candidate sm_120a PTX"]
+#[test]
+fn paired_csf_full_training_shapes_match_selected_candidate() -> Result<(), Box<dyn Error>> {
+    let (context, stream, module) = common::cuda_test_context()?;
+    let reference = Nvfp4QuantModule::from_module(module)?;
+    let path = std::env::var("NVFP4_PAIR_CANDIDATE_PTX")?;
+    let candidate = Nvfp4QuantModule::from_module(context.load_module_from_file(&path)?)?;
+    let rows = 8192;
+    for (cols, active, _, _) in PAIRED_CSF_TRAINING_GOLDENS {
+        let input = DeviceBuffer::from_host(&stream, &pair_csf_input(rows, cols, active))?;
+        let (ref_row, ref_trans, ref_bias) = pack_pair_csf(&reference, &stream, &input, rows, cols)?;
+        let (row, trans, bias) = pack_pair_csf(&candidate, &stream, &input, rows, cols)?;
+        for (layout, expected, actual) in [("row", &ref_row, &row), ("transpose", &ref_trans, &trans)] {
+            let label = format!("{layout} {rows}x{cols} active={active}");
+            assert!(actual.b.to_host_vec(&stream)? == expected.b.to_host_vec(&stream)?, "{label} payload");
+            let reference_scales = decode(&expected.s.to_host_vec(&stream)?, expected.rows, expected.k);
+            let scales = decode(&actual.s.to_host_vec(&stream)?, actual.rows, actual.k);
+            assert!(scales == reference_scales, "{label} scales");
+        }
+        assert_eq!(row.global.to_host_vec(&stream)?[0].to_bits(),
+                   ref_row.global.to_host_vec(&stream)?[0].to_bits(), "global scale {rows}x{cols}");
+        let ref_bias = ref_bias.to_host_vec(&stream)?;
+        let bias = bias.to_host_vec(&stream)?;
+        assert!(
+            bias.iter().map(|x| x.to_bits()).eq(ref_bias.iter().map(|x| x.to_bits())),
+            "bias {rows}x{cols} active={active}"
+        );
+        println!("paired_csf_exact rows={rows} cols={cols} active={active}");
     }
     Ok(())
 }
@@ -349,16 +383,8 @@ fn paired_csf_multi_super_rows_preserve_original_bytes() -> Result<(), Box<dyn E
     check_pair_csf_reference(16384, 128, 128, 0x3b68828e488fea7c, 0x03a70b5b0d5d5ea9)
 }
 
-fn check_pair_csf_reference(
-    rows: usize,
-    cols: usize,
-    active: usize,
-    expected_row: u64,
-    expected_trans: u64,
-) -> Result<(), Box<dyn Error>> {
-    let (_, st, ptx) = common::cuda_test_context()?;
-    let q = Nvfp4QuantModule::from_module(ptx)?;
-    let x: Vec<f32> = (0..rows * cols)
+fn pair_csf_input(rows: usize, cols: usize, active: usize) -> Vec<f32> {
+    (0..rows * cols)
         .map(|i| {
             let row = i / cols;
             let col = i % cols;
@@ -372,16 +398,24 @@ fn check_pair_csf_reference(
                 a * 2.0_f32.powi((col / 128 % 7) as i32 - 3)
             }
         })
-        .collect();
-    let xd = DeviceBuffer::from_host(&st, &x)?;
-    let mut row = Out::new(&st, rows, cols)?;
-    let mut trans = Out::new(&st, cols, rows)?;
-    let mut bias = DeviceBuffer::<f32>::zeroed(&st, cols)?;
+        .collect()
+}
+
+fn pack_pair_csf(
+    q: &Nvfp4QuantModule,
+    st: &CudaStream,
+    x: &DeviceBuffer<f32>,
+    rows: usize,
+    cols: usize,
+) -> Result<(Out, Out, DeviceBuffer<f32>), Box<dyn Error>> {
+    let mut row = Out::new(st, rows, cols)?;
+    let mut trans = Out::new(st, cols, rows)?;
+    let mut bias = DeviceBuffer::<f32>::zeroed(st, cols)?;
     assert!(
         q.fp32_pair_to_nvfp4_quartet_backward_ms_eden_derived_device_scale_no_chunk_amax_with_bias(
             MsEdenPairDeviceScaleQuantArgs {
-                stream: &st,
-                x: &xd,
+                stream: st,
+                x,
                 out_fp4: &mut row.b,
                 out_scales: &mut row.s,
                 transpose_out_fp4: &mut trans.b,
@@ -401,6 +435,21 @@ fn check_pair_csf_reference(
             &mut bias,
         )?
     );
+    Ok((row, trans, bias))
+}
+
+fn check_pair_csf_reference(
+    rows: usize,
+    cols: usize,
+    active: usize,
+    expected_row: u64,
+    expected_trans: u64,
+) -> Result<(), Box<dyn Error>> {
+    let (_, st, ptx) = common::cuda_test_context()?;
+    let q = Nvfp4QuantModule::from_module(ptx)?;
+    let x = pair_csf_input(rows, cols, active);
+    let xd = DeviceBuffer::from_host(&st, &x)?;
+    let (row, trans, bias) = pack_pair_csf(&q, &st, &xd, rows, cols)?;
     let global = row.global.to_host_vec(&st)?[0].to_le_bytes();
     for (label, output, expected) in [
         ("row", &row, expected_row),
