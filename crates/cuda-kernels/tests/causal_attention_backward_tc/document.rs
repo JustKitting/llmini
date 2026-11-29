@@ -120,7 +120,8 @@ impl Device<'_> {
         }
         let d_out = DeviceBuffer::from_host(stream, dout)?;
         let mut backward = TcScratchBuffers::new_for_shape(stream, batch_heads, seq, HEAD_DIM)?;
-        let mut d_scores = DeviceBuffer::zeroed(stream, batch_heads * seq * ncol)?;
+        let poisoned_scores = vec![0x7e00_u16; batch_heads * seq * ncol];
+        let mut d_scores = DeviceBuffer::from_host(stream, &poisoned_scores)?;
         let mut scratch = backward.args();
         scratch.ds_half = &mut d_scores;
         let mut softmax_d = DeviceBuffer::zeroed(stream, batch_heads * seq)?;
@@ -306,5 +307,9 @@ fn document_attention_matches_independent_native_sequences() -> Result<(), Box<d
             }
         }
     }
+    let sparse = device.run((BATCH, SEQ), &inputs, &dout, Some(&spans), true, true, 1.0)?;
+    assert!(sparse.grad.iter().all(|x| x.is_finite()));
+    assert!(sparse.amax.iter().all(|x| x.is_finite()));
+    assert!(sparse.scale_grad.is_finite());
     Ok(())
 }

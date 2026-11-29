@@ -33,8 +33,8 @@ fn store_pair(
 ) {
     let (row0, col0) = tile.accumulator_coords(warp_n, acc_index);
     let (row1, col1) = tile.accumulator_coords(warp_n, acc_index + 1);
-    if row0 < rows && row1 == row0 && col0 + 1 == col1 && col1 < cols {
-        let index = ((tile.batch * rows + row0) * cols + col0) as usize;
+    let index = ((tile.batch * rows + row0) * cols + col0) as usize;
+    if row0 < rows && row1 == row0 && col0 + 1 == col1 && col1 < cols && index % 2 == 0 {
         let (dst_lo, dst_hi) = load_f32x2_global(out.as_mut_ptr(), index);
         store_f32x2_global(out.as_mut_ptr(), index, dst_lo + lo, dst_hi + hi);
     } else {

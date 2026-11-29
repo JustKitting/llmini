@@ -57,8 +57,10 @@ fn store_pair<const CHECK_BOUNDS: bool>(
 ) {
     let (row0, col0) = tile.accumulator_coords(warp_n, acc_index);
     let (row1, col1) = tile.accumulator_coords(warp_n, acc_index + 1);
-    if !CHECK_BOUNDS || (row0 < rows && row1 == row0 && col0 + 1 == col1 && col1 < cols) {
-        let index = ((tile.batch * rows + row0) * cols + col0) as usize;
+    let index = ((tile.batch * rows + row0) * cols + col0) as usize;
+    if !CHECK_BOUNDS
+        || (row0 < rows && row1 == row0 && col0 + 1 == col1 && col1 < cols && index % 2 == 0)
+    {
         store_f32x2_global(out.as_mut_ptr(), index, lo, hi);
     } else {
         store_one::<CHECK_BOUNDS>(lo, tile, warp_n, acc_index, out, rows, cols);
@@ -129,8 +131,8 @@ fn store_half_impl<const LOWER: bool>(
         } else {
             0.0
         };
-        if row0 < rows && row1 == row0 && col1 == col0 + 1 && col1 < cols {
-            let index = ((tile.batch * rows + row0) * cols + col0) as usize;
+        let index = ((tile.batch * rows + row0) * cols + col0) as usize;
+        if row0 < rows && row1 == row0 && col1 == col0 + 1 && col1 < cols && index % 2 == 0 {
             super::convert::store_f16x2_global(
                 out.as_mut_ptr(),
                 index,

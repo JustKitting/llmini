@@ -17,7 +17,7 @@ fn fp16(values: &[i8]) -> Vec<u16> {
         .collect()
 }
 
-const DOC_WIDTH: usize = 16;
+const DOC_WIDTH: usize = 128;
 const ROUTER_WIDTH: usize = 4;
 
 struct DocumentInput {
@@ -110,13 +110,15 @@ fn run_documents(
 
     let skip = DeviceBuffer::zeroed(stream, input.encoded.len())?;
     let biases = DeviceBuffer::zeroed(stream, DOC_WIDTH / 2)?;
-    let scales = DeviceBuffer::from_host(stream, &csf::encode_host(&[0x38], 1, DOC_WIDTH))?;
+    let encoded_scales = csf::encode_host(&[0x38; DOC_WIDTH / 16], 1, DOC_WIDTH);
+    let scales = DeviceBuffer::from_host(stream, &encoded_scales)?;
     let global = DeviceBuffer::from_host(stream, &[1.0_f32])?;
     let expanded = stage.decoder_input(
         &smoothed,
         &skip,
         Nvfp4DeviceTensor::new(&biases, &scales, &global),
     )?;
+    stream.synchronize()?;
     let d_encoded = stage.scatter(&plan, &reverse.d_inner)?;
     let inner_stride = plan.inner_stride() as usize;
     let spans = if let Some(spans) = plan.read_inner_document_spans()? {

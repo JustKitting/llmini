@@ -45,7 +45,8 @@ fn store_pair<const STRICT: bool, const NEGATE: bool>(
 ) {
     let (row0, col0) = tile.accumulator_coords(warp_n, acc_index);
     let (row1, col1) = tile.accumulator_coords(warp_n, acc_index + 1);
-    if row0 < rows && row1 == row0 && col0 + 1 == col1 && col1 < cols {
+    let index = ((tile.batch * rows + row0) * cols + col0) as usize;
+    if row0 < rows && row1 == row0 && col0 + 1 == col1 && col1 < cols && index % 2 == 0 {
         let lower0 = if STRICT { row0 > col0 } else { row0 >= col0 };
         let lower1 = if STRICT { row1 > col1 } else { row1 >= col1 };
         let value0 = if lower0 {
@@ -58,7 +59,6 @@ fn store_pair<const STRICT: bool, const NEGATE: bool>(
         } else {
             0.0
         };
-        let index = ((tile.batch * rows + row0) * cols + col0) as usize;
         store_f32x2_global(out.as_mut_ptr(), index, value0, value1);
     } else {
         store_one::<STRICT, NEGATE>(lo, tile, warp_n, acc_index, out, rows, cols);

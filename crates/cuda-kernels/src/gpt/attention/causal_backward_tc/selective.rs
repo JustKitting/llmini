@@ -202,13 +202,16 @@ fn selective_attention_backward_impl<const SPARSE: bool>(
             while query > query_base {
                 query -= 1;
                 let row = batch * params.seq_len + query;
-                let visible = key < params.seq_len
-                    && query < document_end
-                    && query >= key
-                    && query - key < params.attention_window
-                    && row < params.row_count;
-                if visible {
+                let in_window =
+                    key < params.seq_len && query >= key && query - key < params.attention_window;
+                if in_window {
                     let head_zero_index = score_index(batch, 0, query, key, &params);
+                    if query >= document_end || row >= params.row_count {
+                        // Head-zero tiles are activated after this pass, including
+                        // skipped tiles whose derivative storage was never written.
+                        unsafe { *ds.get_unchecked_mut(head_zero_index) = 0 };
+                        continue;
+                    }
                     let tile_index =
                         ((query - query_base) * SELECTIVE_BACKWARD_KEYS_PER_BLOCK + lane) as usize;
                     let selection_grad =

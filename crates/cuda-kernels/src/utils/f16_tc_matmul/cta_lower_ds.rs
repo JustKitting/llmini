@@ -16,7 +16,9 @@ pub(super) fn cta_matmul_lower_ds_body(
     b_tile: &mut super::CtaBTile,
     dims: CtaMatmulDims,
 ) {
-    cta_matmul_windowed_lower_ds_body(a, b_t, probs, softmax_d, out, a_tile, b_tile, dims, dims.m, 0);
+    cta_matmul_windowed_lower_ds_body(
+        a, b_t, probs, softmax_d, out, a_tile, b_tile, dims, dims.m, 0,
+    );
 }
 
 #[expect(clippy::too_many_arguments, reason = "CUDA ABI uses explicit buffers")]
@@ -193,14 +195,14 @@ fn store_pair(
 ) {
     let (row0, col0) = tile.accumulator_coords(warp_n, acc_index);
     let (row1, col1) = tile.accumulator_coords(warp_n, acc_index + 1);
-        if row0 < dims.m
+    if row0 < dims.m
         && row1 == row0
         && col0 + 1 == col1
         && col1 < dims.n
         && col1 <= row0
         && (dims.band_window == 0 || row0 - col0 < dims.band_window)
+        && dims.attention_index(tile.batch, row0, col0) % 2 == 0
     {
-
         let offset = dims.attention_index(tile.batch, row0, col0);
         let packed_probs = load_f16x2_global_bits_read_only(probs.as_ptr(), offset);
         let d =
@@ -247,7 +249,9 @@ fn store_one(
     probability_scale: f32,
 ) {
     let (row, col) = tile.accumulator_coords(warp_n, acc_index);
-    if row < dims.m && col < dims.n && col <= row
+    if row < dims.m
+        && col < dims.n
+        && col <= row
         && (dims.band_window == 0 || row - col < dims.band_window)
     {
         let offset = dims.attention_index(tile.batch, row, col);
