@@ -75,9 +75,13 @@ pub(super) struct TrainArgs {
     #[arg(long)]
     steps: Option<NonZeroUsize>,
 
-    /// Train with LIDAS depth growth and a Prop-1 split of the attempt budget.
+    /// Explicitly train with LIDAS depth growth and a Prop-1 attempt schedule.
     #[arg(long, conflicts_with = "checkpoint_action")]
     depth_growth: bool,
+
+    /// Keep all layers active from the start for a fixed-depth comparison.
+    #[arg(long, conflicts_with_all = ["depth_growth", "checkpoint_action"])]
+    fixed_depth: bool,
 
     /// Use the same position-based normalization and MLP routing as the fixed-depth model.
     #[arg(long, requires = "depth_growth")]
@@ -158,8 +162,12 @@ pub(super) struct TrainArgs {
 impl TrainArgs {
     pub(super) fn config(&self) -> TrainConfig {
         let mut config = TrainConfig::from_env();
-        config.depth_growth = self.depth_growth;
-        config.depth_growth_positional_policy = self.depth_growth_positional_policy;
+        let default_lidas = self.stationary_rope_engram_mhc
+            && self.value_rms_engram_mhc
+            && !self.depth_growth
+            && !self.fixed_depth;
+        config.depth_growth = self.depth_growth || default_lidas;
+        config.depth_growth_positional_policy = self.depth_growth_positional_policy || default_lidas;
         if self.latent_feedback {
             config.latent_feedback = true;
         }
@@ -205,6 +213,31 @@ fn positive_seconds(value: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod depth_growth_cli_tests {
     use super::*;
+
+    #[test]
+    fn baseline_composite_uses_positional_lidas_by_default() {
+        let baseline = [
+            "rust-kernels",
+            "--stationary-rope-engram-mhc",
+            "--value-rms-engram-mhc",
+            "--full-kda-backward",
+            "--steps",
+            "15000",
+        ];
+        let default = TrainArgs::try_parse_from(baseline).unwrap().config();
+        assert!(default.depth_growth);
+        assert!(default.depth_growth_positional_policy);
+        assert_eq!(default.step_cap, 15_000);
+
+        let control = TrainArgs::try_parse_from(baseline.into_iter().chain(["--fixed-depth"]))
+            .unwrap()
+            .config();
+        assert!(!control.depth_growth);
+        assert!(!control.depth_growth_positional_policy);
+        assert!(TrainArgs::try_parse_from(
+            baseline.into_iter().chain(["--fixed-depth", "--depth-growth"])
+        ).is_err());
+    }
 
     #[test]
     fn depth_growth_is_opt_in_and_excludes_checkpoint_actions() {
