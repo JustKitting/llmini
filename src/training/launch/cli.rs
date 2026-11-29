@@ -9,7 +9,7 @@ use super::config::TrainConfig;
 #[derive(Debug, Parser)]
 #[command(version)]
 #[command(group(clap::ArgGroup::new("checkpoint_action").args(["evaluate_model","inspect_model","inspect_gradients","inspect_feedback_depths"]).multiple(false)))]
-#[command(group(clap::ArgGroup::new("evaluation_input").args(["validation_documents","validation_answers"]).multiple(false)))]
+#[command(group(clap::ArgGroup::new("evaluation_input").args(["validation_documents","validation_answers","validation_choices"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("complete_engram").args(["engram_mhc","bounded_swiglu_engram_mhc","value_rms_engram_mhc","stationary_rope_engram_mhc"]).multiple(true)))]
 pub(super) struct TrainArgs {
     /// Hash-bound native replay record for a verified numerical graph repair.
@@ -107,6 +107,10 @@ pub(super) struct TrainArgs {
     /// Held-out JSONL records with task, prompt, and answer fields. Score the answer bytes.
     #[arg(long, requires = "evaluate_model")]
     pub(super) validation_answers: Option<PathBuf>,
+
+    /// Held-out JSONL records with task, prompt, choices, and a zero-based correct index.
+    #[arg(long, requires = "evaluate_model")]
+    pub(super) validation_choices: Option<PathBuf>,
 
     /// JSON destination; defaults to reference_validation.json beside the checkpoint.
     #[arg(long, requires = "evaluate_model")]
