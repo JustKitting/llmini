@@ -1,8 +1,8 @@
 use cuda_device::DisjointSlice;
 
 use crate::nvfp4_quant::kernels::four_six::helpers::{
-    GROUP_SIZE, four_six_block_group, four_six_global_scale, four_six_lane, six_grid_group_scale,
-    store_four_six_payload_word,
+    GROUP_SIZE, four_six_block_group, four_six_global_scale, four_six_lane,
+    six_grid_weight_group_scale, store_four_six_payload_word,
 };
 
 use super::super::symexp_lin::ScalePointers;
@@ -20,7 +20,7 @@ pub(super) fn schedule_free_four_six_body(
     symexp_lin_beta: f32,
     scales: ScalePointers,
 ) {
-    let (lane_in_group, group_mask, group_leader) = four_six_lane();
+    let (lane_in_group, _, _) = four_six_lane();
     let group = four_six_block_group();
     let scalars = scales.scalars(beta, symexp_lin_beta);
 
@@ -35,16 +35,13 @@ pub(super) fn schedule_free_four_six_body(
 
             let (value_0, value_1, value_2, value_3) =
                 schedule_value_quad(z_master, x_master, beta, scalars, base + 4 * lane_in_group);
-            let (scale_bits, payload_word) = six_grid_group_scale(
+            let (scale_bits, payload_word) = six_grid_weight_group_scale(
                 value_0,
                 value_1,
                 value_2,
                 value_3,
                 global_scale,
                 SCALE_OVERRIDE,
-                group_mask,
-                group_leader,
-                lane_in_group,
             );
 
             crate::nvfp4::csf::store_warp(out_scales.as_mut_ptr(), group, scale_bits);

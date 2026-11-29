@@ -586,6 +586,134 @@ fn tma_affine_padded_output_matches_old_qkv_projection() -> Result<(), Box<dyn E
 
 #[ignore = "requires generated sm_120a PTX"]
 #[test]
+fn qkv_weight_subnormal_scale_survives_csf_and_tensor_core_projection() -> Result<(), Box<dyn Error>>
+{
+    use rust_kernels_cuda::nvfp4::csf;
+    use rust_kernels_cuda::optimizer::{
+        OptimizerModule, ScheduleFreeMaterializeArgs, ScheduleFreeMaterializePrecomputedArgs,
+    };
+
+    const INPUT_DIM: usize = 2048;
+    const QKV_DIM: usize = 8320;
+    const GROUPS_PER_ROW: usize = INPUT_DIM / 16;
+    const KEY: usize = INPUT_DIM;
+    const DECAY: usize = 7116;
+    const WITNESS: usize = 1543;
+    const AMAX: f32 = 3072.0;
+    let (_, stream, ptx) = common::cuda_test_context()?;
+    let opt = OptimizerModule::from_module(ptx.clone())?;
+    let tma = Nvfp4GemmModule::from_module(ptx)?;
+
+    // AMAX produces a global scale of 2. The smallest local scale is 1/512.
+    // These key groups exercise both sides of the E2M1 midpoint 1/1024
+    // and the E4M3 rounded-to-zero interval below 6/512.
+    let mut values = vec![0.0; INPUT_DIM * QKV_DIM];
+    for (row, value) in [
+        (KEY, 0.005859375),
+        (KEY + 1, -0.005859375),
+        (KEY + 2, 0.0009765625),
+    ] {
+        values[row * INPUT_DIM + WITNESS] = value;
+    }
+    values[DECAY * INPUT_DIM + WITNESS] = AMAX;
+    let weights = DeviceBuffer::from_host(&stream, &values)?;
+    let mut amax = DeviceBuffer::from_host(&stream, &[AMAX])?;
+    let mut chunks = DeviceBuffer::zeroed(&stream, values.len().div_ceil(256))?;
+    let mut bytes = DeviceBuffer::zeroed(&stream, values.len() / 2)?;
+    let mut scales = DeviceBuffer::from_host(
+        &stream,
+        &csf::encode_host(&vec![0; values.len() / 16], QKV_DIM, INPUT_DIM),
+    )?;
+    let mut global = DeviceBuffer::zeroed(&stream, 1)?;
+    opt.materialize_schedule_free(ScheduleFreeMaterializeArgs {
+        stream: &stream,
+        bytes: &mut bytes,
+        scales: &mut scales,
+        global_scale: &mut global,
+        z_master: &weights,
+        x_master: &weights,
+        amax: &mut amax,
+        chunk_amax: &mut chunks,
+        len: values.len() as u32,
+        scale_rows: QKV_DIM as u32,
+        scale_k: INPUT_DIM as u32,
+        beta: 1.0,
+        symexp_lin_beta: 0.0,
+        symexp_lin_scales: None,
+    })?;
+    let materialized_bytes = bytes.to_host_vec(&stream)?;
+    let materialized_scales = scales.to_host_vec(&stream)?;
+    assert_eq!(global.to_host_vec(&stream)?, [2.0]);
+
+    opt.materialize_schedule_free_precomputed(ScheduleFreeMaterializePrecomputedArgs {
+        stream: &stream,
+        bytes: &mut bytes,
+        scales: &mut scales,
+        global_scale: &mut global,
+        z_master: &weights,
+        x_master: &weights,
+        precomputed_values: Some(&weights),
+        amax: &amax,
+        len: values.len() as u32,
+        scale_rows: QKV_DIM as u32,
+        scale_k: INPUT_DIM as u32,
+        beta: 1.0,
+        symexp_lin_beta: 0.0,
+        symexp_lin_scales: None,
+    })?;
+    assert_eq!(bytes.to_host_vec(&stream)?, materialized_bytes);
+    let cache_scales = scales.to_host_vec(&stream)?;
+    assert_eq!(cache_scales, materialized_scales);
+    let scale = |row| csf::scale_at(&cache_scales, row * GROUPS_PER_ROW + WITNESS / 16);
+    assert_eq!(
+        [scale(KEY), scale(KEY + 1), scale(KEY + 2), scale(KEY + 3)],
+        [1, 1, 0, 0]
+    );
+    assert_eq!(scale(DECAY), 0x78);
+
+    let mut activation = vec![0u8; ROWS * INPUT_DIM / 2];
+    for row in 0..ROWS {
+        set_e2m1_one(&mut activation, row * INPUT_DIM + WITNESS);
+    }
+    let activation = DeviceBuffer::from_host(&stream, &activation)?;
+    let activation_scales = DeviceBuffer::from_host(
+        &stream,
+        &common::encode_csf_scales(&one_scales(ROWS * INPUT_DIM), ROWS, INPUT_DIM),
+    )?;
+    let activation_global = DeviceBuffer::from_host(&stream, &[1.0; ROWS])?;
+    let mut descriptors = TmaNvfp4DeviceScaleDescriptors::new(&stream)?;
+    tma.prepare_tma_nvfp4_csf_scales_into(
+        &stream,
+        &activation,
+        &activation_scales,
+        &bytes,
+        &scales,
+        ROWS as u32,
+        INPUT_DIM as u32,
+        QKV_DIM as u32,
+        &mut descriptors,
+    )?;
+    let mut projection = DeviceBuffer::zeroed(&stream, ROWS * QKV_DIM)?;
+    tma.gemm_tma_nvfp4_rowwise_a_scale_padded_output(
+        &stream,
+        &descriptors,
+        &mut projection,
+        ROWS as u32,
+        INPUT_DIM as u32,
+        QKV_DIM as u32,
+        QKV_DIM as u32,
+        &activation_global,
+        &global,
+    )?;
+    for row in projection.to_host_vec(&stream)?.chunks_exact(QKV_DIM) {
+        assert_eq!(&row[KEY..KEY + 4], &[0.005859375, -0.005859375, 0.0, 0.0]);
+        assert_eq!(row[DECAY], AMAX);
+    }
+    Ok(())
+}
+
+#[ignore = "requires generated sm_120a PTX"]
+#[test]
 fn tma_affine_columns_replay_preserves_full_stride_and_other_columns() -> Result<(), Box<dyn Error>>
 {
     let tile = TILE_N as usize;

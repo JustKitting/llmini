@@ -3,7 +3,8 @@ use cuda_device::thread;
 use crate::f16_tc_matmul::convert::load_f32x2_global;
 use crate::f16_tc_matmul::cta_tile::CTA_THREADS;
 use crate::nvfp4_quant::kernels::four_six::helpers::{
-    GROUP_SIZE, GROUP_THREADS, four_six_lane, six_grid_group_scale, store_four_six_payload_word,
+    GROUP_SIZE, GROUP_THREADS, four_six_lane, six_grid_weight_group_scale,
+    store_four_six_payload_word,
 };
 
 use super::super::super::super::work_grid::WorkGrid;
@@ -37,21 +38,18 @@ fn encode_group(
     global_scale: f32,
     group: u32,
 ) {
-    let (lane_in_group, group_mask, group_leader) = four_six_lane();
+    let (lane_in_group, _, _) = four_six_lane();
     let base = group * GROUP_SIZE as u32;
     let value_base = (base + 4 * lane_in_group as u32) as usize;
     let (value_0, value_1) = load_f32x2_global(x, value_base);
     let (value_2, value_3) = load_f32x2_global(x, value_base + 2);
-    let (scale_bits, payload_word) = six_grid_group_scale(
+    let (scale_bits, payload_word) = six_grid_weight_group_scale(
         value_0,
         value_1,
         value_2,
         value_3,
         global_scale,
         SCALE_OVERRIDE,
-        group_mask,
-        group_leader,
-        lane_in_group,
     );
     unsafe {
         crate::nvfp4::csf::store_warp(out_scales, group as usize, scale_bits);

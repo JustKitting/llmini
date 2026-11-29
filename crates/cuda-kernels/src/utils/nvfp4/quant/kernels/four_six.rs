@@ -1909,6 +1909,15 @@ pub(crate) mod module {
                 group_ctx.leader,
                 group_ctx.lane,
             )
+        } else if out.layout == 2 {
+            six_grid_weight_group_scale(
+                value_0,
+                value_1,
+                value_2,
+                value_3,
+                global_scale,
+                scale_override,
+            )
         } else {
             six_grid_group_scale(
                 value_0,

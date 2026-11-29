@@ -49,6 +49,44 @@ pub(crate) fn six_grid_group_scale(
     _group_leader: u32,
     _lane_in_group: usize,
 ) -> (u8, u16) {
+    encode_six_grid::<false>(
+        value_0,
+        value_1,
+        value_2,
+        value_3,
+        global_scale,
+        scale_override,
+    )
+}
+
+#[inline(always)]
+pub(crate) fn six_grid_weight_group_scale(
+    value_0: f32,
+    value_1: f32,
+    value_2: f32,
+    value_3: f32,
+    global_scale: f32,
+    scale_override: f32,
+) -> (u8, u16) {
+    encode_six_grid::<true>(
+        value_0,
+        value_1,
+        value_2,
+        value_3,
+        global_scale,
+        scale_override,
+    )
+}
+
+#[inline(always)]
+fn encode_six_grid<const WEIGHT: bool>(
+    value_0: f32,
+    value_1: f32,
+    value_2: f32,
+    value_3: f32,
+    global_scale: f32,
+    scale_override: f32,
+) -> (u8, u16) {
     // Lane i owns logical values 4*i..4*i+3. This preserves adjacent vector
     // loads while one four-lane subgroup covers the complete 16-value group.
     let lane_amax = max_f32(
@@ -69,7 +107,16 @@ pub(crate) fn six_grid_group_scale(
     // execute a lane-leader branch and then broadcasting two values. SIMT
     // executes the scale instructions either way; this removes the divergent
     // branch and both shuffles without adding warp instructions.
-    let scale_bits_six = local_scale_bits(group_amax, global_scale, scale_override, 6.0);
+    let scale_bits = local_scale_bits(group_amax, global_scale, scale_override, 6.0);
+    // E4M3 code 1 is 2^-9. Its E2M1 zero/0.5 midpoint is 2^-11
+    // times the global scale. Above that midpoint a zero scale discards
+    // values that the same NVFP4 group can represent.
+    let scale_floor = if WEIGHT && group_amax > global_scale * (1.0 / 2048.0) {
+        1
+    } else {
+        0
+    };
+    let scale_bits_six = scale_bits.max(scale_floor);
     let scale_six = scale_value(scale_bits_six);
     let inv_scale_six = nvfp4_inv_scale(scale_six, global_scale);
 
