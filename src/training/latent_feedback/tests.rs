@@ -76,7 +76,10 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
     let grouped = t.eval_token_losses_by_feedback_depth(&b)?;
     assert_eq!(grouped.len(), 4);
     for (depth, (shared, separate)) in grouped.iter().zip([&one, &two, &three, &four]).enumerate() {
-        assert_eq!(shared, separate, "shared recurrence differs at depth {}", depth + 1);
+        let passes = depth + 1;
+        assert_eq!(shared, separate, "shared recurrence differs at depth {passes}");
+        let taped = t.eval_token_losses_with_training_tape(&b, passes)?;
+        assert_eq!(shared, &taped, "scoring differs from the taped path at depth {passes}");
     }
     assert_eq!(
         t.latent_feedback.as_ref().unwrap().integrity_metadata(),

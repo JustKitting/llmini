@@ -178,7 +178,7 @@ impl Trainer {
             mlp_route_scores: &mut buffers.mlp_route_scores,
             mlp_route_masks: &mut buffers.mlp_route_masks,
             logits: &mut buffers.logits,
-            tape: readout.then(|| buffers.tape.tape()),
+            tape: (readout && include_next_latent).then(|| buffers.tape.tape()),
         };
         // The tokens and Engram weights are fixed across passes of this batch.
         // Only the contextual gates and their tape depend on the current pass.

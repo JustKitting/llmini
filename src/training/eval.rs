@@ -39,6 +39,16 @@ impl Trainer {
         Ok(losses)
     }
 
+    #[cfg(test)]
+    pub(in crate::training) fn eval_token_losses_with_training_tape(
+        &mut self,
+        batch: &TokenBatch,
+        passes: usize,
+    ) -> AppResult<Vec<f32>> {
+        self.forward_for_passes(batch, passes)?;
+        self.collect_token_losses(batch)
+    }
+
     fn collect_token_losses(&mut self, batch: &TokenBatch) -> AppResult<Vec<f32>> {
         let stream = self.runtime.stream.as_ref();
         let params = CrossEntropyParams {
