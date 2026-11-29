@@ -89,6 +89,10 @@ fn attention_side_backward_impl(
         let rows = saved.row_count as usize;
         let width = dims.embedding_dim as usize;
         kda_inspection::f32(stream, block, "pre_gate_output_adjoint", d_hidden, rows * width)?;
+        kda_inspection::qkv_f16(
+            stream, block, "raw_value_tape", saved.qkv, rows, dims.qkv_dim as usize,
+            2 * width..3 * width,
+        )?;
         let offset = attention_headwise_gate_offset(use_full_attention);
         kda_inspection::qkv_f16(
             stream, block, "gate_logit_tape", saved.qkv, rows, dims.qkv_dim as usize,
