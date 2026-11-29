@@ -38,6 +38,18 @@ impl HnetDocumentSpans {
             spans: spans.to_vec(),
         })
     }
+
+    pub(super) fn inner_map_stride(&self, alignment: u32) -> Result<u32, DriverError> {
+        let mut padded_rows = vec![0_u32; self.batch as usize];
+        for &[start, end] in &self.spans {
+            let row = &mut padded_rows[(start / self.stride) as usize];
+            let span = (end - start)
+                .checked_next_multiple_of(alignment)
+                .ok_or(DriverError(1))?;
+            *row = row.checked_add(span).ok_or(DriverError(1))?;
+        }
+        padded_rows.into_iter().max().ok_or(DriverError(1))
+    }
 }
 
 pub(super) struct DocumentRoutes<'a> {

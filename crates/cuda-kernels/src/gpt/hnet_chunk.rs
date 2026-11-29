@@ -293,6 +293,7 @@ pub mod kernels {
         mut selected_counts: DisjointSlice<u32>,
         batch: u32,
         outer_stride: u32,
+        inner_map_stride: u32,
         alignment: u32,
     ) {
         let row = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
@@ -301,6 +302,7 @@ pub mod kernels {
         }
         let start = (row * outer_stride) as usize;
         let end = start + outer_stride as usize;
+        let map = (row * inner_map_stride) as usize;
         // Write holes and the tail as we visit them. Each physical row has a
         // single writer, and each descriptor belongs to that same writer.
         let mut outer_next = start;
@@ -327,7 +329,7 @@ pub mod kernels {
                     let outer = lo + pos as usize;
                     *row_to_chunk.get_unchecked_mut(outer) = chunk;
                     if boundary {
-                        *chunk_to_row.get_unchecked_mut(start + chunk as usize) =
+                        *chunk_to_row.get_unchecked_mut(map + chunk as usize) =
                             (outer - start) as u32;
                     }
                 },
@@ -335,7 +337,7 @@ pub mod kernels {
             let active_end = first + count;
             inner_next = active_end.next_multiple_of(alignment);
             for gap in active_end..inner_next {
-                unsafe { *chunk_to_row.get_unchecked_mut(start + gap as usize) = INVALID };
+                unsafe { *chunk_to_row.get_unchecked_mut(map + gap as usize) = INVALID };
             }
             unsafe {
                 *inner_spans.get_unchecked_mut(entry * 2) = first;
@@ -347,7 +349,7 @@ pub mod kernels {
         for gap in outer_next..end {
             unsafe { *row_to_chunk.get_unchecked_mut(gap) = INVALID };
         }
-        for gap in start + inner_next as usize..end {
+        for gap in map + inner_next as usize..map + inner_map_stride as usize {
             unsafe { *chunk_to_row.get_unchecked_mut(gap) = INVALID };
         }
         unsafe {
@@ -366,6 +368,7 @@ pub mod kernels {
         batch: u32,
         outer_stride: u32,
         inner_stride: u32,
+        inner_map_stride: u32,
         features: u32,
     ) {
         let idx = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
@@ -377,7 +380,7 @@ pub mod kernels {
         }
         let sequence = idx / (inner_stride * features);
         let chunk = idx / features % inner_stride;
-        let row = chunk_to_row[sequence * outer_stride + chunk];
+        let row = chunk_to_row[sequence * inner_map_stride as usize + chunk];
         let value = if row == INVALID {
             0
         } else {
@@ -397,6 +400,7 @@ pub mod kernels {
         batch: u32,
         outer_stride: u32,
         inner_stride: u32,
+        inner_map_stride: u32,
         features: u32,
     ) {
         let idx = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
@@ -409,7 +413,8 @@ pub mod kernels {
         let sequence = row / outer_stride;
         let chunk = row_to_chunk[row];
         let gradient = if chunk != INVALID
-            && chunk_to_row[sequence * outer_stride + chunk as usize] as usize == row % outer_stride
+            && chunk_to_row[sequence * inner_map_stride as usize + chunk as usize] as usize
+                == row % outer_stride
         {
             d_chunks
                 [(sequence * inner_stride as usize + chunk as usize) * features + idx % features]
@@ -468,6 +473,7 @@ pub mod kernels {
         mut smoothed: DisjointSlice<u16>,
         outer_stride: u32,
         inner_stride: u32,
+        inner_map_stride: u32,
         features: u32,
     ) {
         let i = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
@@ -479,11 +485,12 @@ pub mod kernels {
         let stride = outer_stride as usize;
         let sequence = outer_spans[entry] as usize / stride;
         let outer = sequence * stride;
+        let map = sequence * inner_map_stride as usize;
         let inner_base = sequence * inner_stride as usize * width + i % width;
         let mut previous = 0;
         for chunk in inner_spans[entry] as usize..inner_spans[entry + 1] as usize {
             let index = inner_base + chunk * width;
-            let row = chunk_to_row[outer + chunk] as usize;
+            let row = chunk_to_row[map + chunk] as usize;
             let (p, _) = ema_probability(cvt_f32_f16(probability[outer + row]));
             let value =
                 cvt_rn_f16_f32(p * cvt_f32_f16(inner[index]) + (1.0 - p) * cvt_f32_f16(previous));
@@ -555,6 +562,7 @@ pub mod kernels {
         mut d_inner: DisjointSlice<f32>,
         outer_stride: u32,
         inner_stride: u32,
+        inner_map_stride: u32,
         features: u32,
     ) {
         let i = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
@@ -566,11 +574,12 @@ pub mod kernels {
         let stride = outer_stride as usize;
         let sequence = outer_spans[entry] as usize / stride;
         let outer = sequence * stride;
+        let map = sequence * inner_map_stride as usize;
         let inner_base = sequence * inner_stride as usize * width + i % width;
         let mut end = outer_spans[entry + 1] as usize - outer;
         let mut carry = 0.0;
         for chunk in (inner_spans[entry] as usize..inner_spans[entry + 1] as usize).rev() {
-            let row = chunk_to_row[outer + chunk] as usize;
+            let row = chunk_to_row[map + chunk] as usize;
             let mut adjoint = carry;
             for pos in row..end {
                 adjoint += d_decoder_input[(outer + pos) * width + i % width];
@@ -602,6 +611,7 @@ pub mod kernels {
         batch: u32,
         outer_stride: u32,
         inner_stride: u32,
+        inner_map_stride: u32,
         features: u32,
         segmented: bool,
     ) {
@@ -621,7 +631,8 @@ pub mod kernels {
         {
             let sequence = row / outer_stride;
             let chunk = chunk as usize;
-            let is_boundary = chunk_to_row[sequence * outer_stride + chunk] as usize == position;
+            let is_boundary =
+                chunk_to_row[sequence * inner_map_stride as usize + chunk] as usize == position;
             let (_, ema_accepts_adjoint) = ema_probability(cvt_f32_f16(probability[row]));
             let features = features as usize;
             let chunk_offset = (sequence * inner_stride as usize + chunk) * features;

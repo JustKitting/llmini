@@ -67,7 +67,8 @@ impl Gpt2BlockWeights {
                 width: crate::GPT2_EMBEDDING_DIM,
             };
             if let Some(documents) = args.documents {
-                args.canon_module.forward_quantized_documents(canon, &documents.positions)?;
+                args.canon_module
+                    .forward_quantized_documents(canon, &documents.positions)?;
             } else {
                 args.canon_module.forward_quantized(canon)?;
             }
@@ -137,7 +138,8 @@ impl Gpt2BlockWeights {
                 width: crate::GPT2_EMBEDDING_DIM,
             };
             if let Some(documents) = args.documents {
-                args.canon_module.forward_quantized_documents(canon, &documents.positions)?;
+                args.canon_module
+                    .forward_quantized_documents(canon, &documents.positions)?;
             } else {
                 args.canon_module.forward_quantized(canon)?;
             }
@@ -146,6 +148,7 @@ impl Gpt2BlockWeights {
         let mlp_tape = tape.as_mut().map(|tape| tape.mlp_forward());
 
         let mlp_args = MlpForwardArgs {
+            documents: args.documents,
             projection_observer: args.mlp_projection_observer,
             block_index: args.block_index,
             module: args.mlp_module,

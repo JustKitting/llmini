@@ -26,6 +26,7 @@ pub fn run() -> TestResult {
     let weights = WeightBuffers::new(&stream)?;
 
     MlpWeights::forward(MlpForwardArgs {
+        documents: None,
         projection_observer: None,
         block_index: 0,
         module: &mlp_module,

@@ -47,6 +47,7 @@ pub struct StagePlan<'a> {
     valid_chunks: DeviceBuffer<u32>,
     routed_chunks: u32,
     inner_stride: u32,
+    inner_map_stride: u32,
     probability: DeviceBuffer<u16>,
     row_to_chunk: DeviceBuffer<u32>,
     chunk_to_row: DeviceBuffer<u32>,
@@ -132,7 +133,7 @@ impl StagePlan<'_> {
 
     fn inner_layout(&self) -> (&DeviceBuffer<u32>, u32) {
         if self.documents.is_some() {
-            (&self.chunk_to_row, self.shape.outer_stride)
+            (&self.chunk_to_row, self.inner_map_stride)
         } else {
             (&self.valid_chunks, 0)
         }
@@ -258,7 +259,13 @@ impl HnetStage {
 
         let mut probability = DeviceBuffer::zeroed(stream, outer_rows as usize)?;
         let mut row_to_chunk = DeviceBuffer::zeroed(stream, outer_rows as usize)?;
-        let mut chunk_to_row = DeviceBuffer::zeroed(stream, outer_rows as usize)?;
+        let inner_map_stride = documents
+            .map(|documents| documents.inner_map_stride(inner_alignment))
+            .transpose()?
+            .unwrap_or(outer_stride);
+        let map_rows = area(batch, inner_map_stride)?;
+        area(map_rows, features)?;
+        let mut chunk_to_row = DeviceBuffer::zeroed(stream, map_rows as usize)?;
         let mut valid_chunks = DeviceBuffer::zeroed(stream, batch as usize)?;
         let mut ratio_loss = DeviceBuffer::zeroed(stream, 1)?;
         let mut ratio_gradient = DeviceBuffer::zeroed(stream, 1)?;
@@ -291,7 +298,8 @@ impl HnetStage {
                 &mut selected_counts,
                 batch,
                 outer_stride,
-                KDA_HEAD_DIM,
+                inner_map_stride,
+                inner_alignment,
             )?;
             (Some(DocumentRoutes { outer, inner }), &selected_counts)
         } else {
@@ -310,7 +318,7 @@ impl HnetStage {
         };
         let counts = valid_chunks.to_host_vec(stream)?;
         let maximum = counts.iter().copied().max().unwrap_or(0);
-        if maximum == 0 || maximum > outer_stride {
+        if maximum == 0 || maximum > inner_map_stride {
             return Err(DriverError(1));
         }
         let inner_stride = maximum.next_multiple_of(inner_alignment);
@@ -342,6 +350,7 @@ impl HnetStage {
             valid_chunks,
             routed_chunks,
             inner_stride,
+            inner_map_stride,
             probability,
             row_to_chunk,
             chunk_to_row,
@@ -374,6 +383,7 @@ impl HnetStage {
             batch,
             outer_stride,
             plan.inner_stride,
+            plan.inner_map_stride,
             features,
         )?;
         Ok(chunks)
@@ -550,6 +560,7 @@ impl HnetStage {
                 &mut values,
                 outer_stride,
                 plan.inner_stride,
+                plan.inner_map_stride,
                 features,
             )?;
         } else {
@@ -611,6 +622,7 @@ impl HnetStage {
                 &mut d_inner,
                 outer_stride,
                 plan.inner_stride,
+                plan.inner_map_stride,
                 features,
             )?;
         } else {
@@ -647,6 +659,7 @@ impl HnetStage {
             batch,
             outer_stride,
             plan.inner_stride,
+            plan.inner_map_stride,
             features,
             segmented,
         )?;
@@ -751,6 +764,7 @@ impl HnetStage {
             batch,
             outer_stride,
             plan.inner_stride,
+            plan.inner_map_stride,
             features,
         )?;
         Ok(d_encoder)

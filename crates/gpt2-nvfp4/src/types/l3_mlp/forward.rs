@@ -127,7 +127,7 @@ pub(super) fn forward_impl<'a, 'scratch>(
         None
     };
     if let Some(route_masks) = route_masks.as_deref_mut() {
-        args.module.block_topk_route(MlpBlockTopKRouteArgs {
+        let route = MlpBlockTopKRouteArgs {
             stream: hidden.stream,
             activation: input,
             scores: &mut *args.scratch.route_scores,
@@ -135,7 +135,13 @@ pub(super) fn forward_impl<'a, 'scratch>(
             token_count: hidden.row_count,
             seq_len: hidden.seq_len,
             feature_count: crate::GPT2_MLP_DIM,
-        })?;
+        };
+        if let Some(documents) = args.documents {
+            args.module
+                .block_topk_route_documents(route, &documents.positions)?;
+        } else {
+            args.module.block_topk_route(route)?;
+        }
     }
 
     args.tma_module.prepare_tma_nvfp4_csf_weight_into(

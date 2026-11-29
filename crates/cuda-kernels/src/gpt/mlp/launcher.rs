@@ -233,6 +233,23 @@ impl MlpModule {
     }
 
     pub fn block_topk_route(&self, args: MlpBlockTopKRouteArgs<'_, '_>) -> Result<(), DriverError> {
+        self.block_topk_route_impl(args, None)
+    }
+
+    pub fn block_topk_route_documents(
+        &self,
+        args: MlpBlockTopKRouteArgs<'_, '_>,
+        documents: &crate::position::DocumentPositions,
+    ) -> Result<(), DriverError> {
+        let positions = documents.bind(args.stream, args.token_count, args.seq_len)?;
+        self.block_topk_route_impl(args, Some(positions))
+    }
+
+    fn block_topk_route_impl(
+        &self,
+        args: MlpBlockTopKRouteArgs<'_, '_>,
+        positions: Option<&cuda_core::DeviceBuffer<u32>>,
+    ) -> Result<(), DriverError> {
         self.verify_graph(args.stream)?;
         assert!(args.seq_len > 0 && args.seq_len % kernels::BLOCK_TOPK_TILE == 0);
         assert_eq!(args.token_count % args.seq_len, 0);
@@ -249,24 +266,44 @@ impl MlpModule {
             "block-Top-K dual-layout mask buffer is too small"
         );
 
-        self.module.mlp_block_topk_scores_nvfp4_kernel(
-            args.stream,
-            launch_config(
-                (feature_tiles, token_tiles, 1),
-                kernels::BLOCK_TOPK_SCORE_THREADS,
-            ),
-            args.activation.bytes,
-            args.activation.scales,
-            args.activation.global_scales,
-            args.scores,
-            args.token_count,
-            args.seq_len,
-            args.feature_count,
-        )?;
+        let score_grid = launch_config(
+            (feature_tiles, token_tiles, 1),
+            kernels::BLOCK_TOPK_SCORE_THREADS,
+        );
+        if let Some(positions) = positions {
+            self.module.mlp_block_topk_scores_nvfp4_documents_kernel(
+                args.stream,
+                score_grid,
+                args.activation.bytes,
+                args.activation.scales,
+                args.activation.global_scales,
+                positions,
+                args.scores,
+                args.token_count,
+                args.seq_len,
+                args.feature_count,
+            )?;
+        } else {
+            self.module.mlp_block_topk_scores_nvfp4_kernel(
+                args.stream,
+                score_grid,
+                args.activation.bytes,
+                args.activation.scales,
+                args.activation.global_scales,
+                args.scores,
+                args.token_count,
+                args.seq_len,
+                args.feature_count,
+            )?;
+        }
         self.module.mlp_block_topk_masks_kernel(
             args.stream,
             launch_config(
-                (token_tiles.div_ceil(kernels::BLOCK_TOPK_TOKEN_TILES_PER_GROUP), 1, 1),
+                (
+                    token_tiles.div_ceil(kernels::BLOCK_TOPK_TOKEN_TILES_PER_GROUP),
+                    1,
+                    1,
+                ),
                 kernels::BLOCK_TOPK_MASK_THREADS,
             ),
             &*args.scores,

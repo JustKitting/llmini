@@ -164,6 +164,7 @@ fn native_full_bounded_mlp_stored_operands_and_complete_reverse_graph() -> AppRe
             checked: RefCell::new(vec![false; 16]),
         };
         MlpWeights::forward(MlpForwardArgs {
+            documents: None,
             projection_observer: Some(&audit),
             block_index,
             module: &rt.mlp,
@@ -201,9 +202,11 @@ fn native_full_bounded_mlp_stored_operands_and_complete_reverse_graph() -> AppRe
         eprintln!("bounded_mlp_phase=native_forward_complete block={block_index}");
         let route = masks.to_host_vec(s)?;
         if block_index == 1 {
-            assert!(route[..n / 128]
-                .iter()
-                .all(|m| m.count_ones() == 32 && *m >> 43 == 0));
+            assert!(
+                route[..n / 128]
+                    .iter()
+                    .all(|m| m.count_ones() == 32 && *m >> 43 == 0)
+            );
         }
         let inputs = read_rowwise(s, saved_input.saved(), n, d, &selected)?;
         let acts = read_rowwise(s, saved_act.saved(), n, h, &selected)?;

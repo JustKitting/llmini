@@ -52,6 +52,7 @@ pub struct MlpScratch<'scratch> {
 }
 
 pub struct MlpForwardArgs<'a, 'scratch> {
+    pub documents: Option<&'a crate::BackboneDocuments>,
     pub projection_observer: Option<&'a dyn MlpProjectionObserver>,
     pub block_index: usize,
     pub module: &'a MlpModule,

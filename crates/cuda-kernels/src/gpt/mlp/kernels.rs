@@ -152,13 +152,62 @@ mod module {
         activation_bytes: &[u8],
         activation_scales: &[u8],
         activation_global_scales: &[f32],
-        mut scores: DisjointSlice<f32>,
+        scores: DisjointSlice<f32>,
         token_count: u32,
         seq_len: u32,
         feature_count: u32,
     ) {
         static mut SUM: SharedArray<f32, BLOCK_TOPK_SCORE_WARPS> = SharedArray::UNINIT;
+        block_topk_scores::<false>(
+            activation_bytes,
+            activation_scales,
+            activation_global_scales,
+            &[],
+            scores,
+            token_count,
+            seq_len,
+            feature_count,
+            unsafe { &mut SUM },
+        );
+    }
 
+    #[kernel]
+    pub fn mlp_block_topk_scores_nvfp4_documents_kernel(
+        activation_bytes: &[u8],
+        activation_scales: &[u8],
+        activation_global_scales: &[f32],
+        positions: &[u32],
+        scores: DisjointSlice<f32>,
+        token_count: u32,
+        seq_len: u32,
+        feature_count: u32,
+    ) {
+        static mut SUM: SharedArray<f32, BLOCK_TOPK_SCORE_WARPS> = SharedArray::UNINIT;
+        block_topk_scores::<true>(
+            activation_bytes,
+            activation_scales,
+            activation_global_scales,
+            positions,
+            scores,
+            token_count,
+            seq_len,
+            feature_count,
+            unsafe { &mut SUM },
+        );
+    }
+
+    #[inline(always)]
+    fn block_topk_scores<const PACKED: bool>(
+        activation_bytes: &[u8],
+        activation_scales: &[u8],
+        activation_global_scales: &[f32],
+        positions: &[u32],
+        mut scores: DisjointSlice<f32>,
+        token_count: u32,
+        seq_len: u32,
+        feature_count: u32,
+        reduction: &mut SharedArray<f32, BLOCK_TOPK_SCORE_WARPS>,
+    ) {
         let token_tile = thread::blockIdx_y();
         let feature_tile = thread::blockIdx_x();
         if token_tile >= token_count / BLOCK_TOPK_TILE
@@ -167,18 +216,29 @@ mod module {
             return;
         }
 
-        // Routing a tile from its own activations exposes future tokens to
-        // earlier positions. Use the preceding tile within the same sequence;
-        // its first tile can depend only on the sequence's first input token.
-        let sequence_start = (token_tile * BLOCK_TOPK_TILE) % seq_len == 0;
-        let source_tile = if sequence_start {
+        // The first tile reads only its first input. Later tiles read the
+        // preceding full tile in the same document.
+        let first_row = token_tile * BLOCK_TOPK_TILE;
+        let position = if PACKED {
+            crate::position::document_position(positions, first_row)
+        } else {
+            first_row % seq_len
+        };
+        let padding = position == crate::position::PAD_POSITION;
+        let source_tile = if position == 0 || padding {
             token_tile
         } else {
             token_tile - 1
         };
         let (thread_id, lane, warp_in_block) = thread_lane_warp();
         let mut octet = thread_id;
-        let source_rows = if sequence_start { 1 } else { BLOCK_TOPK_TILE };
+        let source_rows = if padding {
+            0
+        } else if position == 0 {
+            1
+        } else {
+            BLOCK_TOPK_TILE
+        };
         let octets_per_tile = source_rows * BLOCK_TOPK_TILE / 8;
         let mut local_sum = 0.0f32;
         while octet < octets_per_tile {
@@ -208,7 +268,7 @@ mod module {
             octet += BLOCK_TOPK_SCORE_THREADS;
         }
 
-        let tile_sum = unsafe { block_sum_shared_f32(&mut SUM, local_sum, lane, warp_in_block) };
+        let tile_sum = block_sum_shared_f32(reduction, local_sum, lane, warp_in_block);
         if thread_id == 0 {
             let index = token_tile * BLOCK_TOPK_FEATURE_TILES + feature_tile;
             unsafe {

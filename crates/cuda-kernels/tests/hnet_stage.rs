@@ -207,7 +207,7 @@ fn packed_hnet_routing_matches_independent_documents() -> Result<(), Box<dyn std
         &lengths,
         None,
     )?;
-    assert_eq!(packed.stride, 256);
+    assert_eq!(packed.stride, 384);
     assert_eq!(packed.selected, separate.selected);
     assert_eq!(packed.ratio, separate.ratio);
     assert!(packed.d_queries.iter().any(|&x| x != 0.0));
@@ -232,14 +232,14 @@ fn packed_hnet_routing_matches_independent_documents() -> Result<(), Box<dyn std
         assert_eq!(packed.gathered[begin..end], separate.gathered[a..b]);
         assert_eq!(packed.d_inner[begin..end], separate.d_inner[a..b]);
     }
-    for row in 0..2 * PACKED_STRIDE {
-        for (values, width, active) in [
-            (&packed.expanded, DOC_WIDTH, &spans[..]),
-            (&packed.d_inner, DOC_WIDTH, &packed.spans[..]),
-            (&packed.d_encoded, DOC_WIDTH, &spans[..]),
-            (&packed.d_queries, ROUTER_WIDTH, &spans[..]),
-            (&packed.d_keys, ROUTER_WIDTH, &spans[..]),
-        ] {
+    for (values, width, active) in [
+        (&packed.expanded, DOC_WIDTH, &spans[..]),
+        (&packed.d_inner, DOC_WIDTH, &packed.spans[..]),
+        (&packed.d_encoded, DOC_WIDTH, &spans[..]),
+        (&packed.d_queries, ROUTER_WIDTH, &spans[..]),
+        (&packed.d_keys, ROUTER_WIDTH, &spans[..]),
+    ] {
+        for row in 0..values.len() / width {
             if !active
                 .iter()
                 .any(|&[lo, hi]| (lo..hi).contains(&(row as u32)))

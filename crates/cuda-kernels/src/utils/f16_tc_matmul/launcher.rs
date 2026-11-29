@@ -398,5 +398,6 @@ pub(super) fn elements(batch_count: u32, rows: u32, cols: u32) -> usize {
 
 pub(super) fn assert_window(window: u32, seq_len: u32) {
     assert!(window > 0 && window <= seq_len);
-    assert!(window.is_multiple_of(CTA_M));
+    // An untruncated sequence uses every causal tile, including a partial tail.
+    assert!(window == seq_len || window.is_multiple_of(CTA_M));
 }
