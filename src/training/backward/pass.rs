@@ -14,7 +14,7 @@ use crate::{
 impl Trainer {
     pub(super) fn enqueue_backward(&mut self, batch: &TokenBatch) -> AppResult {
         self.enqueue_native_backward(
-            batch.batch_size as u32, batch.seq_len as u32, Some(batch), None, None,
+            batch.batch_size as u32, batch.seq_len as u32, Some(batch), None, None, true,
         )
     }
 
@@ -24,8 +24,11 @@ impl Trainer {
         seq_len: u32,
         gradient: &DeviceBuffer<f32>,
         documents: Option<&BackboneDocuments>,
+        transform_weight_gradients: bool,
     ) -> AppResult {
-        self.enqueue_native_backward(batch_size, seq_len, None, Some(gradient), documents)
+        self.enqueue_native_backward(
+            batch_size, seq_len, None, Some(gradient), documents, transform_weight_gradients,
+        )
     }
 
     fn enqueue_native_backward(
@@ -35,6 +38,7 @@ impl Trainer {
         token_batch: Option<&TokenBatch>,
         output_gradient: Option<&DeviceBuffer<f32>>,
         documents: Option<&BackboneDocuments>,
+        transform_weight_gradients: bool,
     ) -> AppResult {
         let row_count = batch_size * seq_len;
         self.buffers.optimizer_state.invalidate_scheduled_values();
@@ -45,6 +49,7 @@ impl Trainer {
             super::super::learning_rate::schedule_free_beta(
                 self.buffers.optimizer_state.next_step(),
             ),
+            transform_weight_gradients,
         )?;
         let stream = self.runtime.stream.as_ref();
         {

@@ -100,10 +100,31 @@ impl Trainer {
         rng: &mut Gpt2Rng,
     ) -> AppResult<HnetStep> {
         let step = self.buffers.optimizer_state.next_step();
+        let mut pass = self.compute_hnet_gradients(scratch, parameters, batch, ratio, rng, true)?;
+        let loss = pass.byte_ce + pass.ratio_loss;
+        let result = self
+            .update_hnet_backbone(pass.backbone_rows, Some(loss))
+            .map_err(|error| format!("routed backbone update: {error}"))?;
+        parameters
+            .update(&self.runtime, step, &result, scratch.outer.qk_norm_max(), rng)
+            .map_err(|error| format!("outer weight update: {error}"))?;
+        pass.optimizer = result.trace;
+        Ok(pass)
+    }
+
+    fn compute_hnet_gradients(
+        &mut self,
+        scratch: &mut HierarchyScratch,
+        parameters: &mut Parameters,
+        batch: &ByteBatch,
+        ratio: RatioObjective,
+        rng: &mut Gpt2Rng,
+        transform_weight_gradients: bool,
+    ) -> AppResult<HnetStep> {
         parameters.materialize(
             &self.runtime,
             &mut self.buffers.optimizer,
-            schedule_free_beta(step),
+            schedule_free_beta(self.buffers.optimizer_state.next_step()),
         )
         .map_err(|error| format!("outer weight materialization: {error}"))?;
         let (weights, gradients) = parameters.training_views();
@@ -115,6 +136,7 @@ impl Trainer {
             gradients,
             ratio,
             rng,
+            transform_weight_gradients,
         )?;
         let stream = &self.runtime.stream;
         parameters
@@ -123,20 +145,69 @@ impl Trainer {
         let nll_sum: f32 = adjoints.byte_losses.to_host_vec(stream)?.into_iter().sum();
         let ratio_loss = adjoints.ratio_loss.to_host_vec(stream)?[0];
         let byte_ce = nll_sum / batch.scored_targets as f32;
-        let loss = byte_ce + ratio_loss;
-        let result = self
-            .update_hnet_backbone(adjoints.backbone_rows, Some(loss))
-            .map_err(|error| format!("routed backbone update: {error}"))?;
-        parameters
-            .update(&self.runtime, step, &result, scratch.outer.qk_norm_max(), rng)
-            .map_err(|error| format!("outer weight update: {error}"))?;
         Ok(HnetStep {
             backbone_rows: adjoints.backbone_rows,
             routed_chunks: adjoints.routed_chunks,
             byte_ce,
             ratio_loss,
-            optimizer: result.trace,
+            optimizer: OptimizerTrace::default(),
         })
+    }
+
+    /// Re-run the rejected batch while its pre-update optimizer state is still live.
+    /// The second pass restores the normal transformed gradients and reductions.
+    pub(super) fn replay_hnet_gradients(
+        &mut self,
+        scratch: &mut HierarchyScratch,
+        parameters: &mut Parameters,
+        batch: &ByteBatch,
+        ratio: RatioObjective,
+        rng_states: [u64; 2],
+        attempt: usize,
+    ) -> AppResult<Value> {
+        let tables = &self.buffers.muon_tables;
+        let physical_matrices: Vec<u64> = tables
+            .matrix_grad_ranges()
+            .into_iter()
+            .map(|(ptr, _)| ptr)
+            .collect();
+        let physical_clip = GradientClipBuffers::new_backbone(
+            &self.runtime.stream,
+            &self.buffers.backward,
+            tables,
+            &parameters.named_gradients(),
+            &physical_matrices,
+        )?;
+        let next_rng = self.rng.clone();
+        let mut replay = |trainer: &mut Trainer, transform_weight_gradients| -> AppResult<Value> {
+            trainer.rng = Gpt2Rng::new(rng_states[0]);
+            let mut outer_rng = Gpt2Rng::new(rng_states[1]);
+            let pass = trainer.compute_hnet_gradients(
+                scratch, parameters, batch, ratio, &mut outer_rng, transform_weight_gradients,
+            )?;
+            let norm = trainer
+                .buffers
+                .grad_clip
+                .clip(&trainer.runtime.stream, &trainer.runtime.optimizer)?
+                .norm;
+            let mut report = trainer.completed_gradient_components(attempt, norm)?;
+            report["scope"] = json!("in_process_gradient_replay");
+            report["source"] = json!("Native backward and norm reduction before any optimizer update");
+            report["byte_ce"] = json!(pass.byte_ce);
+            report["ratio_loss"] = json!(pass.ratio_loss);
+            report["routed_chunks"] = json!(pass.routed_chunks);
+            report["backbone_rows"] = json!(pass.backbone_rows);
+            Ok(report)
+        };
+        let training_clip = std::mem::replace(&mut self.buffers.grad_clip, physical_clip);
+        let physical = replay(self, false);
+        self.buffers.grad_clip = training_clip;
+        let training = replay(self, true);
+        self.rng = next_rng;
+        Ok(json!({
+            "physical": physical?,
+            "training": training?,
+        }))
     }
 
     /// Install the routed-backbone update tables and include the hierarchy's

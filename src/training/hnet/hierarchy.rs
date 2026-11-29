@@ -297,6 +297,7 @@ impl Trainer {
         gradients: OuterGradients<'_>,
         ratio: RatioObjective,
         rng: &mut Gpt2Rng,
+        transform_weight_gradients: bool,
     ) -> AppResult<(HierarchyAdjoints, DeviceBuffer<f32>)> {
         let shape = scratch.select_stride(batch.stride)?;
         let rows = shape.batch * shape.outer_stride;
@@ -311,6 +312,7 @@ impl Trainer {
             gradients,
             ratio,
             rng,
+            transform_weight_gradients,
         )?;
         let mut lookup = DeviceBuffer::zeroed(&stream, embedding.len)?;
         self.runtime
@@ -417,6 +419,7 @@ impl Trainer {
         gradients: OuterGradients<'_>,
         ratio: RatioObjective,
         rng: &mut Gpt2Rng,
+        transform_weight_gradients: bool,
     ) -> AppResult<HierarchyAdjoints> {
         let (
             StageProjections {
@@ -539,8 +542,9 @@ impl Trainer {
             .backward(&smoothed, &d_skip)
             .map_err(|error| format!("chunk routing backward: {error}"))?;
         drop(smoothed);
-        let (inner_adjoint, backbone_norm) =
-            inner.backward(&route_adjoint.d_inner).map_err(|error| {
+        let (inner_adjoint, backbone_norm) = inner
+            .backward(&route_adjoint.d_inner, transform_weight_gradients)
+            .map_err(|error| {
                 format!(
                     "routed backbone backward (stride {}): {error}",
                     plan.inner_stride()

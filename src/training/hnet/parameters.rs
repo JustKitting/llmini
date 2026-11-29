@@ -387,8 +387,13 @@ impl Parameters {
             represented_padding: DeviceBuffer::zeroed(stream, added)?,
             scheduled: DeviceBuffer::zeroed(stream, packed_qkv * width)?,
         };
+        trainer.prepare_hnet_optimizer(&parameters.named_gradients())?;
+        Ok(parameters)
+    }
+
+    pub(super) fn named_gradients(&self) -> Vec<(&str, &DeviceBuffer<f32>)> {
         let mut gradients = Vec::new();
-        for block in parameters.encoder.iter().chain(&parameters.decoder) {
+        for block in self.encoder.iter().chain(&self.decoder) {
             for parameter in [
                 &block.qkv,
                 &block.output,
@@ -399,21 +404,20 @@ impl Parameters {
             }
         }
         for parameter in [
-            &parameters.encoder_norm,
-            &parameters.backbone_norm,
-            &parameters.decoder_norm,
-            &parameters.embedding,
-            &parameters.readout,
-            &parameters.query,
-            &parameters.key,
-            &parameters.residual,
-            &parameters.residual_bias,
-            &parameters.padding,
+            &self.encoder_norm,
+            &self.backbone_norm,
+            &self.decoder_norm,
+            &self.embedding,
+            &self.readout,
+            &self.query,
+            &self.key,
+            &self.residual,
+            &self.residual_bias,
+            &self.padding,
         ] {
             gradients.push((parameter.name.as_str(), &parameter.gradient));
         }
-        trainer.prepare_hnet_optimizer(&gradients)?;
-        Ok(parameters)
+        gradients
     }
 
     pub fn weights(&self) -> WeightViews<'_> {
