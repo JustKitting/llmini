@@ -5,6 +5,12 @@ use clap::Parser;
 
 use super::config::TrainConfig;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FeedbackEvaluationPasses {
+    Exact(NonZeroUsize),
+    All,
+}
+
 /// Train the native NVFP4 CUDA language model.
 #[derive(Debug, Parser)]
 #[command(version)]
@@ -96,9 +102,10 @@ pub(super) struct TrainArgs {
     #[arg(long, requires = "evaluate_model")]
     pub(super) validation_answers: Option<PathBuf>,
 
-    /// Feedback passes for the full reference-document holdout. Defaults to the checkpoint's usual depth.
-    #[arg(long, requires = "validation_documents", conflicts_with = "validation_answers")]
-    pub(super) feedback_evaluation_passes: Option<NonZeroUsize>,
+    /// Positive pass count, or "all" to score each depth up to the checkpoint's default.
+    #[arg(long, value_parser = parse_feedback_evaluation_passes,
+        requires = "validation_documents", conflicts_with = "validation_answers")]
+    pub(super) feedback_evaluation_passes: Option<FeedbackEvaluationPasses>,
 
     /// JSON destination beside the checkpoint, with the explicit pass count in the default filename.
     #[arg(long, requires = "evaluate_model")]
@@ -191,6 +198,15 @@ fn positive_seconds(value: &str) -> Result<f64, String> {
     }
 }
 
+fn parse_feedback_evaluation_passes(value: &str) -> Result<FeedbackEvaluationPasses, String> {
+    if value == "all" {
+        return Ok(FeedbackEvaluationPasses::All);
+    }
+    value.parse::<NonZeroUsize>()
+        .map(FeedbackEvaluationPasses::Exact)
+        .map_err(|_| "expected a positive feedback pass count or all".to_owned())
+}
+
 #[cfg(test)]
 mod gradient_window_cli_tests {
     use super::*;
@@ -275,15 +291,22 @@ mod feedback_holdout_cli_tests {
                 documents.into_iter().chain(["--feedback-evaluation-passes", flag_value]),
             )
             .unwrap();
-            assert_eq!(args.feedback_evaluation_passes.map(usize::from), Some(passes));
+            assert_eq!(
+                args.feedback_evaluation_passes,
+                NonZeroUsize::new(passes).map(FeedbackEvaluationPasses::Exact)
+            );
         }
+        let all = TrainArgs::try_parse_from(
+            documents.into_iter().chain(["--feedback-evaluation-passes", "all"]),
+        ).unwrap();
+        assert_eq!(all.feedback_evaluation_passes, Some(FeedbackEvaluationPasses::All));
         assert!(TrainArgs::try_parse_from(
             documents.into_iter().chain(["--feedback-evaluation-passes", "0"]),
         )
         .is_err());
         assert!(TrainArgs::try_parse_from([
             "rust-kernels", "--evaluate-model", "model.ckpt", "--validation-answers", "answers.jsonl",
-            "--feedback-evaluation-passes", "2",
+            "--feedback-evaluation-passes", "all",
         ])
         .is_err());
         assert!(TrainArgs::try_parse_from([

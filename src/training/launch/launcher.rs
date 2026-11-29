@@ -9,7 +9,7 @@ use super::CudaLearningComponents;
 use super::burn_shim::{
     BurnBackend, BurnInnerBackend, CudaBurnModel, CudaNoopOptimizer, CudaTrainInput, CudaValidInput,
 };
-use super::cli::TrainArgs;
+use super::cli::{FeedbackEvaluationPasses, TrainArgs};
 use super::data_loader::{CudaTrainDataLoader, CudaValidDataLoader};
 use super::loss_plot::write_loss_plot;
 use super::metrics::register_cuda_metrics;
@@ -57,6 +57,11 @@ pub(crate) fn launch_from_args() -> AppResult {
                 args.replay_provenance.as_deref(),
             );
         }
+        let (passes, compare_depths) = match args.feedback_evaluation_passes {
+            Some(FeedbackEvaluationPasses::Exact(passes)) => (Some(passes.get()), false),
+            Some(FeedbackEvaluationPasses::All) => (None, true),
+            None => (None, false),
+        };
         return crate::training::reference_eval::run(
             checkpoint,
             args.validation_documents
@@ -64,7 +69,8 @@ pub(crate) fn launch_from_args() -> AppResult {
                 .expect("clap requires validation documents"),
             args.evaluation_output.as_deref(),
             args.replay_provenance.as_deref(),
-            args.feedback_evaluation_passes.map(usize::from),
+            passes,
+            compare_depths,
         );
     }
     let config = args.config();
