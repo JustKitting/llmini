@@ -23,6 +23,7 @@ fn configured_growth_trainer(positional_policy: bool) -> AppResult<Trainer> {
         eval_interval: None,
         eval_repeats: 1,
         max_seconds: 43_200.,
+        checkpoint_at_seconds: None,
     }
     .create_trainer()
 }
