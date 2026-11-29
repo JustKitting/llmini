@@ -92,7 +92,7 @@ impl Engram {
         index: usize,
         r: &Runtime,
         w: &Weights,
-        tokens: &DeviceBuffer<u32>,
+        tokens: Option<&DeviceBuffer<u32>>,
         hidden: &mut gpt2_nvfp4::HiddenStateDevice<'_>,
     ) -> Result<(), DriverError> {
         for (e, w) in self.modules.iter_mut().zip(&w.modules) {
@@ -123,7 +123,7 @@ impl Engram {
         index: usize,
         r: &Runtime,
         w: &Weights,
-        tokens: &DeviceBuffer<u32>,
+        tokens: Option<&DeviceBuffer<u32>>,
         streams: &mut DeviceBuffer<f32>,
         n: u32,
         seq: u32,

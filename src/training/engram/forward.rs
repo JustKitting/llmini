@@ -7,17 +7,16 @@ impl Module {
         &mut self,
         r: &Runtime,
         w: &ModuleWeights,
-        tokens: &DeviceBuffer<u32>,
+        tokens: Option<&DeviceBuffer<u32>>,
         h: &mut HiddenStateDevice<'_>,
     ) -> Result<(), DriverError> {
         self.forward_streams(r, w, tokens, h.residual, h.row_count, h.seq_len)
     }
-    pub fn forward_streams(
+    fn project_lookup(
         &mut self,
         r: &Runtime,
         w: &ModuleWeights,
         tokens: &DeviceBuffer<u32>,
-        residual: &mut DeviceBuffer<f32>,
         n: u32,
         seq: u32,
     ) -> Result<(), DriverError> {
@@ -25,12 +24,6 @@ impl Module {
         let s = r.stream.as_ref();
         let d = GPT2_N_EMBD as u32;
         let streams = self.cfg.streams() as u32;
-        if residual.len() < (n * d * streams) as usize {
-            return Err(DriverError(1));
-        }
-        self.n = n;
-        self.seq = seq;
-        copy(s, residual, &self.hidden, (n * d * streams) as usize)?;
         let hash_heads = w.cfg.primes.len() as u32;
         macro_rules! launch_hash {
             ($module:expr, $kernel:ident) => {
@@ -143,6 +136,31 @@ impl Module {
                     false,
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    pub fn forward_streams(
+        &mut self,
+        r: &Runtime,
+        w: &ModuleWeights,
+        tokens: Option<&DeviceBuffer<u32>>,
+        residual: &mut DeviceBuffer<f32>,
+        n: u32,
+        seq: u32,
+    ) -> Result<(), DriverError> {
+        let s = r.stream.as_ref();
+        let d = GPT2_N_EMBD as u32;
+        let streams = self.cfg.streams() as u32;
+        if residual.len() < (n * d * streams) as usize {
+            return Err(DriverError(1));
+        }
+        debug_assert!(tokens.is_some() || (self.n, self.seq) == (n, seq));
+        self.n = n;
+        self.seq = seq;
+        copy(s, residual, &self.hidden, (n * d * streams) as usize)?;
+        if let Some(tokens) = tokens {
+            self.project_lookup(r, w, tokens, n, seq)?;
         }
         if let Some(multi) = &self.multi {
             multi.engram4_gate_kernel(
