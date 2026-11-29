@@ -1,11 +1,13 @@
 use super::*;
 use crate::training::runtime::Runtime;
 use gpt2_nvfp4::{GPT2_N_EMBD, HiddenStateDevice};
+use rust_kernels_cuda::mhc_rms_quant::PostRmsQuantArgs;
 impl Mhc {
     pub fn forward_boundary(
         &mut self,
         index: usize,
         before: bool,
+        pack_next: Option<usize>,
         r: &Runtime,
         w: &Weights,
         h: &mut HiddenStateDevice<'_>,
@@ -24,6 +26,7 @@ impl Mhc {
             };
             if index == 0 {
                 self.active_window = None;
+                self.packed_projection = None;
                 #[cfg(test)]
                 if let Some(v) = &mut self.recompute_verification {
                     v.reset();
@@ -43,7 +46,8 @@ impl Mhc {
                 // checkpoint or replay buffer becomes the next post destination.
                 std::mem::swap(&mut self.current, input);
             }
-            self.prepare_tape(index, r, w, false)?;
+            let pack_prepared = self.packed_projection.take() == Some(index);
+            self.prepare_tape(index, r, w, pack_prepared)?;
             let input = boundary_input(&self.checkpoints, &self.replay_inputs, index);
             self.module.mhc_pre_kernel(
                 s,
@@ -70,19 +74,31 @@ impl Mhc {
             // the recycled buffer before the next branch reads it.
             std::mem::swap(h.residual, branch);
             let input = boundary_input(&self.checkpoints, &self.replay_inputs, index);
-            post_mix(
-                self.post_reuse.as_ref(),
-                &self.module,
-                PostArgs {
-                    stream: s,
-                    input,
-                    branch,
-                    coefficients: &self.projections[index].coefficients,
-                    out: &mut self.current,
-                    rows: n,
-                    dim: d,
-                },
-            )?;
+            let (previous, next) = self.projections.split_at_mut(index + 1);
+            let post = PostArgs {
+                stream: s,
+                input,
+                branch,
+                coefficients: &previous[index].coefficients,
+                out: &mut self.current,
+                rows: n,
+                dim: d,
+            };
+            if let (Some(fused), Some(target)) = (self.post_rms_quant.as_ref(), pack_next) {
+                let projection = &mut next[target - index - 1];
+                let packed = projection.input_q.scratch();
+                fused.forward(PostRmsQuantArgs {
+                    post,
+                    inverse: &mut projection.inverse,
+                    amax: &mut self.row_amax,
+                    payload: packed.bytes,
+                    scales: packed.scales,
+                    global_scales: packed.global_scales,
+                })?;
+                self.packed_projection = Some(target);
+            } else {
+                post_mix(self.post_reuse.as_ref(), &self.module, post)?;
+            }
             Ok(false)
         }
     }

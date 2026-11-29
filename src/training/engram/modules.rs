@@ -46,6 +46,9 @@ impl Weights {
             .all(|w| w.cfg.streams() == streams)
             .then_some(streams)
     }
+    pub fn applies_at(&self, layer: usize) -> bool {
+        self.modules.iter().any(|w| w.cfg.layer == layer)
+    }
     pub fn tensor_count(&self) -> u32 {
         if self.modules.len() == 1 && self.modules[0].cfg.legacy {
             11

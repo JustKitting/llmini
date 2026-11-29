@@ -76,6 +76,7 @@ impl Trainer {
         let uploaded = &self.uploaded;
 
         let engram = &mut self.engram;
+        let engram_weights = uploaded.engram.as_ref().filter(|_| engram.is_some());
         let runtime = &self.runtime;
         let feedback = &mut self.latent_feedback;
         let feedback_weights = &uploaded.latent_feedback;
@@ -161,7 +162,7 @@ impl Trainer {
                     f.mix(runtime, w, hidden)?;
                 }
             }
-            if let (Some(e), Some(w)) = (engram.as_mut(), uploaded.engram.as_ref())
+            if let (Some(e), Some(w)) = (engram.as_mut(), engram_weights)
                 && (index < active_depth || active_depth == gpt2_nvfp4::GPT2_N_LAYER)
             {
                 if w.streams() == Some(4) {
@@ -190,8 +191,23 @@ impl Trainer {
         let mut boundary = |index, before, hidden: &mut gpt2_nvfp4::HiddenStateDevice<'_>| {
             let mut state = mhc.borrow_mut();
             if let (Some(m), Some(w)) = (state.as_mut(), mhc_weights.as_ref()) {
-                let unit = if index == active_depth * 2 { super::mhc::BOUNDARIES } else { index };
-                m.forward_boundary(unit, before, runtime, w, hidden)
+                let head = active_depth * 2;
+                let unit = if index == head { super::mhc::BOUNDARIES } else { index };
+                let next = index + 1;
+                // The readout hook follows the HyperHead pre-map. Engram
+                // hooks before active blocks can change the four streams.
+                let pack_next = if before {
+                    None
+                } else if next == head {
+                    Some(super::mhc::BOUNDARIES)
+                } else if next.is_multiple_of(2)
+                    && engram_weights.is_some_and(|weights| weights.applies_at(next / 2))
+                {
+                    None
+                } else {
+                    Some(next)
+                };
+                m.forward_boundary(unit, before, pack_next, runtime, w, hidden)
             } else {
                 Ok(false)
             }

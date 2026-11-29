@@ -175,7 +175,15 @@ pub(super) mod kernels {
         for col in (tid..width).step_by(THREADS as usize) {
             let z = unsafe { *row.add(col as usize) };
             if !tape.is_null() {
-                unsafe { *tape.add(base + col as usize) = cvt_rn_f16_f32(z) };
+                let bits = cvt_rn_f16_f32(z);
+                // Keep a finite source representable in the preactivation tape.
+                let finite = (z.to_bits() & 0x7f80_0000) != 0x7f80_0000;
+                let saved = if bits & 0x7fff == 0x7c00 && finite {
+                    bits - 1
+                } else {
+                    bits
+                };
+                unsafe { *tape.add(base + col as usize) = saved };
             }
             sum += unshifted_relu2(z);
         }
@@ -224,6 +232,7 @@ pub(super) mod kernels {
         crate::nvfp4_quant::kernels::four_six::module::rowwise_derived_amax_8192_cached_body::<
             false,
             true,
+            false,
         >(
             values,
             amax,
