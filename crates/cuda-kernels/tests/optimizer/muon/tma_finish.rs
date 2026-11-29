@@ -948,9 +948,11 @@ pub fn run_split_matches_reference_case() -> Result<(), Box<dyn Error>> {
     let split = run_finish(&stream, &module, false, true)?;
     let cooperative = run_finish(&stream, &module, true, true)?;
     let materialized = run_finish(&stream, &module, false, false)?;
+    assert_eq!(split.second_momentum, materialized.second_momentum);
     assert_eq!(split, materialized);
     assert_eq!(split.z, cooperative.z);
     assert_eq!(split.x, cooperative.x);
+    assert_eq!(split.second_momentum, cooperative.second_momentum);
     assert_eq!(split.schedule_amax, cooperative.schedule_amax);
     assert_eq!(split.bytes, cooperative.bytes);
     assert_eq!(split.scales, cooperative.scales);
@@ -962,6 +964,7 @@ pub fn run_split_matches_reference_case() -> Result<(), Box<dyn Error>> {
 struct FinishOutput {
     z: Vec<f32>,
     x: Vec<f32>,
+    second_momentum: Vec<f32>,
     schedule_amax: Vec<f32>,
     bytes: Vec<u8>,
     scales: Vec<u8>,
@@ -1044,6 +1047,7 @@ fn run_finish(
     Ok(FinishOutput {
         z: z_master.to_host_vec(stream)?,
         x: x_master.to_host_vec(stream)?,
+        second_momentum: second_momentum.to_host_vec(stream)?,
         schedule_amax: schedule_amax.to_host_vec(stream)?,
         bytes: bytes.to_host_vec(stream)?,
         scales: scales.to_host_vec(stream)?,
