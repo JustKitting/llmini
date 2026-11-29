@@ -12,11 +12,19 @@ use cuda_core::DriverError;
 use rust_kernels_cuda::linear_backward::LinearBackwardRoute;
 
 pub fn backward(args: MlpBackwardArgs<'_, '_, '_>) -> Result<(), DriverError> {
+    let routed = uses_block_topk_mlp(args.block_index);
+    backward_with_routing(args, routed)
+}
+
+pub(in crate::backward) fn backward_with_routing(
+    args: MlpBackwardArgs<'_, '_, '_>,
+    routed: bool,
+) -> Result<(), DriverError> {
     if crate::GPT2_BOUNDED_SWIGLU {
-        return super::bounded::backward(args);
+        return super::bounded::backward(args, routed);
     }
     let MlpBackwardArgs {
-        block_index,
+        block_index: _,
         stream,
         modules,
         saved,
@@ -57,7 +65,6 @@ pub fn backward(args: MlpBackwardArgs<'_, '_, '_>) -> Result<(), DriverError> {
         scale_seed: seeds.down_scale,
         precomputed_e_amax_chunks: precomputed_d_residual_amax_chunks,
     };
-    let routed = uses_block_topk_mlp(block_index);
     let down_route = routed.then(|| {
         LinearBackwardRoute::mlp_down(
             saved.mlp_route_masks,
