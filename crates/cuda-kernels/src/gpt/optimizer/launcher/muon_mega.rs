@@ -194,6 +194,7 @@ impl OptimizerModule {
                     args.finish.slots,
                     args.finish.symexp_lin_slots,
                     args.finish.polar_update,
+                    args.finish.polar_bound_amax,
                     &mut *args.finish.polar_chunks,
                     &*args.finish.normuon_factors,
                     &*args.finish.normuon_chunks,
@@ -205,6 +206,7 @@ impl OptimizerModule {
                     args.finish.schedule_beta,
                     args.finish.symexp_lin_beta,
                     args.use_schedule_free as u32,
+                    args.finish.apply_polar_sqrt_bound,
                 )?;
         } else {
             self.apply
@@ -216,6 +218,7 @@ impl OptimizerModule {
                     args.finish.slots,
                     args.finish.symexp_lin_slots,
                     args.finish.polar_update,
+                    args.finish.polar_bound_amax,
                     &mut *args.finish.polar_chunks,
                     &*args.finish.normuon_factors,
                     &*args.finish.normuon_chunks,
@@ -227,6 +230,7 @@ impl OptimizerModule {
                     args.finish.schedule_beta,
                     args.finish.symexp_lin_beta,
                     args.use_schedule_free as u32,
+                    args.finish.apply_polar_sqrt_bound,
                 )?;
         }
         self.reduce_update_amax(
@@ -305,6 +309,7 @@ impl OptimizerModule {
             grid_x_config(chunk_count, threads_per_block),
             args.slots,
             args.polar_update,
+            args.polar_bound_amax,
             &mut *args.normuon_factors,
             &mut *args.normuon_chunks,
             &mut *args.polar_chunks,
@@ -312,6 +317,7 @@ impl OptimizerModule {
             args.matrix_len,
             args.polar_cols,
             0,
+            args.apply_polar_sqrt_bound,
         )?;
         self.apply
             .muon
@@ -356,6 +362,7 @@ impl OptimizerModule {
             grid_x_config(chunk_count, threads_per_block),
             finish.slots,
             finish.polar_update,
+            finish.polar_bound_amax,
             &mut *finish.normuon_factors,
             &mut *finish.normuon_chunks,
             &mut *args.hyperball_chunks,
@@ -363,6 +370,7 @@ impl OptimizerModule {
             finish.matrix_len,
             finish.polar_cols,
             1,
+            finish.apply_polar_sqrt_bound,
         )?;
         self.apply
             .muon

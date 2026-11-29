@@ -238,6 +238,13 @@ fn run_qk_clip_shape(
 }
 
 pub fn run_normuon_variance_case() -> Result<(), Box<dyn Error>> {
+    for bound in [1.0, 64.0] {
+        run_normuon_variance_with_bound(bound)?;
+    }
+    Ok(())
+}
+
+fn run_normuon_variance_with_bound(bound: f32) -> Result<(), Box<dyn Error>> {
     const NORM_ROWS: usize = 32;
     const NORM_COLS: usize = 32;
     const NORM_LEN: usize = NORM_ROWS * NORM_COLS;
@@ -245,6 +252,7 @@ pub fn run_normuon_variance_case() -> Result<(), Box<dyn Error>> {
     const BETA2: f32 = 0.95;
 
     let (_, stream, module) = common::cuda_test_module(OptimizerModule::from_module)?;
+    let polar_scale = bound.sqrt().recip();
     let update: Vec<_> = (0..NORM_LEN)
         .map(|index| {
             let row = index / NORM_COLS;
@@ -262,7 +270,7 @@ pub fn run_normuon_variance_case() -> Result<(), Box<dyn Error>> {
     let mut scaled_sumsq = 0.0_f32;
     for row in 0..NORM_ROWS {
         let row_sumsq = (0..NORM_COLS)
-            .map(|col| update[row * NORM_COLS + col].powi(2))
+            .map(|col| (update[row * NORM_COLS + col] * polar_scale).powi(2))
             .sum::<f32>();
         let mean = row_sumsq / NORM_COLS as f32;
         let next = BETA2 * old_second[row] + (1.0 - BETA2) * mean;
@@ -303,7 +311,7 @@ pub fn run_normuon_variance_case() -> Result<(), Box<dyn Error>> {
     let slots = DeviceBuffer::from_host(&stream, &[descriptor])?;
     let symexp_lin_slots = disabled_symexp_slots(&stream)?;
     let polar_update = DeviceBuffer::from_host(&stream, &update)?;
-    let polar_bound_amax = DeviceBuffer::<f32>::zeroed(&stream, 1)?;
+    let polar_bound_amax = DeviceBuffer::from_host(&stream, &[bound])?;
     let mut polar_chunks = DeviceBuffer::<f32>::zeroed(&stream, 2 * MUON_COOPERATIVE_BLOCKS)?;
     let mut normuon_factors = DeviceBuffer::<f32>::zeroed(&stream, NORM_COLS)?;
     let mut normuon_chunks = DeviceBuffer::<f32>::zeroed(&stream, 2 * NORM_COLS)?;
@@ -329,7 +337,7 @@ pub fn run_normuon_variance_case() -> Result<(), Box<dyn Error>> {
         average_coefficient: 1.0,
         schedule_beta: SCHEDULE_BETA,
         symexp_lin_beta: 0.0,
-        apply_polar_sqrt_bound: 0,
+        apply_polar_sqrt_bound: u32::from(bound > 1.0),
     })?;
 
     let actual_second = second_momentum.to_host_vec(&stream)?;
@@ -351,6 +359,7 @@ pub fn run_normuon_variance_case() -> Result<(), Box<dyn Error>> {
             -LEARNING_RATE
                 * muon_scale
                 * value
+                * polar_scale
                 * expected_factors[index / NORM_COLS]
                 * expected_scale
         })
@@ -362,7 +371,8 @@ pub fn run_normuon_variance_case() -> Result<(), Box<dyn Error>> {
         .iter()
         .enumerate()
         .map(|(index, &value)| {
-            let transformed = value * actual_factors[index / NORM_COLS] * actual_chunks[0];
+            let transformed =
+                value * polar_scale * actual_factors[index / NORM_COLS] * actual_chunks[0];
             transformed * transformed
         })
         .sum::<f32>();
@@ -528,8 +538,12 @@ pub fn run_hyperball_update_case() -> Result<(), Box<dyn Error>> {
 
 pub fn run_hyperball_rectangular_update_case() -> Result<(), Box<dyn Error>> {
     let (_, stream, module) = common::cuda_test_module(OptimizerModule::from_module)?;
-    run_hyperball_shape(&stream, &module, 32, 64)?;
-    run_hyperball_shape(&stream, &module, 64, 32)
+    for bound in [1.0, 64.0] {
+        for (rows, cols) in [(32, 64), (64, 32), (128, 64)] {
+            run_hyperball_shape(&stream, &module, rows, cols, bound)?;
+        }
+    }
+    Ok(())
 }
 
 fn run_hyperball_shape(
@@ -537,6 +551,7 @@ fn run_hyperball_shape(
     module: &OptimizerModule,
     rows: usize,
     cols: usize,
+    bound: f32,
 ) -> Result<(), Box<dyn Error>> {
     const LEARNING_RATE: f32 = 0.018;
     const LR_MULTIPLIER: f32 = 0.625;
@@ -545,6 +560,7 @@ fn run_hyperball_shape(
     let len = rows * cols;
     let polar_rows = rows.min(cols);
     let polar_cols = rows.max(cols);
+    let polar_scale = bound.sqrt().recip();
     let update: Vec<_> = (0..len)
         .map(|index| ((index * 23 % 101) as f32 - 50.0) / 71.0)
         .collect();
@@ -555,13 +571,12 @@ fn run_hyperball_shape(
         .map(|index| ((index * 31 % 193) as f32 - 96.0) / 151.0)
         .collect();
 
-    let factors: Vec<_> = (0..polar_cols)
+    let expected_second: Vec<_> = (0..polar_cols)
         .map(|neuron| {
             let sumsq = (0..polar_rows)
-                .map(|row| update[row * polar_cols + neuron].powi(2))
+                .map(|row| (update[row * polar_cols + neuron] * polar_scale).powi(2))
                 .sum::<f32>();
-            let next = BETA2 * old_second[neuron] + (1.0 - BETA2) * sumsq / polar_rows as f32;
-            next.max(1.0e-10).sqrt().recip()
+            BETA2 * old_second[neuron] + (1.0 - BETA2) * sumsq / polar_rows as f32
         })
         .collect();
     let direction: Vec<_> = (0..len)
@@ -570,7 +585,7 @@ fn run_hyperball_shape(
             let col = index % cols;
             let update_index = if rows > cols { col * rows + row } else { index };
             let neuron = if rows >= cols { row } else { col };
-            update[update_index] * factors[neuron]
+            update[update_index] * polar_scale / expected_second[neuron].max(1.0e-10).sqrt()
         })
         .collect();
     let radius = z_values
@@ -626,7 +641,7 @@ fn run_hyperball_shape(
     let slots = DeviceBuffer::from_host(stream, &[descriptor])?;
     let symexp_lin_slots = disabled_symexp_slots(stream)?;
     let polar_update = DeviceBuffer::from_host(stream, &update)?;
-    let polar_bound_amax = DeviceBuffer::<f32>::zeroed(stream, 1)?;
+    let polar_bound_amax = DeviceBuffer::from_host(stream, &[bound])?;
     let mut polar_chunks = DeviceBuffer::<f32>::zeroed(stream, 2 * MUON_COOPERATIVE_BLOCKS)?;
     let mut normuon_factors = DeviceBuffer::<f32>::zeroed(stream, polar_cols)?;
     let mut normuon_chunks = DeviceBuffer::<f32>::zeroed(stream, 2 * polar_cols)?;
@@ -654,13 +669,19 @@ fn run_hyperball_shape(
             average_coefficient: 1.0,
             schedule_beta: SCHEDULE_BETA,
             symexp_lin_beta: 0.0,
-            apply_polar_sqrt_bound: 0,
+            apply_polar_sqrt_bound: u32::from(bound > 1.0),
         },
         hyperball_chunks: &mut hyperball_chunks,
         use_schedule_free: false,
     })?;
 
+    common::assert_slice_close(
+        &second_momentum.to_host_vec(stream)?,
+        &expected_second,
+        2.0e-6,
+    );
     let actual_z = z_master.to_host_vec(stream)?;
+
     common::assert_slice_close(&actual_z, &expected_z, 4.0e-5);
     common::assert_slice_close(&x_master.to_host_vec(stream)?, &expected_z, 4.0e-5);
     let actual_radius = actual_z
@@ -924,10 +945,14 @@ pub fn run_sign_qk_clip_case() -> Result<(), Box<dyn Error>> {
 
 pub fn run_split_matches_reference_case() -> Result<(), Box<dyn Error>> {
     let (_, stream, module) = common::cuda_test_module(OptimizerModule::from_module)?;
-    let split = run_finish(&stream, &module, false)?;
-    let cooperative = run_finish(&stream, &module, true)?;
+    let split = run_finish(&stream, &module, false, true)?;
+    let cooperative = run_finish(&stream, &module, true, true)?;
+    let materialized = run_finish(&stream, &module, false, false)?;
+    assert_eq!(split.second_momentum, materialized.second_momentum);
+    assert_eq!(split, materialized);
     assert_eq!(split.z, cooperative.z);
     assert_eq!(split.x, cooperative.x);
+    assert_eq!(split.second_momentum, cooperative.second_momentum);
     assert_eq!(split.schedule_amax, cooperative.schedule_amax);
     assert_eq!(split.bytes, cooperative.bytes);
     assert_eq!(split.scales, cooperative.scales);
@@ -935,9 +960,11 @@ pub fn run_split_matches_reference_case() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
 struct FinishOutput {
     z: Vec<f32>,
     x: Vec<f32>,
+    second_momentum: Vec<f32>,
     schedule_amax: Vec<f32>,
     bytes: Vec<u8>,
     scales: Vec<u8>,
@@ -948,11 +975,13 @@ fn run_finish(
     stream: &cuda_core::CudaStream,
     module: &OptimizerModule,
     cooperative: bool,
+    defer_bound: bool,
 ) -> Result<FinishOutput, Box<dyn Error>> {
     let z: Vec<_> = (0..LEN).map(|i| (i as f32 - 511.0) / 997.0).collect();
     let x: Vec<_> = (0..LEN).map(|i| (307.0 - i as f32) / 613.0).collect();
+    let scale = if defer_bound { 1.0 } else { 0.5 };
     let update: Vec<_> = (0..LEN)
-        .map(|i| ((i * 73 % 257) as f32 - 128.0) / 211.0)
+        .map(|i| (((i * 73 % 257) as f32 - 128.0) / 211.0) * scale)
         .collect();
     let grad = DeviceBuffer::<f32>::zeroed(stream, LEN)?;
     let momentum = DeviceBuffer::<u16>::zeroed(stream, LEN)?;
@@ -1008,7 +1037,7 @@ fn run_finish(
         average_coefficient: 0.2,
         schedule_beta: SCHEDULE_BETA,
         symexp_lin_beta: 0.0,
-        apply_polar_sqrt_bound: 1,
+        apply_polar_sqrt_bound: u32::from(defer_bound),
     };
     if cooperative {
         module.muon_tma_finish_update_cooperative_reference(args)?;
@@ -1018,6 +1047,7 @@ fn run_finish(
     Ok(FinishOutput {
         z: z_master.to_host_vec(stream)?,
         x: x_master.to_host_vec(stream)?,
+        second_momentum: second_momentum.to_host_vec(stream)?,
         schedule_amax: schedule_amax.to_host_vec(stream)?,
         bytes: bytes.to_host_vec(stream)?,
         scales: scales.to_host_vec(stream)?,

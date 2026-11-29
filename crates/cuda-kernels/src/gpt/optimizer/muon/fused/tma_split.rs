@@ -35,6 +35,15 @@ const NORMUON_EPSILON: f32 = 1.0e-10;
 const NORMUON_MAX_WARPS_PER_BLOCK: usize = 32;
 
 #[inline(always)]
+fn polar_sqrt_bound_scale(bound: f32, apply: u32) -> f32 {
+    if apply != 0 && bound > 1.0 {
+        1.0 / sqrt_f32(bound)
+    } else {
+        1.0
+    }
+}
+
+#[inline(always)]
 fn symexp_lin_scalars(
     desc: SymExpLinSlotDescriptor,
     schedule_beta: f32,
@@ -285,6 +294,7 @@ pub(crate) mod module {
     pub fn muon_tma_normuon_stats_kernel(
         slots: &[MuonSlotDescriptor],
         polar_update: &[f32],
+        polar_bound_amax: &[f32],
         mut normuon_factors: DisjointSlice<f32>,
         mut normuon_chunks: DisjointSlice<f32>,
         mut hyperball_chunks: DisjointSlice<f32>,
@@ -292,6 +302,7 @@ pub(crate) mod module {
         matrix_len: u32,
         polar_cols: u32,
         collect_hyperball_stats: u32,
+        apply_polar_sqrt_bound: u32,
     ) {
         static mut RAW_SUMS: SharedArray<f32, NORMUON_MAX_WARPS_PER_BLOCK> = SharedArray::UNINIT;
         static mut SCALED_SUMS: SharedArray<f32, NORMUON_MAX_WARPS_PER_BLOCK> = SharedArray::UNINIT;
@@ -306,6 +317,10 @@ pub(crate) mod module {
         let active_warps = thread::blockDim_x() / WARP_SIZE;
         let desc = slots[slot_index as usize];
         let polar_rows = matrix_len / polar_cols;
+        // The final Polar step leaves the bound as a scalar for this path.
+        // Apply it to the reductions before updating the variance EMA.
+        let update_scale = polar_sqrt_bound_scale(polar_bound_amax[0], apply_polar_sqrt_bound);
+        let update_scale_squared = update_scale * update_scale;
 
         if desc.rows == desc.cols {
             let mut raw_sumsq = 0.0;
@@ -341,6 +356,7 @@ pub(crate) mod module {
             } {
                 let state = ptr_mut::<f32>(desc.second_momentum);
                 let old = unsafe { *state.add(block as usize) };
+                let raw_total = raw_total * update_scale_squared;
                 let mean = raw_total / polar_cols as f32;
                 let next = NORMUON_BETA2 * old + (1.0 - NORMUON_BETA2) * mean;
                 let factor = 1.0 / sqrt_f32(max_f32(next, NORMUON_EPSILON));
@@ -356,7 +372,8 @@ pub(crate) mod module {
                         *hyperball_chunks.as_mut_ptr().add(block as usize) = parameter_total;
                         *hyperball_chunks
                             .as_mut_ptr()
-                            .add((block_count + block) as usize) = dot_total * factor;
+                            .add((block_count + block) as usize) =
+                            dot_total * update_scale * factor;
                     }
                 }
             }
@@ -394,6 +411,7 @@ pub(crate) mod module {
                 if lane == 0 {
                     let state = ptr_mut::<f32>(desc.second_momentum);
                     let old = unsafe { *state.add(col as usize) };
+                    raw_sumsq *= update_scale_squared;
                     let mean = raw_sumsq / polar_rows as f32;
                     let next = NORMUON_BETA2 * old + (1.0 - NORMUON_BETA2) * mean;
                     let factor = 1.0 / sqrt_f32(max_f32(next, NORMUON_EPSILON));
@@ -402,7 +420,7 @@ pub(crate) mod module {
                         *normuon_factors.as_mut_ptr().add(col as usize) = factor;
                     }
                     scaled_sumsq = raw_sumsq * factor * factor;
-                    parameter_update_dot *= factor;
+                    parameter_update_dot *= update_scale * factor;
                 } else {
                     raw_sumsq = 0.0;
                     parameter_sumsq = 0.0;
@@ -499,6 +517,7 @@ pub(crate) mod module {
         slots: &[MuonSlotDescriptor],
         symexp_lin_slots: &[SymExpLinSlotDescriptor],
         polar_update: &[f32],
+        polar_bound_amax: &[f32],
         mut polar_chunks: DisjointSlice<f32>,
         normuon_factors: &[f32],
         normuon_chunks: &[f32],
@@ -510,6 +529,7 @@ pub(crate) mod module {
         schedule_beta: f32,
         symexp_lin_beta: f32,
         use_schedule_free: u32,
+        apply_polar_sqrt_bound: u32,
     ) {
         static mut WARP_SUMS: SharedArray<f32, { WARPS_PER_BLOCK as usize }> = SharedArray::UNINIT;
         static mut WARP_MAX_PAIRS: SharedArray<f32, { WARPS_PER_BLOCK as usize }> =
@@ -532,6 +552,7 @@ pub(crate) mod module {
             NORMUON_EPSILON,
         );
         let projection_scale = radius / sqrt_f32(candidate_sumsq);
+        let update_scale = polar_sqrt_bound_scale(polar_bound_amax[0], apply_polar_sqrt_bound);
 
         unsafe {
             project_update_and_average_chunks(
@@ -543,7 +564,7 @@ pub(crate) mod module {
                 polar_chunks.as_mut_ptr(),
                 desc.rows,
                 desc.cols,
-                step_scale,
+                step_scale * update_scale,
                 projection_scale,
                 average_coefficient,
                 schedule_beta,
@@ -562,6 +583,7 @@ pub(crate) mod module {
         slots: &[MuonSlotDescriptor],
         symexp_lin_slots: &[SymExpLinSlotDescriptor],
         polar_update: &[f32],
+        polar_bound_amax: &[f32],
         mut polar_chunks: DisjointSlice<f32>,
         normuon_factors: &[f32],
         normuon_chunks: &[f32],
@@ -573,6 +595,7 @@ pub(crate) mod module {
         schedule_beta: f32,
         symexp_lin_beta: f32,
         use_schedule_free: u32,
+        apply_polar_sqrt_bound: u32,
     ) {
         static mut WARP_SUMS: SharedArray<f32, { WARPS_PER_BLOCK as usize }> = SharedArray::UNINIT;
         static mut WARP_MAX_PAIRS: SharedArray<f32, { WARPS_PER_BLOCK as usize }> =
@@ -597,6 +620,7 @@ pub(crate) mod module {
             NORMUON_EPSILON,
         );
         let projection_scale = radius / sqrt_f32(candidate_sumsq);
+        let update_scale = polar_sqrt_bound_scale(polar_bound_amax[0], apply_polar_sqrt_bound);
 
         unsafe {
             project_transposed_update_and_average_tiles(
@@ -608,7 +632,7 @@ pub(crate) mod module {
                 polar_chunks.as_mut_ptr(),
                 desc.rows,
                 desc.cols,
-                step_scale,
+                step_scale * update_scale,
                 projection_scale,
                 average_coefficient,
                 schedule_beta,
@@ -665,12 +689,8 @@ pub(crate) mod module {
             average_coefficient,
             iterations: 0,
         };
-        let bound = polar_bound_amax[0];
-        let polar_update_scale = if apply_polar_sqrt_bound != 0 && bound > 1.0 {
-            1.0 / sqrt_f32(bound)
-        } else {
-            1.0
-        };
+        let polar_update_scale =
+            polar_sqrt_bound_scale(polar_bound_amax[0], apply_polar_sqrt_bound);
 
         unsafe {
             update_master_chunks(
@@ -751,12 +771,8 @@ pub(crate) mod module {
             rows: desc.rows,
             cols: desc.cols,
         };
-        let bound = polar_bound_amax[0];
-        let polar_update_scale = if apply_polar_sqrt_bound != 0 && bound > 1.0 {
-            1.0 / sqrt_f32(bound)
-        } else {
-            1.0
-        };
+        let polar_update_scale =
+            polar_sqrt_bound_scale(polar_bound_amax[0], apply_polar_sqrt_bound);
 
         unsafe {
             update_master_chunks(
