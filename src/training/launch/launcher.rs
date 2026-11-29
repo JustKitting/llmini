@@ -30,6 +30,15 @@ pub(crate) fn launch_from_args() -> AppResult {
         return replay_overflow(capture);
     }
     if let Some(run) = args.evaluate_hnet.as_deref() {
+        if args.hnet_routing_report {
+            return crate::training::hnet::inspect_routing(
+                run,
+                args.hnet_holdout_bytes
+                    .as_deref()
+                    .ok_or("H-Net routing requires --hnet-holdout-bytes")?,
+                args.evaluation_output.as_deref(),
+            );
+        }
         let input = if let Some(answers) = args.validation_answers.as_deref() {
             EvaluationData::Answers(answers)
         } else {

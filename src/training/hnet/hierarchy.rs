@@ -658,43 +658,75 @@ pub(super) fn replay_route(
     ratio: RatioObjective,
     outer_rms_norm: bool,
 ) -> AppResult<(u32, u32)> {
-    let batch_size = batch.lengths.len() as u32;
-    let mut scratch = HierarchyScratch::new(
+    let mut probe = RouterProbe::new(
         runtime,
-        batch_size,
+        batch.lengths.len() as u32,
         batch.stride,
         embedding.scale_k,
         outer_rms_norm,
     )?;
-    let shape = scratch.shape;
-    let mut attention = AttentionCoreScratchBuffers::for_kda(
-        &runtime.stream,
-        batch_size,
-        batch.stride,
-        shape.features / gpt2_nvfp4::KDA_CHUNK_SIZE as u32,
-    )?;
-    let mut embedded = embed_byte_batch(runtime, batch, shape, embedding)?;
-    let (projections, _) = project_encoder(
-        runtime,
-        &mut scratch,
-        &mut attention,
-        &mut embedded.embeddings,
-        &embedded.lengths,
-        &weights,
-        embedded.packed.as_ref(),
-    )?;
-    let plan = route(
-        &scratch.stage,
-        &runtime.stream,
-        &projections.query,
-        &projections.key,
-        &embedded.lengths,
-        shape,
-        ratio,
-        embedded.packed.as_ref(),
-    )?;
-    runtime.stream.synchronize()?;
-    Ok((plan.inner_stride(), plan.routed_chunks()))
+    probe.with_plan(runtime, batch, embedding, weights, ratio, |plan| {
+        runtime.stream.synchronize()?;
+        Ok((plan.inner_stride(), plan.routed_chunks()))
+    })
+}
+
+pub(super) struct RouterProbe {
+    scratch: HierarchyScratch,
+    attention: AttentionCoreScratchBuffers,
+}
+
+impl RouterProbe {
+    pub fn new(
+        runtime: &Runtime,
+        batch_size: u32,
+        capacity: u32,
+        width: u32,
+        outer_rms_norm: bool,
+    ) -> AppResult<Self> {
+        Ok(Self {
+            scratch: HierarchyScratch::new(runtime, batch_size, capacity, width, outer_rms_norm)?,
+            attention: AttentionCoreScratchBuffers::for_kda(
+                &runtime.stream,
+                batch_size,
+                capacity,
+                width / gpt2_nvfp4::KDA_CHUNK_SIZE as u32,
+            )?,
+        })
+    }
+
+    pub fn with_plan<T>(
+        &mut self,
+        runtime: &Runtime,
+        batch: &ByteBatch,
+        embedding: &UploadedNvfp4,
+        weights: HierarchyWeights<'_>,
+        ratio: RatioObjective,
+        visit: impl FnOnce(&StagePlan<'_>) -> AppResult<T>,
+    ) -> AppResult<T> {
+        let shape = self.scratch.select_stride(batch.stride)?;
+        let mut embedded = embed_byte_batch(runtime, batch, shape, embedding)?;
+        let (projections, _) = project_encoder(
+            runtime,
+            &mut self.scratch,
+            &mut self.attention,
+            &mut embedded.embeddings,
+            &embedded.lengths,
+            &weights,
+            embedded.packed.as_ref(),
+        )?;
+        let plan = route(
+            &self.scratch.stage,
+            &runtime.stream,
+            &projections.query,
+            &projections.key,
+            &embedded.lengths,
+            shape,
+            ratio,
+            embedded.packed.as_ref(),
+        )?;
+        visit(&plan)
+    }
 }
 
 fn normalize_outer<'a>(

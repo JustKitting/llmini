@@ -57,6 +57,11 @@ pub(super) struct TrainArgs {
     ])]
     pub(super) evaluate_hnet: Option<PathBuf>,
 
+    /// Report the saved H-Net router's boundary placements on the byte holdout.
+    #[arg(long, requires_all = ["evaluate_hnet", "hnet_holdout_bytes"],
+        conflicts_with_all = ["validation_answers", "hnet_training_bytes", "replay_hnet_overflow"])]
+    pub(super) hnet_routing_report: bool,
+
     /// Replay the native encoder and router from a saved route-overflow directory.
     #[arg(long, conflicts_with_all = [
         "dataset", "training_shards", "checkpoint_action", "steps", "max_seconds", "eval_interval",

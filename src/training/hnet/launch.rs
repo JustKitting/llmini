@@ -309,7 +309,7 @@ pub(in crate::training) fn run(
     Ok(())
 }
 
-fn open(path: &Path) -> AppResult<ByteDocuments<BufReader<File>>> {
+pub(super) fn open(path: &Path) -> AppResult<ByteDocuments<BufReader<File>>> {
     Ok(ByteDocuments::new(BufReader::new(File::open(path)?))?)
 }
 

@@ -111,6 +111,10 @@ impl StagePlan<'_> {
         self.routed_chunks
     }
 
+    pub fn read_outer_chunk_map(&self) -> Result<Vec<u32>, DriverError> {
+        self.row_to_chunk.to_host_vec(self.stream)
+    }
+
     /// Active, unpadded document spans in the flattened inner batch.
     pub fn read_inner_document_spans(&self) -> Result<Option<Vec<[u32; 2]>>, DriverError> {
         self.documents
