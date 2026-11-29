@@ -219,7 +219,17 @@ fn store_shared_prepare_dim(
             *qkv_f16.add(qkv_index(row, head, dim, k_offset(params), params)) =
                 cvt_rn_f16_f32(qk.raw_k);
             *qkv_f16.add(v_index) = cvt_rn_f16_f32(raw_v);
-            *qkv_f16.add(g_index) = cvt_rn_f16_f32(raw_g);
+            // Backward reconstructs decay prefixes from the saved logits.
+            // Keep finite logits representable so subtraction of two
+            // prefixes cannot turn finite forward decay into inf - inf.
+            let decay_bits = cvt_rn_f16_f32(raw_g);
+            *qkv_f16.add(g_index) = if decay_bits & 0x7fff == 0x7c00
+                && raw_g.to_bits() & 0x7fff_ffff < f32::INFINITY.to_bits()
+            {
+                (decay_bits & 0x8000) | 0x7bff
+            } else {
+                decay_bits
+            };
         }
     }
 }

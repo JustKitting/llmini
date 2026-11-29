@@ -10,6 +10,8 @@ use std::{fs, num::NonZeroU32, path::Path};
 mod tests;
 mod window;
 #[cfg(test)]
+mod kda_decay_replay;
+#[cfg(test)]
 mod window_tests;
 
 pub(super) fn run(
