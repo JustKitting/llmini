@@ -218,7 +218,18 @@ fn store_shared_prepare_dim(
                 cvt_rn_f16_f32(qk.raw_q);
             *qkv_f16.add(qkv_index(row, head, dim, k_offset(params), params)) =
                 cvt_rn_f16_f32(qk.raw_k);
-            *qkv_f16.add(v_index) = cvt_rn_f16_f32(raw_v);
+            // The forward recurrence stores the beta-scaled activation, but
+            // KDA reconstruction and XSA read this unscaled binary16 tape.
+            // Keep finite overflow at the nearest finite tape value. Genuine
+            // nonfinite projections must still reach the gradient checks.
+            let value_bits = cvt_rn_f16_f32(raw_v);
+            *qkv_f16.add(v_index) = if value_bits & 0x7fff == 0x7c00
+                && raw_v.to_bits() & 0x7fff_ffff < f32::INFINITY.to_bits()
+            {
+                (value_bits & 0x8000) | 0x7bff
+            } else {
+                value_bits
+            };
             *qkv_f16.add(g_index) = cvt_rn_f16_f32(raw_g);
         }
     }
