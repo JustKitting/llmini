@@ -7,6 +7,8 @@ use crate::attention::AttentionModule;
 use crate::f16_tc_matmul::cta_tile::CTA_WIDE_THREADS;
 use crate::kda_launch::{self, KDA_HEAD_DIM};
 use crate::launch::{launch_config, linear_config};
+#[cfg(feature = "kda-backward-inspection")]
+use crate::attention::kda_inspection as inspection;
 
 const KDA_WIDE_THREADS_PER_BLOCK: u32 = 512;
 
@@ -50,6 +52,8 @@ impl AttentionModule {
         let scratch = args.scratch;
         let kda = &self.causal_attention_tc.kda;
         let stream = args.stream;
+        #[cfg(feature = "kda-backward-inspection")]
+        let inspected_block = inspection::active_forward_block();
         let threads = TC_FORWARD_THREADS_PER_BLOCK;
         let linear = |n| linear_config(n, threads);
         let state_cfg = |blocks| {
@@ -62,6 +66,15 @@ impl AttentionModule {
                 kda.$kernel(stream, $config, $($arg,)* params)?;
             };
         }
+        macro_rules! inspect {
+            ($dtype:ident, $stage:literal, $buffer:expr, $($shape:expr),+) => {
+                #[cfg(feature = "kda-backward-inspection")]
+                if let Some(block) = inspected_block {
+                    inspection::$dtype(stream, block, $stage, $buffer, $($shape as usize),+)?;
+                }
+            };
+        }
+        inspect!(qkv, "forward_raw_qkv", args.qkv, args.row_count, args.qkv_dim, 4 * args.embedding_dim + args.head_count);
         // The shared attention scratch allocations have no live FP32 values
         // here. KDA writes their bytes in the consumer's native format directly.
         // AQK must use the original causal key. Reconstructing it through
@@ -82,6 +95,7 @@ impl AttentionModule {
         } else {
             kda_kernel!(prepare_transform_kda_forward_kernel(kda_launch::chunk_dim_config(dims.batch_head, dims.chunks, threads); args.qkv, &mut *qg, &mut *kg, &mut *vbeta, &mut *kneg, &mut *scratch.probs, &mut *args.log_sum_exp));
         }
+        inspect!(f16, "forward_vbeta", &*vbeta, dims.compact_elems);
         let mut w_scratch;
         let w = {
             let akk_inv = match args.kda_akk_inv {
@@ -131,6 +145,7 @@ impl AttentionModule {
             None => &mut *scratch.probs_half,
         };
         assert!(v_new.len() >= dims.compact_elems as usize);
+        inspect!(f32, "forward_u", &*scratch.probs, dims.compact_elems);
         macro_rules! kda_output {
             ($chunk_states:expr) => {{
                 if let Some((blocks, ranges)) = segmented {
@@ -138,7 +153,10 @@ impl AttentionModule {
                 } else {
                     kda_kernel!(chunk_kda_state_save_kernel(state_cfg(dims.batch_head); &*kg, &mut *v_new, w, &*scratch.probs, &*args.log_sum_exp, &mut *$chunk_states));
                 }
+                inspect!(f16, "forward_v_new", &*v_new, dims.compact_elems);
+                inspect!(f16, "forward_entry_state", &*$chunk_states, dims.compact_elems);
                 kda_kernel!(chunk_kda_output_from_state_kernel(tc_chunk_cfg; &*qg, &*v_new, aqk, args.out, &*$chunk_states));
+                inspect!(f32, "forward_core_output", &*args.out, dims.compact_elems);
             }};
         }
         if let Some(chunk_states) = args.attention_out_f16 {

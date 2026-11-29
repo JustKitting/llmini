@@ -1,14 +1,39 @@
 use cuda_core::{CudaStream, DeviceBuffer, DriverError};
+use std::cell::Cell;
 
-pub(super) fn selected_block(norm_offset: u32, heads: u32) -> Option<u32> {
-    let requested = std::env::var("TRAIN_KDA_BACKWARD_INSPECT_BLOCK")
+pub fn requested_block() -> Option<u32> {
+    std::env::var("TRAIN_KDA_BACKWARD_INSPECT_BLOCK")
         .ok()?
         .parse::<u32>()
-        .ok()?;
+        .ok()
+}
+
+thread_local! {
+    static FORWARD_BLOCK: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+pub struct ForwardScope(Option<u32>);
+
+impl Drop for ForwardScope {
+    fn drop(&mut self) {
+        FORWARD_BLOCK.set(self.0);
+    }
+}
+
+pub fn forward_block(block: u32) -> ForwardScope {
+    ForwardScope(FORWARD_BLOCK.replace(requested_block().filter(|&requested| requested == block)))
+}
+
+pub(super) fn active_forward_block() -> Option<u32> {
+    FORWARD_BLOCK.get()
+}
+
+pub(super) fn selected_block(norm_offset: u32, heads: u32) -> Option<u32> {
+    let requested = requested_block()?;
     (norm_offset == requested.checked_mul(heads.checked_mul(2)?)?).then_some(requested)
 }
 
-pub(super) fn f32(
+pub fn f32(
     stream: &CudaStream,
     block: u32,
     stage: &str,
@@ -31,7 +56,7 @@ pub(super) fn f32(
     Ok(())
 }
 
-pub(super) fn f16(
+pub fn f16(
     stream: &CudaStream,
     block: u32,
     stage: &str,
@@ -54,7 +79,7 @@ pub(super) fn f16(
     Ok(())
 }
 
-pub(super) fn qkv(
+pub fn qkv(
     stream: &CudaStream,
     block: u32,
     stage: &str,
@@ -82,6 +107,30 @@ pub(super) fn qkv(
         0x7fff_ffff,
         0x7f80_0000,
     );
+    Ok(())
+}
+
+pub fn qkv_f16(
+    stream: &CudaStream,
+    block: u32,
+    stage: &str,
+    buffer: &DeviceBuffer<u16>,
+    rows: usize,
+    stride: usize,
+    columns: std::ops::Range<usize>,
+) -> Result<(), DriverError> {
+    let values = buffer.to_host_vec(stream)?;
+    let start = columns.start;
+    let cells = values[..rows * stride]
+        .chunks_exact(stride)
+        .enumerate()
+        .flat_map(|(row, values)| {
+            values[columns.clone()]
+                .iter()
+                .enumerate()
+                .map(move |(column, value)| (row * stride + start + column, u32::from(*value)))
+        });
+    inspect(block, stage, rows * columns.len(), cells, 0x7fff, 0x7c00);
     Ok(())
 }
 

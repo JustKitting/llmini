@@ -22,6 +22,8 @@ pub(super) fn forward_impl<'a, 'scratch>(
     args: AttentionForwardArgs<'a, 'scratch>,
     add_residual: bool,
 ) -> Result<HiddenStateDevice<'a>, DriverError> {
+    #[cfg(feature = "kda-backward-inspection")]
+    let _inspection = rust_kernels_cuda::attention::kda_inspection::forward_block(args.block_index as u32);
     let mut input_nvfp4 = args.input_nvfp4;
     let mut tape = args.tape;
     let dims = AttentionDims::new(args.use_full_attention);

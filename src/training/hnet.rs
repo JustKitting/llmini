@@ -169,7 +169,12 @@ impl Trainer {
             learned_padding,
             &mut self.buffers.residual,
         )?;
-        let documents = plan.read_inner_document_spans()?
+        let inner_spans = plan.read_inner_document_spans()?;
+        #[cfg(feature = "kda-backward-inspection")]
+        if rust_kernels_cuda::attention::kda_inspection::requested_block().is_some() {
+            eprintln!("hnet_replay_inner_document_spans stride={seq_len} spans={inner_spans:?}");
+        }
+        let documents = inner_spans
             .map(|spans| gpt2_nvfp4::BackboneDocuments::from_spans(
                 &self.runtime.stream, batch_size, seq_len, &spans,
             ))

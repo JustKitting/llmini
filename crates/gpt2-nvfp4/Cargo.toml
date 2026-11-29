@@ -3,6 +3,9 @@ name = "gpt2-nvfp4"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+kda-backward-inspection = ["rust-kernels-cuda/kda-backward-inspection"]
+
 [dependencies]
 cuda-core = { git = "https://github.com/NVlabs/cuda-oxide.git", branch = "main" }
 llama2-tokenizer = { path = "../llama2-tokenizer" }

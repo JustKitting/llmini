@@ -80,6 +80,24 @@ fn attention_side_backward_impl(
         scratch: scratch.c_proj,
         seeds: seeds.c_proj,
     })?;
+    #[cfg(feature = "kda-backward-inspection")]
+    if let Some(block) = rust_kernels_cuda::attention::kda_inspection::requested_block()
+        .filter(|&block| block as usize == block_index)
+    {
+        use rust_kernels_cuda::attention::kda_inspection;
+        let dims = AttentionDims::new(use_full_attention);
+        let rows = saved.row_count as usize;
+        let width = dims.embedding_dim as usize;
+        kda_inspection::f32(stream, block, "pre_gate_output_adjoint", d_hidden, rows * width)?;
+        let offset = attention_headwise_gate_offset(use_full_attention);
+        kda_inspection::qkv_f16(
+            stream, block, "gate_logit_tape", saved.qkv, rows, dims.qkv_dim as usize,
+            offset..offset + dims.head_count as usize,
+        )?;
+        if let Some(raw) = saved.headwise_gate_input {
+            kda_inspection::f16(stream, block, "core_output_tape", raw, rows * width)?;
+        }
+    }
     let gate_amax_offset = if use_full_attention {
         3 * saved.row_count
     } else {

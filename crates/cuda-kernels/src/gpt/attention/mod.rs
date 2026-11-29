@@ -2,6 +2,8 @@ mod causal;
 mod causal_backward_tc;
 mod causal_tc;
 mod headwise_gate;
+#[cfg(feature = "kda-backward-inspection")]
+pub mod kda_inspection;
 pub(crate) mod layout;
 mod qkv_projection;
 mod rope;

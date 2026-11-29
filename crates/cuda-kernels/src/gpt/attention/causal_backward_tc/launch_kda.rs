@@ -13,7 +13,7 @@ const KDA_WIDE_THREADS_PER_BLOCK: u32 = 512;
 use super::kernels::KDA_NORM_REDUCE_THREADS_PER_BLOCK;
 
 #[cfg(feature = "kda-backward-inspection")]
-mod inspection;
+use crate::attention::kda_inspection as inspection;
 
 impl AttentionModule {
     pub fn kda_attention_backward_tc(
@@ -213,11 +213,13 @@ impl AttentionModule {
                 }
             }
         };
+        inspect!(f32, "reconstructed_vbeta", &*vbeta, dims.compact_elems);
         // kneg must remain live until AQK is reconstructed below. Native FP16
         // v_new uses the otherwise idle half buffer instead of overwriting it.
         if kda_v_new.is_none() {
             let akk_inv = kda_akk_inv.unwrap_or(&*inverse_half);
             mm!(half_a_f32_rhs(akk_inv, vbeta, kpos_u_dw, dims.chc()));
+            inspect!(f32, "reconstructed_u", &*kpos_u_dw, dims.compact_elems);
             launch!(bwd_tc.chunk_kda_vnew_from_state_kernel(tc_chunk_cfg; w, kpos_u_dw, chunk_states, &mut *vnew_half));
         }
         let aqk = match kda_aqk {
