@@ -610,18 +610,24 @@ fn check_native_hnet_step(packed: bool) -> AppResult {
             .iter()
             .any(|&bits| bits & 0x7fff != 0)
     );
-    for tensor in [
-        weights.stage.residual,
-        weights.encoder[0].norm_bias,
-        weights.decoder[0].norm_bias,
+    for name in ["hnet.encoder.0.norm_scale", "hnet.decoder.0.norm_scale"] {
+        let norm = names.iter().find(|entry| entry["name"] == name).unwrap();
+        assert!(norm["l2"].as_f64().unwrap() > 0.0, "{name}");
+    }
+    for (name, tensor, expected_nonzero) in [
+        ("residual projection", weights.stage.residual, true),
+        ("encoder norm bias", weights.encoder[0].norm_bias, !rms),
+        ("decoder norm bias", weights.decoder[0].norm_bias, !rms),
     ] {
         assert!(tensor.global_scale_to_host(&stream)? > 0.0);
-        assert!(
+        assert_eq!(
             tensor
                 .bytes
                 .to_host_vec(&stream)?
                 .into_iter()
-                .any(|byte| byte & 0x77 != 0)
+                .any(|byte| byte & 0x77 != 0),
+            expected_nonzero,
+            "{name}",
         );
     }
 
