@@ -76,8 +76,7 @@ fn inspect_checkpoint_with_replay(
 ) -> AppResult<Value> {
     let sha = reference_validation::sha256(checkpoint)?;
     let validation = TokenDataLoader::fineweb_validation_tokens()?;
-    let mut trainer = Trainer::new(0x47505432)?;
-    trainer.load_model(checkpoint)?;
+    let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
     let validation_batch = trainer.batch_from_windows(&validation, VALIDATION_WINDOWS)?;
     let before = trainer.eval_token_losses(&validation_batch)?;
     let mean_ce = before.iter().map(|&x| f64::from(x)).sum::<f64>() / before.len() as f64;
@@ -103,6 +102,16 @@ fn inspect_checkpoint_with_replay(
     }
     let probe_ce =
         probe_before.iter().map(|&v| f64::from(v)).sum::<f64>() / probe_before.len() as f64;
+    let sequence_ce = probe_before
+        .chunks_exact(batch.seq_len)
+        .enumerate()
+        .map(|(index, losses)| {
+            let total = losses.iter().map(|&loss| f64::from(loss)).sum::<f64>();
+            json!({"sequence":index + 1, "target_tokens":losses.len(),
+                "mean_token_ce":total / losses.len() as f64,
+                "max_token_ce":losses.iter().copied().fold(f32::NEG_INFINITY, f32::max)})
+        })
+        .collect::<Vec<_>>();
     trainer.forward_step(batch)?;
     if let Some(attempt) = rng_attempt {
         advance_base_backward_rng(&mut trainer.rng, attempt);
@@ -171,6 +180,7 @@ fn inspect_checkpoint_with_replay(
         "base_seed":"0x47505432", "native_tokenwise_ce":mean_ce,"recorded_native_ce":expected,
         "native_validation_ce":mean_ce,"native_validation_target_tokens":validation_batch.token_count,
         "probe_tokenwise_ce":probe_ce,"probe_replay_bit_exact":probe_replay,
+        "probe_sequence_ce":sequence_ce,
         "native_validation_replay_bit_exact":validation_replay,
         "global_gradient_norm":clip.norm,"clip_scale_diagnostic_only":clip.scale,
         "producer_recorded_native_ce":super::reference_eval::expected_native_ce(checkpoint)?,
