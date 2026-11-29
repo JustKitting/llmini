@@ -38,6 +38,10 @@ pub(super) struct TrainArgs {
     #[arg(long, requires = "hnet_training_bytes")]
     pub(super) hnet_document_boundaries: bool,
 
+    /// Target H-Net input symbols per routed chunk. The default is 4.
+    #[arg(long, requires = "hnet_training_bytes", value_parser = hnet_target_ratio)]
+    pub(super) hnet_target_ratio: Option<f32>,
+
     /// Weight of the H-Net compression ratio loss. The default is 0.03.
     #[arg(long, requires = "hnet_training_bytes")]
     pub(super) hnet_ratio_loss_weight: Option<f32>,
@@ -228,6 +232,14 @@ impl TrainArgs {
         }
         config
     }
+}
+
+fn hnet_target_ratio(value: &str) -> Result<f32, String> {
+    let ratio = value
+        .parse::<f32>()
+        .ok()
+        .filter(|ratio| ratio.is_finite() && *ratio > 1.0);
+    ratio.ok_or_else(|| "expected a finite H-Net compression ratio greater than one".to_owned())
 }
 
 fn positive_seconds(value: &str) -> Result<f64, String> {

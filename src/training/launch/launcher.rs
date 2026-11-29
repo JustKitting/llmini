@@ -57,6 +57,7 @@ pub(crate) fn launch_from_args() -> AppResult {
                 .expect("clap requires the H-Net holdout"),
             output.dir(),
             config,
+            args.hnet_target_ratio,
             args.hnet_ratio_loss_weight,
             args.hnet_outer_adam_lr,
             args.hnet_document_boundaries,

@@ -63,13 +63,14 @@ pub(in crate::training) fn run(
     holdout: &Path,
     output: &Path,
     config: TrainConfig,
+    target_ratio: Option<f32>,
     ratio_loss_weight: Option<f32>,
     outer_adam_lr: Option<f32>,
     document_boundaries: bool,
 ) -> AppResult {
     let ratio = RatioObjective {
+        target: target_ratio.unwrap_or(RATIO.target),
         weight: ratio_loss_weight.unwrap_or(RATIO.weight),
-        ..RATIO
     };
     if !ratio.weight.is_finite() || ratio.weight < 0.0 {
         return Err("H-Net ratio loss weight must be finite and nonnegative".into());
