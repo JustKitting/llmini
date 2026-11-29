@@ -219,7 +219,14 @@ fn native_mhc_full_graph_gradients_checkpoint_and_causality() -> AppResult {
 #[test]
 #[ignore = "native full B8/L16/d2048 recomputation, all33 original-vs-rebuilt tapes, no training screen"]
 fn native_mhc_checkpoint_windows_preserve_every_forward_and_backward_operand() -> AppResult {
-    let mut t = Trainer::new_mhc(0x47505432)?;
+    let seed = 0x47505432;
+    let mut t = if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC {
+        Trainer::new_engram_mhc_with_table_budget(seed, 500_000_000)?
+    } else {
+        Trainer::new_mhc(seed)?
+    };
+    let composite = t.engram.is_some();
+    assert_eq!(composite, gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC);
     let mhc = t.mhc.as_mut().unwrap();
     assert_eq!(
         mhc.checkpoints.iter().map(|c| c.index).collect::<Vec<_>>(),
@@ -253,7 +260,7 @@ fn native_mhc_checkpoint_windows_preserve_every_forward_and_backward_operand() -
         assert!(values.iter().any(|x| *x != 0.), "disconnected {name}");
     }
     println!(
-        "full_mhc_recomputation_verified checkpoints=9 workspace_tapes=3 original_and_rebuilt_tapes=33 input_quantization_inverse_raw_coefficients=bit_exact stochastic_backward_seed_order=unchanged all198_gradients=active updates=0"
+        "full_mhc_recomputation_verified composite_engram={composite} checkpoints=9 workspace_tapes=3 original_and_rebuilt_tapes=33 input_quantization_inverse_raw_coefficients=bit_exact stochastic_backward_seed_order=unchanged all198_gradients=active updates=0"
     );
     Ok(())
 }
