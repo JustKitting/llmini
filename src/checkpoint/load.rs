@@ -18,7 +18,7 @@ use crate::upload::UploadedModel;
 
 fn read_tensors(
     input: impl Read,
-) -> AppResult<(u32, HashMap<String, super::format::CheckpointTensor>)> {
+) -> AppResult<HashMap<String, super::format::CheckpointTensor>> {
     let mut reader = CheckpointReader::new(BufReader::new(input));
     let tensor_count = reader.read_header()?;
     let expected_tensor_count = schema::tensor_count(GPT2_N_LAYER);
@@ -84,7 +84,7 @@ fn read_tensors(
             "full-credit auxiliary checkpoint requires the complete Engram/mHC graph".into(),
         );
     }
-    Ok((tensor_count, tensors))
+    Ok(tensors)
 }
 
 pub fn load_uploaded_model(stream: &CudaStream, path: &Path) -> AppResult<UploadedModel> {
@@ -95,8 +95,7 @@ pub(crate) fn load_uploaded_model_from_reader(
     stream: &CudaStream,
     input: impl Read,
 ) -> AppResult<UploadedModel> {
-    let (tensor_count, mut tensors) = read_tensors(input)?;
-    let expected_tensor_count = schema::tensor_count(GPT2_N_LAYER);
+    let mut tensors = read_tensors(input)?;
     let mut model = topology::load_model(stream, &mut tensors)?;
     if tensors.contains_key("mhc.config") {
         model.mhc = Some(super::mhc::load(stream, &mut tensors)?);
@@ -104,12 +103,7 @@ pub(crate) fn load_uploaded_model_from_reader(
     if tensors.contains_key("engram.config") || tensors.contains_key("engram.layers") {
         model.engram = Some(super::engram::load(stream, &mut tensors)?);
     }
-    if tensor_count
-        == expected_tensor_count
-            + 2
-            + super::activation_quant::extra_tensors()
-            + super::kda_output_gate::extra_tensors()
-    {
+    if tensors.contains_key("latent_feedback.config") {
         model.latent_feedback = Some(super::latent_feedback::load(stream, &mut tensors)?);
     }
     if !tensors.is_empty() {
