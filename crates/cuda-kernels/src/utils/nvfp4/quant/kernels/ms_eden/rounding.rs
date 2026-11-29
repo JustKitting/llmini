@@ -25,22 +25,25 @@ pub(super) fn stochastic_e2m1(value: f32, seed: u32, index: u32) -> u8 {
     if a >= 6.0 {
         return sign | 7;
     }
-    let (lower, gap, code) = if a < 0.5 {
-        (0.0, 0.5, 0u8)
+    let (lower, inverse_gap, code) = if a < 0.5 {
+        (0.0, 2.0, 0u8)
     } else if a < 1.0 {
-        (0.5, 0.5, 1)
+        (0.5, 2.0, 1)
     } else if a < 1.5 {
-        (1.0, 0.5, 2)
+        (1.0, 2.0, 2)
     } else if a < 2.0 {
-        (1.5, 0.5, 3)
+        (1.5, 2.0, 3)
     } else if a < 3.0 {
         (2.0, 1.0, 4)
     } else if a < 4.0 {
         (3.0, 1.0, 5)
     } else {
-        (4.0, 2.0, 6)
+        (4.0, 0.5, 6)
     };
-    let probability = (a - lower) / gap;
+    // Each reciprocal is an exact binary power. Keep the subtraction and
+    // multiplication separately rounded; avoid a general IEEE divide for
+    // every value without changing its conditional rounding probability.
+    let probability = (a - lower) * inverse_gap;
     // Use the supplied, operand-separated seed and logical output coordinate.
     // Probability discretization is at most one part in 2^32.
     let cutoff = (probability * 4_294_967_296.0) as u32;
