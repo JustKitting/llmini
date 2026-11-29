@@ -75,13 +75,25 @@ pub(super) struct TrainArgs {
     #[arg(long)]
     steps: Option<NonZeroUsize>,
 
-    /// Train with LIDAS depth growth and a Prop-1 split of the attempt budget.
+    /// Explicitly train with LIDAS depth growth and a Prop-1 attempt schedule.
     #[arg(long, conflicts_with = "checkpoint_action")]
     depth_growth: bool,
+
+    /// Keep all layers active from the start for a fixed-depth comparison.
+    #[arg(long, conflicts_with_all = ["depth_growth", "checkpoint_action"])]
+    fixed_depth: bool,
+
+    /// Use the same position-based normalization and MLP routing as the fixed-depth model.
+    #[arg(long, requires = "depth_growth")]
+    depth_growth_positional_policy: bool,
 
     /// Training-time ceiling in seconds; overrides TRAIN_MAX_SECONDS.
     #[arg(long, value_parser = positive_seconds)]
     max_seconds: Option<f64>,
+
+    /// Save averaged evaluation weights once after this many training seconds.
+    #[arg(long, value_parser = positive_seconds, conflicts_with = "checkpoint_action")]
+    checkpoint_at_seconds: Option<f64>,
 
     /// Evaluate every N completed training steps; overrides TRAIN_EVAL_INTERVAL.
     #[arg(long)]
@@ -150,7 +162,12 @@ pub(super) struct TrainArgs {
 impl TrainArgs {
     pub(super) fn config(&self) -> TrainConfig {
         let mut config = TrainConfig::from_env();
-        config.depth_growth = self.depth_growth;
+        let default_lidas = self.stationary_rope_engram_mhc
+            && self.value_rms_engram_mhc
+            && !self.depth_growth
+            && !self.fixed_depth;
+        config.depth_growth = self.depth_growth || default_lidas;
+        config.depth_growth_positional_policy = self.depth_growth_positional_policy || default_lidas;
         if self.latent_feedback {
             config.latent_feedback = true;
         }
@@ -174,6 +191,7 @@ impl TrainArgs {
         if let Some(seconds) = self.max_seconds {
             config.max_seconds = seconds;
         }
+        config.checkpoint_at_seconds = self.checkpoint_at_seconds;
         if let Some(interval) = self.eval_interval {
             config.eval_interval = Some(interval.get());
         }
@@ -197,12 +215,45 @@ mod depth_growth_cli_tests {
     use super::*;
 
     #[test]
+    fn baseline_composite_uses_positional_lidas_by_default() {
+        let baseline = [
+            "rust-kernels",
+            "--stationary-rope-engram-mhc",
+            "--value-rms-engram-mhc",
+            "--full-kda-backward",
+            "--steps",
+            "15000",
+        ];
+        let default = TrainArgs::try_parse_from(baseline).unwrap().config();
+        assert!(default.depth_growth);
+        assert!(default.depth_growth_positional_policy);
+        assert_eq!(default.step_cap, 15_000);
+
+        let control = TrainArgs::try_parse_from(baseline.into_iter().chain(["--fixed-depth"]))
+            .unwrap()
+            .config();
+        assert!(!control.depth_growth);
+        assert!(!control.depth_growth_positional_policy);
+        assert!(TrainArgs::try_parse_from(
+            baseline.into_iter().chain(["--fixed-depth", "--depth-growth"])
+        ).is_err());
+    }
+
+    #[test]
     fn depth_growth_is_opt_in_and_excludes_checkpoint_actions() {
         let base = TrainArgs::try_parse_from(["rust-kernels"]).unwrap();
         assert!(!base.config().depth_growth);
         let growth = TrainArgs::try_parse_from(["rust-kernels", "--depth-growth", "--steps", "20000"]).unwrap();
         assert!(growth.config().depth_growth);
         assert_eq!(growth.config().step_cap, 20_000);
+        assert!(!growth.config().depth_growth_positional_policy);
+        let positional = TrainArgs::try_parse_from([
+            "rust-kernels", "--depth-growth", "--depth-growth-positional-policy",
+        ]).unwrap();
+        assert!(positional.config().depth_growth_positional_policy);
+        assert!(TrainArgs::try_parse_from([
+            "rust-kernels", "--depth-growth-positional-policy",
+        ]).is_err());
         assert!(TrainArgs::try_parse_from([
             "rust-kernels", "--depth-growth", "--inspect-model", "model.ckpt",
         ]).is_err());

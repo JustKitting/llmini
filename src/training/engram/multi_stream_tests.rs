@@ -41,6 +41,7 @@ fn native_budgeted_four_stream_engram_complete_graph_checkpoint_and_causality() 
 fn native_four_gram_engram_complete_graph_checkpoint_and_causality() -> AppResult {
     let config = crate::training::launch::TrainConfig {
         depth_growth: false,
+        depth_growth_positional_policy: false,
         seed: 0x47505432,
         latent_feedback: false,
         mhc: true,
@@ -49,6 +50,7 @@ fn native_four_gram_engram_complete_graph_checkpoint_and_causality() -> AppResul
         engram_four_grams: true,
         step_cap: 20000,
         log_interval: 1,
+        checkpoint_at_seconds: None,
         eval_interval: Some(1000),
         eval_repeats: 1,
         max_seconds: 43200.,
@@ -66,6 +68,7 @@ fn native_full_credit_engram_mhc_launcher_complete_graph_checkpoint_and_causalit
     assert!(gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD);
     let config = crate::training::launch::TrainConfig {
         depth_growth: false,
+        depth_growth_positional_policy: false,
         seed: 0x47505432,
         latent_feedback: false,
         mhc: true,
@@ -74,6 +77,7 @@ fn native_full_credit_engram_mhc_launcher_complete_graph_checkpoint_and_causalit
         engram_four_grams: false,
         step_cap: 20000,
         log_interval: 1,
+        checkpoint_at_seconds: None,
         eval_interval: Some(1000),
         eval_repeats: 1,
         max_seconds: 43200.,

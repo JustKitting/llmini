@@ -14,6 +14,7 @@ const DEFAULT_SHAKESPEARE_PROMPT: &str = "KING:";
 #[derive(Clone, Copy)]
 pub(in crate::training) struct TrainConfig {
     pub(in crate::training) depth_growth: bool,
+    pub(in crate::training) depth_growth_positional_policy: bool,
     pub(in crate::training) seed: u64,
     pub(in crate::training) latent_feedback: bool,
     pub(in crate::training) mhc: bool,
@@ -25,12 +26,14 @@ pub(in crate::training) struct TrainConfig {
     pub(in crate::training) eval_interval: Option<usize>,
     pub(in crate::training) eval_repeats: usize,
     pub(in crate::training) max_seconds: f64,
+    pub(in crate::training) checkpoint_at_seconds: Option<f64>,
 }
 
 impl TrainConfig {
     pub(super) fn from_env() -> Self {
         Self {
             depth_growth: false,
+            depth_growth_positional_policy: false,
             seed: env_u64("TRAIN_SEED").unwrap_or(DEFAULT_SEED),
             latent_feedback: env_bool("TRAIN_LATENT_FEEDBACK").unwrap_or(false),
             mhc: super::super::mhc::enabled(),
@@ -44,6 +47,7 @@ impl TrainConfig {
             max_seconds: env_f64("TRAIN_MAX_SECONDS")
                 .filter(|seconds| *seconds > 0.0)
                 .unwrap_or(DEFAULT_TRAIN_MAX_SECONDS),
+            checkpoint_at_seconds: None,
         }
     }
 

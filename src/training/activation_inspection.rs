@@ -2,8 +2,8 @@
 use super::{TokenDataLoader, Trainer};
 use crate::{AppResult, reference_validation};
 use gpt2_nvfp4::{
-    AttentionDims, GPT2_BOUNDED_SWIGLU, GPT2_MLP, GPT2_MLP_UP, GPT2_N_EMBD, GPT2_SEQ_LEN,
-    MlpWeights, uses_full_attention,
+    AttentionDims, GPT2_ADAPTIVE_RELU2, GPT2_BOUNDED_SWIGLU, GPT2_MLP, GPT2_MLP_UP, GPT2_N_EMBD,
+    GPT2_SEQ_LEN, MlpWeights, uses_full_attention,
 };
 use rust_kernels_cuda::{activation::RELU2_INITIAL_MEAN, nvfp4::csf};
 use serde_json::{Value, json};
@@ -72,8 +72,7 @@ pub(super) fn run(
         &audit_path,
         serde_json::to_string_pretty(&quantization)? + "\n",
     )?;
-    let mut trainer = Trainer::new(0x47505432)?;
-    trainer.load_model(checkpoint)?;
+    let mut trainer = Trainer::from_checkpoint(0x47505432, checkpoint)?;
     let batch = trainer.batch_from_windows(&validation, super::data::VALIDATION_WINDOWS)?;
     let before = trainer.eval_token_losses(&batch)?;
     let native_ce = before.iter().sum::<f32>() / before.len() as f32;
@@ -104,7 +103,7 @@ pub(super) fn run(
     let mut nonfinite = quantization["nonfinite_values"].as_u64().unwrap_or(1) as usize;
     let mut descriptors =
         rust_kernels_cuda::nvfp4_tma_matmul::tma::TmaNvfp4DeviceScaleDescriptors::new(stream)?;
-    for (index, block) in tape.blocks.iter().enumerate() {
+    for (index, block) in tape.blocks.iter().take(trainer.active_depth()).enumerate() {
         let decay_report = if let Some(inspector) = decay_inspector
             .as_mut()
             .filter(|_| !uses_full_attention(index))
@@ -173,6 +172,18 @@ pub(super) fn run(
         let mut exact_activation = Moments::default();
         let mut zero_scales = 0;
         for &row in &rows {
+            let relu2_shift = if GPT2_ADAPTIVE_RELU2 {
+                pre[row * GPT2_MLP..(row + 1) * GPT2_MLP]
+                    .iter()
+                    .map(|&bits| {
+                        let p = f16(bits).max(0.0);
+                        p * p
+                    })
+                    .sum::<f32>()
+                    / GPT2_MLP as f32
+            } else {
+                RELU2_INITIAL_MEAN
+            };
             for group in 0..GPT2_MLP / 16 {
                 let code = csf::scale_at(&scales, row * (GPT2_MLP / 16) + group);
                 let scale = f64::from(globals[row]) * fp8(code);
@@ -192,7 +203,7 @@ pub(super) fn run(
                     } else {
                         let p = f16(pre[position]);
                         let relu = p.max(0.0);
-                        (p, f64::from(relu * relu - RELU2_INITIAL_MEAN))
+                        (p, f64::from(relu * relu - relu2_shift))
                     };
                     let byte = packed[position / 2];
                     let code = if position % 2 == 0 {
@@ -238,7 +249,7 @@ pub(super) fn run(
             + error.nonfinite;
         let mut layer = json!({"layer": index,
             "attention": if uses_full_attention(index) {"full"} else {"kda"},
-            "mlp_kind": if GPT2_BOUNDED_SWIGLU {"bounded-swiglu"} else {"relu2"},
+            "mlp_kind": gpt2_nvfp4::GPT2_MLP_KIND_NAME,
             "sampled_rows": rows.len(),
             "preactivation_fp16": (!GPT2_BOUNDED_SWIGLU).then(|| pre_stats.json()),
             "paired_gate_preactivation_fp32": GPT2_BOUNDED_SWIGLU.then(|| pre_stats.json()),
@@ -272,7 +283,7 @@ pub(super) fn run(
     let after = trainer.eval_token_losses(&batch)?;
     let replay_exact = before == after;
     let unchanged = trainer.buffers.optimizer_state.step == 0;
-    let expected_decay_layers = (0..gpt2_nvfp4::GPT2_N_LAYER)
+    let expected_decay_layers = (0..trainer.active_depth())
         .filter(|&i| !uses_full_attention(i))
         .count();
     let checkpoint_unchanged =
@@ -288,7 +299,7 @@ pub(super) fn run(
         "recorded_native_ce": expected_ce, "batch_size": batch.batch_size,
         "producer_recorded_native_ce":super::reference_eval::expected_native_ce(checkpoint)?,
         "verified_replay_provenance":verified_replay_record,
-        "context_tokens": batch.seq_len, "selected_token_rows": rows,
+        "context_tokens": batch.seq_len, "active_depth": trainer.active_depth(), "selected_token_rows": rows,
         "selection": "eight equidistant token-position midpoints per native validation sequence; all features",
         "optimizer_updates": trainer.buffers.optimizer_state.step,
         "ce_replay_bit_exact": replay_exact, "nonfinite_sampled_values": nonfinite,

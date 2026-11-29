@@ -17,6 +17,16 @@ pub(super) fn process_validation(
     completed_steps: usize,
     eval_repeats: usize,
 ) -> AppResult<CudaValidOutput> {
+    let output = evaluate_validation(trainer, validation, completed_steps, eval_repeats)?;
+    Ok(process_valid_step(processor, step, output))
+}
+
+pub(super) fn evaluate_validation(
+    trainer: &mut Trainer,
+    validation: &CudaValidationInput,
+    completed_steps: usize,
+    eval_repeats: usize,
+) -> AppResult<CudaValidOutput> {
     let eval_start = Instant::now();
     trainer.materialize_evaluation_weights()?;
     let mut val_loss_sum = 0.0_f64;
@@ -34,7 +44,7 @@ pub(super) fn process_validation(
     let val_bits_per_byte = f64::from(val_loss) * target_token_count as f64
         / validation.target_byte_count as f64
         / std::f64::consts::LN_2;
-    let output = CudaValidOutput {
+    Ok(CudaValidOutput {
         val_loss,
         val_loss_min,
         val_loss_max,
@@ -45,8 +55,7 @@ pub(super) fn process_validation(
         target_token_count,
         target_byte_count: validation.target_byte_count,
         completed_steps,
-    };
-    Ok(process_valid_step(processor, step, output))
+    })
 }
 
 pub(super) fn validation_input(

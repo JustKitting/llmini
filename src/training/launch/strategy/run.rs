@@ -2,6 +2,7 @@ use burn::train::{
     EventProcessorTraining, Interrupter, LearnerEvent, SupervisedTrainingEventProcessor,
     TrainLoader, ValidLoader,
 };
+use gpt2_nvfp4::{GPT2_N_LAYER, depth_growth::LayerLayout};
 use std::time::Instant;
 
 use super::{
@@ -9,17 +10,24 @@ use super::{
     artifacts::finish_training_artifacts,
     budget::WallClockBudget,
     events::process_train_step,
-    validation::{process_validation, validation_input},
+    validation::{evaluate_validation, process_validation, validation_input},
 };
 use crate::AppResult;
 use crate::training::launch::{
     CudaLearningComponents, TrainConfig,
     config::{load_model_path, should_eval_step, should_log_step},
 };
-use crate::training::{Trainer, debug_metrics};
+use crate::training::{Trainer, debug_metrics, engram, mhc};
 
 impl TrainConfig {
     pub(in crate::training) fn create_trainer(&self) -> AppResult<Trainer> {
+        let layout = self.growth_plan()?.map_or_else(
+            || LayerLayout::from(GPT2_N_LAYER),
+            |plan| LayerLayout {
+                depth: plan.depth(0),
+                inherit_block_policy: !self.depth_growth_positional_policy,
+            },
+        );
         if gpt2_nvfp4::GPT2_REQUIRES_ENGRAM_MHC && !self.engram_mhc {
             return Err(
                 "this composite full-credit build requires the complete Engram/mHC factory".into(),
@@ -30,29 +38,36 @@ impl TrainConfig {
         {
             return Err("full recurrent KDA credit supports the standalone backbone or complete four-stream Engram/mHC graph".into());
         }
-        if self.engram_mhc {
-            if self.engram_four_grams {
-                Trainer::new_engram_mhc_with_four_grams(self.seed, self.engram_table_params)
-            } else if let Some(requested) = self.engram_table_params {
-                Trainer::new_engram_mhc_with_table_budget(self.seed, requested)
-            } else {
-                Trainer::new_engram_mhc(self.seed)
-            }
-        } else if gpt2_nvfp4::GPT2_STATIONARY_ROPE {
-            Trainer::new_stationary_rope(self.seed)
-        } else if gpt2_nvfp4::GPT2_VALUE_RMS {
-            Trainer::new_value_rms(self.seed)
-        } else if gpt2_nvfp4::GPT2_BOUNDED_SWIGLU {
-            Trainer::new_bounded_swiglu(self.seed)
-        } else if gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD {
-            Trainer::new_full_kda(self.seed)
+        let (feedback, mhc, multi_memory) = if self.engram_mhc {
+            (false, true, true)
+        } else if gpt2_nvfp4::GPT2_STATIONARY_ROPE
+            || gpt2_nvfp4::GPT2_VALUE_RMS
+            || gpt2_nvfp4::GPT2_BOUNDED_SWIGLU
+            || gpt2_nvfp4::GPT2_KDA_FULL_STATE_BACKWARD
+        {
+            (false, false, false)
         } else if self.mhc {
-            Trainer::new_mhc(self.seed)
+            (false, true, false)
         } else if self.latent_feedback {
-            Trainer::new_feedback(self.seed)
+            (true, mhc::enabled(), false)
         } else {
-            Trainer::new(self.seed)
-        }
+            let memory = engram::multistream_enabled();
+            (false, memory || mhc::enabled(), memory)
+        };
+        Trainer::new_architecture_at_layout(
+            self.seed,
+            feedback,
+            mhc,
+            multi_memory,
+            if self.engram_mhc {
+                self.engram_table_params
+            } else {
+                None
+            },
+            self.engram_four_grams,
+            layout,
+            self.depth_growth,
+        )
     }
 }
 
@@ -71,15 +86,17 @@ impl CudaTrainingStrategy {
         let mut gradient_log = gradient_interval
             .map(|_| std::fs::File::create(self.run_output.path("gradient_components.jsonl")))
             .transpose()?;
-        let mut trainer = self.config.create_trainer()?;
         let growth = self.config.growth_plan()?;
-        if let Some(plan) = growth {
-            let depth = plan.depth(0);
-            trainer.select_training_depth(depth)?;
+        let mut trainer = self.config.create_trainer()?;
+        if growth.is_some() {
+            let depth = trainer.active_depth();
             println!("depth_growth active_depth={depth} completed_attempts=0");
         }
         if let Some(path) = load_model_path() {
             trainer.load_model(&path)?;
+            if trainer.active_depth() != gpt2_nvfp4::GPT2_N_LAYER {
+                return Err("a partial growth checkpoint stores evaluation weights without a live optimizer".into());
+            }
             println!("loaded_model={}", path.display());
         }
 
@@ -87,6 +104,7 @@ impl CudaTrainingStrategy {
         let mut train_batch = trainer.reusable_default_batch()?;
         let mut debug_logger = debug_metrics::DebugTraceLogger::new(self.run_output.path("debug"))?;
         let mut wall_clock = WallClockBudget::new(self.config.max_seconds);
+        let mut checkpoint_at_seconds = self.config.checkpoint_at_seconds;
         let mut completed_steps = 0usize;
         let mut train_iter = dataloader_train.iter();
 
@@ -94,9 +112,44 @@ impl CudaTrainingStrategy {
             let step = completed_steps;
             if let Some(plan) = growth {
                 let depth = plan.depth(step);
-                if depth != trainer.active_depth() {
+                let previous_depth = trainer.active_depth();
+                if depth != previous_depth {
+                    let updates_before = trainer.buffers.optimizer_state.step;
+                    let started = Instant::now();
+                    let before = evaluate_validation(
+                        &mut trainer,
+                        &validation,
+                        step,
+                        self.config.eval_repeats,
+                    )?;
+                    wall_clock.exclude(started.elapsed());
                     trainer.select_training_depth(depth)?;
                     println!("depth_growth active_depth={depth} completed_attempts={step}");
+                    let started = Instant::now();
+                    let after = evaluate_validation(
+                        &mut trainer,
+                        &validation,
+                        step,
+                        self.config.eval_repeats,
+                    )?;
+                    wall_clock.exclude(started.elapsed());
+                    let record = serde_json::json!({
+                        "completed_attempts": step,
+                        "depth_before": previous_depth,
+                        "depth_after": depth,
+                        "applied_updates_before": updates_before,
+                        "applied_updates_after": trainer.buffers.optimizer_state.step,
+                        "target_tokens": before.target_token_count,
+                        "target_bytes": before.target_byte_count,
+                        "ce_before": before.val_loss,
+                        "ce_after": after.val_loss,
+                        "ce_change": f64::from(after.val_loss) - f64::from(before.val_loss),
+                        "bpb_before": before.val_bits_per_byte,
+                        "bpb_after": after.val_bits_per_byte,
+                        "eval_elapsed_s": before.eval_elapsed_s + after.eval_elapsed_s,
+                        "train_elapsed_s": wall_clock.elapsed_seconds(),
+                    });
+                    println!("depth_growth_transition={record}");
                 }
             }
             let log_step = should_log_step(step, self.config.step_cap, self.config.log_interval);
@@ -116,9 +169,7 @@ impl CudaTrainingStrategy {
                     batch,
                     &self.run_output.path("numerical_failure_state.tsv"),
                 )?;
-                if trainer.active_depth() == gpt2_nvfp4::GPT2_N_LAYER {
-                    trainer.save_model(&self.run_output.path("numerical_failure_weights.ckpt"))?;
-                }
+                trainer.save_model(&self.run_output.path("numerical_failure_weights.ckpt"))?;
                 eprintln!("numerical_failure_capture_complete completed_steps={completed_steps}");
             }
 
@@ -195,6 +246,31 @@ impl CudaTrainingStrategy {
                     self.config.eval_repeats,
                 )?;
                 wall_clock.exclude(eval_start.elapsed());
+            }
+
+            if let Some(target_seconds) = checkpoint_at_seconds {
+                let train_seconds = wall_clock.elapsed_seconds();
+                if train_seconds >= target_seconds {
+                    let started = Instant::now();
+                    let path = self.run_output.path(crate::checkpoint::TIMED_MODEL_FILENAME);
+                    let temporary = path.with_extension("ckpt.partial");
+                    trainer.materialize_evaluation_weights()?;
+                    trainer.save_model(&temporary)?;
+                    std::fs::rename(&temporary, &path)?;
+                    let save_elapsed_s = started.elapsed();
+                    wall_clock.exclude(save_elapsed_s);
+                    checkpoint_at_seconds = None;
+                    let record = serde_json::json!({
+                        "path": path,
+                        "target_train_s": target_seconds,
+                        "train_s": train_seconds,
+                        "attempts": completed_steps,
+                        "optimizer_updates": trainer.buffers.optimizer_state.step,
+                        "active_depth": trainer.active_depth(),
+                        "save_elapsed_s": save_elapsed_s.as_secs_f64(),
+                    });
+                    println!("timed_checkpoint={record}");
+                }
             }
 
             if let Some(reason) = stop_reason(interrupter, &wall_clock) {

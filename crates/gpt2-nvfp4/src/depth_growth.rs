@@ -2,9 +2,45 @@
 
 use crate::config::KIMI_FULL_ATTENTION_PERIOD as GROWTH;
 
+const FULL_DEPTH_TAIL_PERCENT: u128 = 15;
+
+/// Active stack layout shared by training, evaluation and checkpoint replay.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LayerLayout {
+    pub depth: usize,
+    pub inherit_block_policy: bool,
+}
+
+impl LayerLayout {
+    pub const fn grown(depth: usize) -> Self {
+        Self {
+            depth,
+            inherit_block_policy: true,
+        }
+    }
+
+    /// Each insertion moves blocks by one original four-layer period.
+    pub const fn source_slot(self, slot: usize) -> usize {
+        if self.inherit_block_policy {
+            slot % GROWTH
+        } else {
+            slot
+        }
+    }
+}
+
+impl From<usize> for LayerLayout {
+    fn from(depth: usize) -> Self {
+        Self {
+            depth,
+            inherit_block_policy: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GrowthPlan {
-    total_attempts: usize,
+    proportional_attempts: usize,
     stages: usize,
 }
 
@@ -21,9 +57,13 @@ impl GrowthPlan {
         }
         let stages = final_depth / GROWTH;
         let weights = stages.checked_mul(stages + 1)? / 2;
+        // Reserve the final training block for the complete model.
+        // Very short runs still visit every stage.
+        let tail = ((total_attempts as u128 * FULL_DEPTH_TAIL_PERCENT) / 100) as usize;
+        let proportional_attempts = (total_attempts - tail).max(weights);
         // Guarantee at least one attempt at every depth.
         (total_attempts >= weights).then_some(Self {
-            total_attempts,
+            proportional_attempts,
             stages,
         })
     }
@@ -40,7 +80,7 @@ impl GrowthPlan {
     fn stage_end(&self, stage: usize) -> usize {
         let prefix = stage as u128 * (stage as u128 + 1) / 2;
         let total = self.stages as u128 * (self.stages as u128 + 1) / 2;
-        (self.total_attempts as u128 * prefix / total) as usize
+        (self.proportional_attempts as u128 * prefix / total) as usize
     }
 }
 
@@ -78,22 +118,46 @@ mod tests {
     use crate::uses_full_attention;
 
     #[test]
-    fn twenty_thousand_attempts_keep_the_proportional_stage_boundaries() {
-        let plan = GrowthPlan::new(16, 20_000).unwrap();
-        for (attempt, depth) in [
-            (0, 4),
-            (1_999, 4),
-            (2_000, 8),
-            (5_999, 8),
-            (6_000, 12),
-            (11_999, 12),
-            (12_000, 16),
-            (20_000, 16),
+    fn experiment_budgets_reserve_the_full_depth_tail() {
+        for (attempts, transitions, expected_applications) in [
+            (15_000, [1_275, 3_825, 7_650], 189_000),
+            (20_000, [1_700, 5_100, 10_200], 252_000),
         ] {
-            assert_eq!(plan.depth(attempt), depth);
+            let plan = GrowthPlan::new(16, attempts).unwrap();
+            assert_eq!(plan.depth(0), 4);
+            for (index, attempt) in transitions.into_iter().enumerate() {
+                let old_depth = (index + 1) * 4;
+                assert_eq!(plan.depth(attempt - 1), old_depth);
+                assert_eq!(plan.depth(attempt), old_depth + 4);
+            }
+            assert_eq!(plan.depth(attempts), 16);
+            let applications: usize = (0..attempts).map(|attempt| plan.depth(attempt)).sum();
+            assert_eq!(applications, expected_applications);
         }
-        let applications: usize = (0..20_000).map(|attempt| plan.depth(attempt)).sum();
-        assert_eq!(applications, 240_000);
+    }
+
+    #[test]
+    fn copied_blocks_keep_their_source_policy_at_each_stage() {
+        let mut slots: Vec<_> = (0..GROWTH).collect();
+        for depth in (GROWTH * 2..=GROWTH * 4).step_by(GROWTH) {
+            let transition = GrowthTransition::new(slots.len(), depth).unwrap();
+            slots.resize(depth, usize::MAX);
+            for (source, destination) in transition.copies() {
+                slots[destination] = slots[source];
+            }
+            let layout = LayerLayout::grown(depth);
+            for (slot, &source) in slots.iter().enumerate() {
+                assert_eq!(layout.source_slot(slot), source);
+                assert_eq!(uses_full_attention(slot), uses_full_attention(source));
+            }
+        }
+        let grown = LayerLayout::grown(GROWTH * 4).source_slot(GROWTH);
+        let fixed = LayerLayout::from(GROWTH * 4).source_slot(GROWTH);
+        assert_eq!(grown, 0);
+        assert_eq!(fixed, GROWTH);
+        assert_eq!(crate::layer_norm_scale(grown), crate::layer_norm_scale(0));
+        assert!(!crate::uses_block_topk_mlp(grown));
+        assert!(crate::uses_block_topk_mlp(fixed));
     }
 
     #[test]
