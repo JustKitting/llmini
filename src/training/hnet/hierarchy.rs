@@ -380,6 +380,7 @@ impl Trainer {
             weights.decoder,
             &mut decoder_input,
             embedded.packed.as_ref(),
+            false,
         )?;
         let (decoded, _) = normalize_outer(
             &scratch.norms,
@@ -486,6 +487,7 @@ impl Trainer {
             weights.decoder,
             &mut decoder_input,
             batch.packed,
+            true,
         )
         .map_err(|error| format!("outer decoder: {error}"))?;
         let (decoded, decoder_normalization) = normalize_outer(
@@ -584,6 +586,7 @@ impl Trainer {
             weights.encoder,
             batch.embeddings,
             batch.packed,
+            true,
         )
         .map_err(|error| format!("outer encoder tape reconstruction: {error}"))?;
         let embeddings = backward_stack(
@@ -631,6 +634,7 @@ fn project_encoder<'a>(
             weights.encoder,
             embeddings,
             packed,
+            false,
         )
         .map_err(|error| format!("outer encoder: {error}"))?,
     );
@@ -645,7 +649,7 @@ fn project_encoder<'a>(
     .map_err(|error| format!("outer encoder normalization: {error}"))?;
     let projections = scratch
         .stage_projection
-        .forward(runtime, &mut scratch.outer, weights.stage, &encoded)
+        .forward(runtime, weights.stage, &encoded)
         .map_err(|error| format!("router projections: {error}"))?;
     Ok((projections, tape))
 }
@@ -809,6 +813,7 @@ fn forward_stack<'a>(
     weights: &[OuterWeights<'a>],
     residual: &mut DeviceBuffer<f32>,
     packed: Option<&PackedOuter>,
+    save_backward: bool,
 ) -> AppResult<Vec<OuterTape<'a>>> {
     if weights.is_empty() {
         return Err("H-Net outer stack has no blocks".into());
@@ -822,6 +827,7 @@ fn forward_stack<'a>(
                 weight,
                 residual,
                 packed.map(|p| &p.ranges),
+                save_backward,
             )
         })
         .collect()

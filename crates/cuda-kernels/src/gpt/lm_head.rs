@@ -34,16 +34,32 @@ pub struct LmHeadArgs<'a, 'out> {
     pub vocab_size: u32,
 }
 
-pub struct LmHeadTmaArgs<'a, 'scratch, 'out> {
+pub struct LmHeadTmaArgs<'a, 'scratch, 'out, T: DeviceCopy = f32> {
     pub stream: &'a CudaStream,
     pub tma: &'a Nvfp4GemmModule,
     pub descriptors: &'scratch mut TmaNvfp4DeviceScaleDescriptors,
     pub input: Nvfp4RowwiseDeviceTensor<'a>,
     pub weight: Nvfp4DeviceTensor<'a>,
-    pub logits: &'out mut DeviceBuffer<f32>,
+    pub logits: &'out mut DeviceBuffer<T>,
     pub token_count: u32,
     pub input_dim: u32,
     pub vocab_size: u32,
+}
+
+impl<T: DeviceCopy> LmHeadTmaArgs<'_, '_, '_, T> {
+    fn prepare(&mut self) -> Result<(), DriverError> {
+        self.tma.prepare_tma_nvfp4_csf_weight_into(
+            self.stream,
+            self.input.bytes,
+            self.input.scales,
+            self.weight.bytes,
+            self.weight.scales,
+            self.token_count,
+            self.input_dim,
+            self.vocab_size,
+            self.descriptors,
+        )
+    }
 }
 
 pub struct LmHeadModule {
@@ -80,18 +96,8 @@ impl LmHeadModule {
         )
     }
 
-    pub fn logits_tma(&self, args: LmHeadTmaArgs<'_, '_, '_>) -> Result<(), DriverError> {
-        args.tma.prepare_tma_nvfp4_csf_weight_into(
-            args.stream,
-            args.input.bytes,
-            args.input.scales,
-            args.weight.bytes,
-            args.weight.scales,
-            args.token_count,
-            args.input_dim,
-            args.vocab_size,
-            args.descriptors,
-        )?;
+    pub fn logits_tma(&self, mut args: LmHeadTmaArgs<'_, '_, '_>) -> Result<(), DriverError> {
+        args.prepare()?;
         args.tma
             .gemm_tma_nvfp4_rowwise_a_scale_and_global_scale_buffer(
                 args.stream,
@@ -104,5 +110,19 @@ impl LmHeadModule {
                 args.weight.global_scale,
                 None,
             )
+    }
+
+    pub fn logits_tma_f16(&self, mut args: LmHeadTmaArgs<'_, '_, '_, u16>) -> Result<(), DriverError> {
+        args.prepare()?;
+        args.tma.gemm_tma_nvfp4_dense_csf_f16(
+            args.stream,
+            args.descriptors,
+            args.logits,
+            args.token_count,
+            args.input_dim,
+            args.vocab_size,
+            args.input.global_scales,
+            args.weight.global_scale,
+        )
     }
 }

@@ -61,22 +61,28 @@ impl RmsShape {
     }
 }
 
-impl<'a> RmsTape<'a> {
-    fn new(args: &RmsForward<'_, 'a>, rows: u32) -> Result<Self, DriverError> {
-        let shape = args.shape;
-        let expected = (rows * shape.width) as usize;
-        if args.residual.len() < expected
-            || args.lengths.len() != shape.batch as usize
-            || args.scale.bytes.len() != shape.width as usize / 2
-            || args.scale.scales.len() < crate::nvfp4::csf::encoded_len(1, shape.width as usize)
-            || args.scale.global_scale.len() != 1
+impl RmsForward<'_, '_> {
+    fn validate(&self, rows: u32) -> Result<(), DriverError> {
+        let shape = self.shape;
+        if self.residual.len() < (rows * shape.width) as usize
+            || self.lengths.len() != shape.batch as usize
+            || self.scale.bytes.len() != shape.width as usize / 2
+            || self.scale.scales.len() < crate::nvfp4::csf::encoded_len(1, shape.width as usize)
+            || self.scale.global_scale.len() != 1
         {
             return Err(DriverError(1));
         }
+        Ok(())
+    }
+}
+
+impl<'a> RmsTape<'a> {
+    fn new(args: &RmsForward<'_, 'a>, rows: u32) -> Result<Self, DriverError> {
+        args.validate(rows)?;
         Ok(Self {
-            shape,
+            shape: args.shape,
             scale: args.scale,
-            xhat: DeviceBuffer::zeroed(args.stream, expected)?,
+            xhat: DeviceBuffer::zeroed(args.stream, (rows * args.shape.width) as usize)?,
             inverse: DeviceBuffer::zeroed(args.stream, rows as usize)?,
         })
     }
@@ -122,6 +128,29 @@ impl RmsNormModule {
             args.shape,
         )?;
         Ok(tape)
+    }
+
+    pub fn residual_forward_into(
+        &self,
+        args: RmsForward<'_, '_>,
+        output: &mut DeviceBuffer<f32>,
+    ) -> Result<(), DriverError> {
+        let rows = args.shape.rows()?;
+        args.validate(rows)?;
+        if output.len() < (rows * args.shape.output_width) as usize {
+            return Err(DriverError(1));
+        }
+        self.0.hnet_rms_residual_forward_kernel(
+            args.stream,
+            grid_x_config(rows, THREADS),
+            args.residual,
+            args.lengths,
+            args.scale.bytes,
+            args.scale.scales,
+            args.scale.global_scale,
+            output,
+            args.shape,
+        )
     }
 
     pub fn represented<'a>(
@@ -229,10 +258,10 @@ mod kernels {
         weights: &[u8],
         scales: &[u8],
         global: f32,
-        mut xhat: DisjointSlice<u16>,
-        mut inverse: DisjointSlice<f32>,
         shape: RmsShape,
         reduction: &mut SharedArray<f32, WARPS>,
+        mut save_inverse: impl FnMut(usize, f32),
+        mut save_xhat: impl FnMut(usize, f32),
         mut store: impl FnMut(usize, f32),
     ) {
         let row = thread::blockIdx_x();
@@ -252,7 +281,7 @@ mod kernels {
             0.0
         };
         if tid == 0 {
-            unsafe { *inverse.get_unchecked_mut(row as usize) = inv };
+            save_inverse(row as usize, inv);
         }
         for col in (tid..shape.width).step_by(THREADS as usize) {
             let col = col as usize;
@@ -261,7 +290,7 @@ mod kernels {
             } else {
                 0.0
             };
-            unsafe { *xhat.get_unchecked_mut(full_base + col) = cvt_rn_f16_f32(normalized) };
+            save_xhat(full_base + col, normalized);
             if col < shape.output_width as usize {
                 let value = if valid {
                     nvfp4_vector_value(weights, scales, global, col) * normalized
@@ -280,8 +309,8 @@ mod kernels {
         weights: &[u8],
         scales: &[u8],
         global: &[f32],
-        xhat: DisjointSlice<u16>,
-        inverse: DisjointSlice<f32>,
+        mut xhat: DisjointSlice<u16>,
+        mut inverse: DisjointSlice<f32>,
         mut output: DisjointSlice<f32>,
         shape: RmsShape,
     ) {
@@ -292,10 +321,35 @@ mod kernels {
             weights,
             scales,
             global[0],
-            xhat,
-            inverse,
             shape,
             unsafe { &mut REDUCTION },
+            |at, value| unsafe { *inverse.get_unchecked_mut(at) = value },
+            |at, value| unsafe { *xhat.get_unchecked_mut(at) = cvt_rn_f16_f32(value) },
+            |at, value| unsafe { *output.get_unchecked_mut(at) = value },
+        );
+    }
+
+    #[kernel]
+    pub fn hnet_rms_residual_forward_kernel(
+        input: &[f32],
+        lengths: &[u32],
+        weights: &[u8],
+        scales: &[u8],
+        global: &[f32],
+        mut output: DisjointSlice<f32>,
+        shape: RmsShape,
+    ) {
+        static mut REDUCTION: SharedArray<f32, WARPS> = SharedArray::UNINIT;
+        forward(
+            input,
+            lengths,
+            weights,
+            scales,
+            global[0],
+            shape,
+            unsafe { &mut REDUCTION },
+            |_, _| {},
+            |_, _| {},
             |at, value| unsafe { *output.get_unchecked_mut(at) = value },
         );
     }
@@ -307,8 +361,8 @@ mod kernels {
         weights: &[u8],
         scales: &[u8],
         global: &[f32],
-        xhat: DisjointSlice<u16>,
-        inverse: DisjointSlice<f32>,
+        mut xhat: DisjointSlice<u16>,
+        mut inverse: DisjointSlice<f32>,
         mut output: DisjointSlice<u16>,
         shape: RmsShape,
     ) {
@@ -319,10 +373,10 @@ mod kernels {
             weights,
             scales,
             global[0],
-            xhat,
-            inverse,
             shape,
             unsafe { &mut REDUCTION },
+            |at, value| unsafe { *inverse.get_unchecked_mut(at) = value },
+            |at, value| unsafe { *xhat.get_unchecked_mut(at) = cvt_rn_f16_f32(value) },
             |at, value| unsafe { *output.get_unchecked_mut(at) = cvt_rn_f16_f32(value) },
         );
     }

@@ -161,8 +161,8 @@ fn check_outer_block_causality_and_adjoint(rms: bool) -> AppResult {
     }
     let mut input_dev = DeviceBuffer::from_host(stream, &input)?;
     let mut altered_dev = DeviceBuffer::from_host(stream, &altered)?;
-    let tape = scratch.forward(&runtime, &mut attention, weights, &mut input_dev, None)?;
-    scratch.forward(&runtime, &mut attention, weights, &mut altered_dev, None)?;
+    let tape = scratch.forward(&runtime, &mut attention, weights, &mut input_dev, None, true)?;
+    scratch.forward(&runtime, &mut attention, weights, &mut altered_dev, None, true)?;
     let output = input_dev.to_host_vec(stream)?;
     let altered_output = altered_dev.to_host_vec(stream)?;
     assert!(output.iter().all(|x| x.is_finite()));

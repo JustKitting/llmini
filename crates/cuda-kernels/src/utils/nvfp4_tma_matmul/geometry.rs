@@ -1056,6 +1056,24 @@ fn store_acc_scaled(
     );
 }
 
+trait StoreExactPair {
+    fn store_pair(&mut self, index: u32, first: f32, second: f32);
+}
+
+impl StoreExactPair for DisjointSlice<'_, f32> {
+    #[inline(always)]
+    fn store_pair(&mut self, index: u32, first: f32, second: f32) {
+        store_f32x2_global(self, index, first, second);
+    }
+}
+
+impl StoreExactPair for DisjointSlice<'_, u16> {
+    #[inline(always)]
+    fn store_pair(&mut self, index: u32, first: f32, second: f32) {
+        store_f16x2_global(self.as_mut_ptr(), index, first, second);
+    }
+}
+
 #[inline(always)]
 fn store_acc_scaled_exact(
     acc: [f32; 4],
@@ -1065,21 +1083,19 @@ fn store_acc_scaled_exact(
     params: Nvfp4GemmParams,
     scale0: f32,
     scale1: f32,
-    out: &mut DisjointSlice<f32>,
+    out: &mut impl StoreExactPair,
 ) {
     let row0 = tile.mma_row_base(m_repeat) + tile.group;
     let row1 = row0 + 8;
     let col0 = tile.mma_col_base(n_repeat) + tile.thread_in_group * 2;
     let output_dim = params.output_dim;
 
-    store_f32x2_global(
-        out,
+    out.store_pair(
         row0 * output_dim + col0,
         acc[0] * scale0,
         acc[1] * scale0,
     );
-    store_f32x2_global(
-        out,
+    out.store_pair(
         row1 * output_dim + col0,
         acc[2] * scale1,
         acc[3] * scale1,
