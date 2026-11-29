@@ -481,6 +481,9 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
         gpt2_nvfp4::canon_ac_enabled(),
     );
     push_info(&mut info, "step_cap", config.step_cap);
+    if let Some(seconds) = config.checkpoint_at_seconds {
+        push_info(&mut info, "checkpoint_at_seconds", seconds);
+    }
     if let Some(method) = config.depth_growth {
         let schedule = match method {
             gpt2_nvfp4::depth_growth::GrowthMethod::Lidas => "lidas_prop1_full_depth_tail_15pct",
