@@ -46,6 +46,11 @@ fn main() {
     let mlp_kind = build_support::mlp_kind();
     let bounded_swiglu = mlp_kind == build_support::MlpKind::BoundedSwiGlu;
     let adaptive_relu2 = mlp_kind == build_support::MlpKind::AdaptiveRelu2;
+    let unshifted_relu2 = mlp_kind == build_support::MlpKind::UnshiftedRelu2;
+    println!("cargo:rustc-check-cfg=cfg(unshifted_relu2)");
+    if unshifted_relu2 {
+        println!("cargo:rustc-cfg=unshifted_relu2");
+    }
     let value_rms = build_support::value_rms();
     let stationary_rope = build_support::stationary_rope();
     assert!(
@@ -67,7 +72,7 @@ fn main() {
     )
     .expect("write value graph configuration");
     fs::write(out.join("mlp_config.rs"), format!(
-        "pub const BOUNDED_SWIGLU: bool = {bounded_swiglu};\npub const ADAPTIVE_RELU2: bool = {adaptive_relu2};\npub const FEATURE_TILES: u32 = {};\npub const ACTIVE_FEATURE_TILES: u32 = {};\n",
+        "pub const BOUNDED_SWIGLU: bool = {bounded_swiglu};\npub const ADAPTIVE_RELU2: bool = {adaptive_relu2};\npub const UNSHIFTED_RELU2: bool = {unshifted_relu2};\npub const FEATURE_TILES: u32 = {};\npub const ACTIVE_FEATURE_TILES: u32 = {};\n",
         if bounded_swiglu { 43 } else { 64 }, if bounded_swiglu { 32 } else { 48 },
     )).expect("write MLP graph configuration");
     let activation_fan_in = env_usize("GPT2_N_EMBD")
@@ -75,7 +80,11 @@ fn main() {
         .unwrap_or(2048);
     // The actual initializer samples 0 (p=1/4), +/-0.01 (p=3/4).
     // Symmetry gives E[ReLU(Z)^2]=Var(Z)/2 for normalized input.
-    let activation_mean = activation_fan_in as f32 * 0.000_037_5;
+    let activation_mean = if unshifted_relu2 {
+        0.0
+    } else {
+        activation_fan_in as f32 * 0.000_037_5
+    };
     fs::write(
         out.join("activation_config.rs"),
         format!("pub const RELU2_INITIAL_MEAN:f32={activation_mean:?};\n"),

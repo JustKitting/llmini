@@ -53,6 +53,12 @@ macro_rules! relu2_backward_launcher {
 
 impl MlpModule {
     pub fn from_module(module: Arc<CudaModule>) -> Result<Self, DriverError> {
+        let unshifted_relu2 =
+            crate::module_exports::contains(&module, b"unshifted_relu2_signature_kernel")?;
+        if unshifted_relu2 != super::config::UNSHIFTED_RELU2 {
+            eprintln!("CUDA module does not match the compiled ReLU² shift policy");
+            return Err(DriverError(1));
+        }
         let bounded = if super::config::BOUNDED_SWIGLU {
             Some(crate::bounded_swiglu::kernels::from_module(module.clone())?)
         } else {

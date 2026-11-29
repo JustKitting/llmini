@@ -9,12 +9,16 @@ const BOUNDED: &[f32] = &[
 // Version, function ID, feature width, token-local centering, tape bits,
 // mask direct down adjoints, and retain the dense coupled up adjoint.
 const ADAPTIVE: &[f32] = &[1., 2., gpt2_nvfp4::GPT2_MLP as f32, 1., 16., 1., 1.];
+// Version, function ID, feature width, zero shift and existing tape bits.
+const UNSHIFTED: &[f32] = &[1., 3., gpt2_nvfp4::GPT2_MLP as f32, 0., 16.];
 
 fn compiled_descriptor() -> Option<&'static [f32]> {
     if gpt2_nvfp4::GPT2_BOUNDED_SWIGLU {
         Some(BOUNDED)
     } else if gpt2_nvfp4::GPT2_ADAPTIVE_RELU2 {
         Some(ADAPTIVE)
+    } else if gpt2_nvfp4::GPT2_UNSHIFTED_RELU2 {
+        Some(UNSHIFTED)
     } else {
         None
     }
@@ -103,6 +107,9 @@ mod tests {
         assert!(validate_descriptor(Some(ADAPTIVE), None).is_err());
         assert!(validate_descriptor(Some(BOUNDED), Some(ADAPTIVE)).is_err());
         assert!(validate_descriptor(Some(ADAPTIVE), Some(BOUNDED)).is_err());
+        assert!(validate_descriptor(Some(UNSHIFTED), Some(UNSHIFTED)).is_ok());
+        assert!(validate_descriptor(Some(UNSHIFTED), Some(ADAPTIVE)).is_err());
+        assert!(validate_descriptor(None, Some(UNSHIFTED)).is_err());
     }
 
     #[test]

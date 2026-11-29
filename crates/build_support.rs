@@ -7,6 +7,7 @@ pub fn env_usize(name: &str) -> Option<usize> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MlpKind {
     Relu2,
+    UnshiftedRelu2,
     AdaptiveRelu2,
     BoundedSwiGlu,
 }
@@ -14,10 +15,11 @@ pub enum MlpKind {
 pub fn mlp_kind() -> MlpKind {
     match env::var("GPT2_MLP_KIND").as_deref().unwrap_or("relu2") {
         "relu2" => MlpKind::Relu2,
+        "unshifted-relu2" => MlpKind::UnshiftedRelu2,
         "adaptive-relu2" => MlpKind::AdaptiveRelu2,
         "bounded-swiglu" => MlpKind::BoundedSwiGlu,
         other => {
-            panic!("unsupported GPT2_MLP_KIND={other}; use relu2, adaptive-relu2 or bounded-swiglu")
+            panic!("unsupported GPT2_MLP_KIND={other}; use relu2, unshifted-relu2, adaptive-relu2 or bounded-swiglu")
         }
     }
 }
