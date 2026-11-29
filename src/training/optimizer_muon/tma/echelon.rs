@@ -191,14 +191,6 @@ impl Echelon {
             lift,
             rank,
         )?;
-        let inverse = self.kernels.estimate_tail_from_projection(
-            stream,
-            x,
-            residual,
-            &mut slot.tail,
-            &mut s.tail,
-        )?;
-
         self.kernels.normalize_head(
             stream,
             &s.head,
@@ -276,8 +268,14 @@ impl Echelon {
             lift,
             rank,
         )?;
-        self.kernels
-            .add_tail(stream, inverse, residual, update, slot.shape)?;
+        self.kernels.apply_tail_from_projection(
+            stream,
+            x,
+            residual,
+            &mut slot.tail,
+            &mut s.tail,
+            update,
+        )?;
         slot.refreshed = true;
         Ok(())
     }

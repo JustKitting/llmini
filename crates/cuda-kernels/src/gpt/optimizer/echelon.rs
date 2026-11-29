@@ -117,7 +117,7 @@ impl EchelonModule {
         args: TailArgs<'_, 'scratch>,
     ) -> Result<&'scratch DeviceBuffer<f32>, DriverError> {
         self.load_tail_probe(args.stream, args.state, args.scratch, args.residual.len())?;
-        self.finish_tail_estimate(args, false)
+        self.finish_tail_estimate(args, false, None)
     }
 
     /// Replace QH with the residual and calculate its first power probe in
@@ -130,8 +130,35 @@ impl EchelonModule {
         state: &'scratch mut TailState,
         scratch: &'scratch mut TailScratch,
     ) -> Result<&'scratch DeviceBuffer<f32>, DriverError> {
+        self.tail_from_projection(stream, momentum, projection, state, scratch, None)
+    }
+
+    /// Apply the residual to the already lifted head during the final probe.
+    pub fn apply_tail_from_projection(
+        &self,
+        stream: &CudaStream,
+        momentum: &DeviceBuffer<f32>,
+        projection: &mut DeviceBuffer<f32>,
+        state: &mut TailState,
+        scratch: &mut TailScratch,
+        update: &mut DeviceBuffer<f32>,
+    ) -> Result<(), DriverError> {
+        self.tail_from_projection(stream, momentum, projection, state, scratch, Some(update))?;
+        Ok(())
+    }
+
+    fn tail_from_projection<'scratch>(
+        &self,
+        stream: &CudaStream,
+        momentum: &DeviceBuffer<f32>,
+        projection: &mut DeviceBuffer<f32>,
+        state: &'scratch mut TailState,
+        scratch: &'scratch mut TailScratch,
+        update: Option<&mut DeviceBuffer<f32>>,
+    ) -> Result<&'scratch DeviceBuffer<f32>, DriverError> {
         let shape = state.shape;
-        if momentum.len() < (shape.short * shape.long) as usize {
+        let elements = (shape.short * shape.long) as usize;
+        if momentum.len() < elements || update.as_ref().is_some_and(|u| u.len() < elements) {
             return Err(DriverError(1));
         }
         self.load_tail_probe(stream, state, scratch, projection.len())?;
@@ -152,6 +179,7 @@ impl EchelonModule {
                 scratch,
             },
             true,
+            update,
         )
     }
 
@@ -183,6 +211,7 @@ impl EchelonModule {
         &self,
         args: TailArgs<'_, 'scratch>,
         first_probe_ready: bool,
+        mut update: Option<&mut DeviceBuffer<f32>>,
     ) -> Result<&'scratch DeviceBuffer<f32>, DriverError> {
         let TailArgs {
             stream,
@@ -225,14 +254,28 @@ impl EchelonModule {
                     shape,
                 )?;
             }
-            self.0.echelon_tail_transpose_kernel(
-                stream,
-                linear_config(shape.long, TAIL_TRANSPOSE_THREADS),
-                residual,
-                &scratch.w,
-                &mut scratch.next_z,
-                shape,
-            )?;
+            let transpose_grid = linear_config(shape.long, TAIL_TRANSPOSE_THREADS);
+            if last && let Some(output) = update.take() {
+                self.0.echelon_tail_transpose_apply_kernel(
+                    stream,
+                    transpose_grid,
+                    residual,
+                    &scratch.w,
+                    &scratch.inverse,
+                    &mut scratch.next_z,
+                    output,
+                    shape,
+                )?;
+            } else {
+                self.0.echelon_tail_transpose_kernel(
+                    stream,
+                    transpose_grid,
+                    residual,
+                    &scratch.w,
+                    &mut scratch.next_z,
+                    shape,
+                )?;
+            }
             if last {
                 self.0.echelon_normalize_store_tail_kernel(
                     stream,
@@ -521,6 +564,47 @@ mod kernels {
         }
     }
 
+    #[inline(always)]
+    fn transpose_tail_column(
+        residual: &[f32],
+        w: &[f32],
+        shape: Shape,
+        column: u32,
+        mut visit: impl FnMut(usize, f32),
+    ) -> f32 {
+        let mut sum = 0.0;
+        let mut row = 0;
+        let stride = shape.long as usize;
+        while shape.short - row >= 4 {
+            let offset = (row * shape.long + column) as usize;
+            let x0 = residual[offset];
+            let x1 = residual[offset + stride];
+            let x2 = residual[offset + 2 * stride];
+            let x3 = residual[offset + 3 * stride];
+            let i = row as usize;
+            let w0 = w[i];
+            let w1 = w[i + 1];
+            let w2 = w[i + 2];
+            let w3 = w[i + 3];
+            sum = fma_f32(x0, w0, sum);
+            sum = fma_f32(x1, w1, sum);
+            sum = fma_f32(x2, w2, sum);
+            sum = fma_f32(x3, w3, sum);
+            visit(offset, x0);
+            visit(offset + stride, x1);
+            visit(offset + 2 * stride, x2);
+            visit(offset + 3 * stride, x3);
+            row += 4;
+        }
+        for row in row..shape.short {
+            let offset = (row * shape.long + column) as usize;
+            let value = residual[offset];
+            sum = fma_f32(value, w[row as usize], sum);
+            visit(offset, value);
+        }
+        sum
+    }
+
     #[kernel]
     pub fn echelon_tail_transpose_kernel(
         residual: &[f32],
@@ -528,38 +612,30 @@ mod kernels {
         mut z: DisjointSlice<f32>,
         shape: Shape,
     ) {
-        // Spread the columns over more SMs without reordering a column's
-        // sequential dot product. Adjacent lanes still load contiguous values.
         let column = thread::blockIdx_x() * TAIL_TRANSPOSE_THREADS + thread::threadIdx_x();
         if column < shape.long {
-            let mut sum = 0.0;
-            let mut row = 0;
-            while shape.short - row >= 4 {
-                let offset = (row * shape.long + column) as usize;
-                let stride = shape.long as usize;
-                let x0 = residual[offset];
-                let x1 = residual[offset + stride];
-                let x2 = residual[offset + 2 * stride];
-                let x3 = residual[offset + 3 * stride];
-                let offset = row as usize;
-                let w0 = w[offset];
-                let w1 = w[offset + 1];
-                let w2 = w[offset + 2];
-                let w3 = w[offset + 3];
-                // Issue independent loads together. Keep the original FMA order.
-                sum = fma_f32(x0, w0, sum);
-                sum = fma_f32(x1, w1, sum);
-                sum = fma_f32(x2, w2, sum);
-                sum = fma_f32(x3, w3, sum);
-                row += 4;
-            }
-            for row in row..shape.short {
-                sum = fma_f32(
-                    residual[(row * shape.long + column) as usize],
-                    w[row as usize],
-                    sum,
-                );
-            }
+            let sum = transpose_tail_column(residual, w, shape, column, |_, _| {});
+            unsafe { *z.get_unchecked_mut(column as usize) = sum };
+        }
+    }
+
+    #[kernel]
+    pub fn echelon_tail_transpose_apply_kernel(
+        residual: &[f32],
+        w: &[f32],
+        inverse: &[f32],
+        mut z: DisjointSlice<f32>,
+        mut update: DisjointSlice<f32>,
+        shape: Shape,
+    ) {
+        let column = thread::blockIdx_x() * TAIL_TRANSPOSE_THREADS + thread::threadIdx_x();
+        if column < shape.long {
+            let scale = inverse[0];
+            // One lane owns this column in both the probe and the update.
+            let sum = transpose_tail_column(residual, w, shape, column, |index, residual| {
+                let output = unsafe { update.get_unchecked_mut(index) };
+                *output = fma_f32(scale, residual, *output);
+            });
             unsafe { *z.get_unchecked_mut(column as usize) = sum };
         }
     }

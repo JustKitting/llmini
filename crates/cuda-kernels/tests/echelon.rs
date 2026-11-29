@@ -196,6 +196,72 @@ fn echelon_tail_removes_the_head_and_reuses_its_warm_vector()
 }
 
 #[test]
+#[ignore = "compares fused and separate Echelon tail passes on CUDA"]
+fn echelon_fused_tail_apply_preserves_the_update_and_next_probe()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_, stream, module) = common::cuda_test_module(EchelonModule::from_module)?;
+    for (short, long, rank) in [(5, 33, 1), (2048, 8320, 128)] {
+        let shape = Shape::new(short, long, rank)?;
+        let len = (short * long) as usize;
+        let values = |multiplier: usize, divisor: f32| {
+            (0..len)
+                .map(|i| ((i.wrapping_mul(multiplier) ^ (i >> 9)) % 251) as f32 / divisor - 0.5)
+                .collect::<Vec<_>>()
+        };
+        let momentum = DeviceBuffer::from_host(&stream, &values(37, 251.0))?;
+        let lift = values(71, 502.0);
+        let head = values(59, 503.0);
+        let mut separate_state = module.new_tail_state(&stream, shape, 61)?;
+        let mut fused_state = module.new_tail_state(&stream, shape, 61)?;
+        let mut separate_scratch = TailScratch::new(&stream, shape)?;
+        let mut fused_scratch = TailScratch::new(&stream, shape)?;
+        let start = stream.context().new_event(Some(0))?;
+        let stop = stream.context().new_event(Some(0))?;
+        let elapsed = |run: &mut dyn FnMut() -> Result<(), cuda_core::DriverError>| {
+            start.record(&stream)?;
+            run()?;
+            stop.record(&stream)?;
+            stop.synchronize()?;
+            start.elapsed_ms(&stop)
+        };
+        let rounds = if short == 2048 { 8 } else { 2 };
+        for round in 0..rounds {
+            let mut residual = DeviceBuffer::from_host(&stream, &lift)?;
+            let mut fused_residual = DeviceBuffer::from_host(&stream, &lift)?;
+            let mut separate = DeviceBuffer::from_host(&stream, &head)?;
+            let mut fused = DeviceBuffer::from_host(&stream, &head)?;
+            let mut separate_run = || {
+                let inverse = module.estimate_tail_from_projection(
+                    &stream, &momentum, &mut residual, &mut separate_state, &mut separate_scratch,
+                )?;
+                module.add_tail(&stream, inverse, &residual, &mut separate, shape)
+            };
+            let mut fused_run = || {
+                module.apply_tail_from_projection(
+                    &stream, &momentum, &mut fused_residual, &mut fused_state, &mut fused_scratch,
+                    &mut fused,
+                )
+            };
+            let (reference_ms, fused_ms) = if round % 2 == 0 {
+                (elapsed(&mut separate_run)?, elapsed(&mut fused_run)?)
+            } else {
+                let fused_ms = elapsed(&mut fused_run)?;
+                (elapsed(&mut separate_run)?, fused_ms)
+            };
+            println!("echelon_tail_apply shape={short}x{long} round={round} reference_ms={reference_ms:.6} fused_ms={fused_ms:.6}");
+            if round < 2 {
+                let expected = separate.to_host_vec(&stream)?;
+                let actual = fused.to_host_vec(&stream)?;
+                for (i, (a, b)) in actual.into_iter().zip(expected).enumerate() {
+                    assert_eq!(a.to_bits(), b.to_bits(), "round {round} {short}x{long} at {i}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "runs the native Echelon null-space case on CUDA"]
 fn echelon_tail_survives_probe_null_space() -> Result<(), Box<dyn std::error::Error>> {
     let (_, stream, module) = common::cuda_test_module(EchelonModule::from_module)?;
