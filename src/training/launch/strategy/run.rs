@@ -88,6 +88,7 @@ impl CudaTrainingStrategy {
         let mut train_batch = trainer.reusable_default_batch()?;
         let mut debug_logger = debug_metrics::DebugTraceLogger::new(self.run_output.path("debug"))?;
         let mut wall_clock = WallClockBudget::new(self.config.max_seconds);
+        let mut checkpoint_at_seconds = self.config.checkpoint_at_seconds;
         let mut completed_steps = 0usize;
         let mut train_iter = dataloader_train.iter();
 
@@ -187,6 +188,31 @@ impl CudaTrainingStrategy {
                     self.config.eval_repeats,
                 )?;
                 wall_clock.exclude(eval_start.elapsed());
+            }
+
+            if let Some(target_seconds) = checkpoint_at_seconds {
+                let train_seconds = wall_clock.elapsed_seconds();
+                if train_seconds >= target_seconds {
+                    let started = Instant::now();
+                    let path = self.run_output.path("model-timed.ckpt");
+                    let temporary = path.with_extension("ckpt.partial");
+                    trainer.materialize_evaluation_weights()?;
+                    trainer.save_model(&temporary)?;
+                    std::fs::rename(&temporary, &path)?;
+                    let save_elapsed_s = started.elapsed();
+                    wall_clock.exclude(save_elapsed_s);
+                    checkpoint_at_seconds = None;
+                    let record = serde_json::json!({
+                        "path": path,
+                        "target_train_s": target_seconds,
+                        "train_s": train_seconds,
+                        "attempts": completed_steps,
+                        "optimizer_updates": trainer.buffers.optimizer_state.step,
+                        "active_depth": gpt2_nvfp4::GPT2_N_LAYER,
+                        "save_elapsed_s": save_elapsed_s.as_secs_f64(),
+                    });
+                    println!("timed_checkpoint={record}");
+                }
             }
 
             if let Some(reason) = stop_reason(interrupter, &wall_clock) {

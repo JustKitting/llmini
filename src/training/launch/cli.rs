@@ -85,6 +85,10 @@ pub(super) struct TrainArgs {
     #[arg(long, value_parser = positive_seconds)]
     max_seconds: Option<f64>,
 
+    /// Save averaged evaluation weights once after this many training seconds.
+    #[arg(long, value_parser = positive_seconds, conflicts_with = "checkpoint_action")]
+    checkpoint_at_seconds: Option<f64>,
+
     /// Evaluate every N completed training steps; overrides TRAIN_EVAL_INTERVAL.
     #[arg(long)]
     eval_interval: Option<NonZeroUsize>,
@@ -180,6 +184,7 @@ impl TrainArgs {
         if let Some(seconds) = self.max_seconds {
             config.max_seconds = seconds;
         }
+        config.checkpoint_at_seconds = self.checkpoint_at_seconds;
         if let Some(interval) = self.eval_interval {
             config.eval_interval = Some(interval.get());
         }

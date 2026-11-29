@@ -24,6 +24,7 @@ pub(in crate::training) struct TrainConfig {
     pub(in crate::training) eval_interval: Option<usize>,
     pub(in crate::training) eval_repeats: usize,
     pub(in crate::training) max_seconds: f64,
+    pub(in crate::training) checkpoint_at_seconds: Option<f64>,
 }
 
 impl TrainConfig {
@@ -42,6 +43,7 @@ impl TrainConfig {
             max_seconds: env_f64("TRAIN_MAX_SECONDS")
                 .filter(|seconds| *seconds > 0.0)
                 .unwrap_or(DEFAULT_TRAIN_MAX_SECONDS),
+            checkpoint_at_seconds: None,
         }
     }
 }

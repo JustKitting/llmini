@@ -55,6 +55,7 @@ fn native_latent_feedback_recurrence_gradients_conditional_update_checkpoint() -
         engram_four_grams: false,
         step_cap: 15_000,
         log_interval: 1,
+        checkpoint_at_seconds: None,
         eval_interval: Some(1000),
         eval_repeats: 1,
         max_seconds: 43_200.0,

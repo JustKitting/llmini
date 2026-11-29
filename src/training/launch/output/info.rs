@@ -481,6 +481,9 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
         gpt2_nvfp4::canon_ac_enabled(),
     );
     push_info(&mut info, "step_cap", config.step_cap);
+    if let Some(seconds) = config.checkpoint_at_seconds {
+        push_info(&mut info, "checkpoint_at_seconds", seconds);
+    }
     push_info(&mut info, "log_interval", config.log_interval);
     push_info(&mut info, "max_seconds", config.max_seconds);
     let eval_interval = config
