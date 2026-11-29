@@ -96,7 +96,7 @@ fn byte_projection_preserves_the_physical_output_stride() -> Result<(), Box<dyn 
     for class in 0..STRIDE {
         set_e2m1_one(&mut weights, class * WIDTH + class % WIDTH);
     }
-    let input_scales = one_scales(ROWS * WIDTH);
+    let input_scales = csf::encode_rowwise_host(&one_scales(ROWS * WIDTH), ROWS, WIDTH);
     let input_globals = vec![1.0; ROWS];
     let weight_scales = csf::encode_host(&one_scales(STRIDE * WIDTH), STRIDE, WIDTH);
     let weight_global = [1.0];
