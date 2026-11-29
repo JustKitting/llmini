@@ -196,7 +196,7 @@ impl HierarchyScratch {
 }
 
 impl ByteReadoutScratch {
-    fn score(
+    fn forward(
         &mut self,
         runtime: &Runtime,
         decoded: &DeviceBuffer<f32>,
@@ -204,6 +204,7 @@ impl ByteReadoutScratch {
         scored_targets: u32,
         weights: &UploadedNvfp4,
         shape: StageShape,
+        save_adjoint: bool,
     ) -> AppResult<(DeviceBuffer<f32>, RowwiseNvfp4Buffers)> {
         let rows = shape.batch * shape.outer_stride;
         let width = shape.features;
@@ -231,6 +232,11 @@ impl ByteReadoutScratch {
             width,
         })?;
         let mut losses = DeviceBuffer::zeroed(stream, rows as usize)?;
+        if !save_adjoint
+            && self.byte_head.try_score(stream, &self.logits, targets, &mut losses, rows)?
+        {
+            return Ok((losses, saved));
+        }
         self.byte_head.loss(ByteLossArgs {
             stream,
             logits: &self.logits,
@@ -253,13 +259,14 @@ impl ByteReadoutScratch {
         shape: StageShape,
         rng: &mut Gpt2Rng,
     ) -> AppResult<(DeviceBuffer<f32>, DeviceBuffer<f32>, DeviceBuffer<f32>)> {
-        let (losses, saved) = self.score(
+        let (losses, saved) = self.forward(
             runtime,
             decoded,
             batch.targets,
             batch.scored_targets,
             weights,
             shape,
+            true,
         )?;
         let stream = &runtime.stream;
         let rows = shape.batch * shape.outer_stride;
@@ -390,13 +397,14 @@ impl Trainer {
             weights.decoder_norm,
         )?;
         drop(decoder_input);
-        let (losses, _) = scratch.byte.score(
+        let (losses, _) = scratch.byte.forward(
             &self.runtime,
             &decoded,
             &embedded.targets,
             embedded.scored_targets,
             weights.byte_readout,
             shape,
+            false,
         )?;
         Ok(HnetScores {
             losses: losses.to_host_vec(&stream)?,

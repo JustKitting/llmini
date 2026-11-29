@@ -35,7 +35,17 @@ fn masked_byte_loss_scores_eos_and_ignores_projection_padding()
         rows: rows as u32,
         valid_targets: 2,
     })?;
+    let mut scored = DeviceBuffer::zeroed(&stream, rows)?;
+    assert!(head.try_score(&stream, &logits, &targets, &mut scored, rows as u32)?);
     let loss = loss.to_host_vec(&stream)?;
+    assert_eq!(
+        scored
+            .to_host_vec(&stream)?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        loss.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+    );
     let dlogits = dlogits.to_host_vec(&stream)?;
     let row_amax = row_amax.to_host_vec(&stream)?;
     common::assert_close(loss[0], (classes as f32).ln(), 1e-6);

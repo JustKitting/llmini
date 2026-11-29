@@ -24,6 +24,7 @@ const WARPS: usize = (THREADS / 32) as usize;
 
 pub struct ByteHeadModule {
     loss: kernels::LoadedModule,
+    loss_only: Option<score_kernels::LoadedModule>,
     projection: LmHeadModule,
 }
 
@@ -51,8 +52,12 @@ pub struct ByteLossArgs<'a, 'out> {
 
 impl ByteHeadModule {
     pub fn from_module(module: Arc<CudaModule>) -> Result<Self, DriverError> {
+        let loss_only = crate::module_exports::contains(&module, b"hnet_byte_score_kernel")?
+            .then(|| score_kernels::from_module(module.clone()))
+            .transpose()?;
         Ok(Self {
             loss: kernels::from_module(module.clone())?,
+            loss_only,
             projection: LmHeadModule::from_module(module)?,
         })
     }
@@ -76,6 +81,35 @@ impl ByteHeadModule {
             input_dim: args.width,
             vocab_size: BYTE_LOGIT_STRIDE,
         })
+    }
+
+    pub fn try_score(
+        &self,
+        stream: &CudaStream,
+        logits: &DeviceBuffer<f32>,
+        targets: &DeviceBuffer<u32>,
+        losses: &mut DeviceBuffer<f32>,
+        rows: u32,
+    ) -> Result<bool, DriverError> {
+        let Some(module) = &self.loss_only else {
+            return Ok(false);
+        };
+        let values = rows.checked_mul(BYTE_LOGIT_STRIDE).ok_or(DriverError(1))?;
+        if rows == 0
+            || logits.len() < values as usize
+            || targets.len() < rows as usize
+            || losses.len() < rows as usize
+        {
+            return Err(DriverError(1));
+        }
+        module.hnet_byte_score_kernel(
+            stream,
+            grid_x_config(rows, THREADS),
+            logits,
+            targets,
+            losses,
+        )?;
+        Ok(true)
     }
 
     pub fn loss(&self, args: ByteLossArgs<'_, '_>) -> Result<(), DriverError> {
@@ -142,44 +176,7 @@ mod kernels {
             return;
         }
 
-        let mut maximum = f32::NEG_INFINITY;
-        for col in (lane_thread..CLASSES).step_by(THREADS as usize) {
-            maximum = max_f32(maximum, logits[base + col as usize]);
-        }
-        let maximum = unsafe {
-            block_max_shared_f32_for_warps(
-                &mut REDUCE,
-                WARPS as u32,
-                maximum,
-                lane,
-                warp_index,
-                f32::NEG_INFINITY,
-            )
-        };
-        let mut argmax = f32::NEG_INFINITY;
-        for col in (lane_thread..CLASSES).step_by(THREADS as usize) {
-            if logits[base + col as usize] == maximum {
-                argmax = max_f32(argmax, -(col as f32));
-            }
-        }
-        let maximum_col = -unsafe {
-            block_max_shared_f32_for_warps(
-                &mut REDUCE,
-                WARPS as u32,
-                argmax,
-                lane,
-                warp_index,
-                f32::NEG_INFINITY,
-            )
-        } as i32;
-        let mut nonmaximum_sum = 0.0;
-        for col in (lane_thread..CLASSES).step_by(THREADS as usize) {
-            if col != maximum_col as u32 {
-                nonmaximum_sum += exp_preserve_subnormal_f32(logits[base + col as usize] - maximum);
-            }
-        }
-        let nonmaximum_sum =
-            unsafe { block_sum_shared_f32(&mut REDUCE, nonmaximum_sum, lane, warp_index) };
+        let (maximum, nonmaximum_sum) = byte_loss_terms(logits, base, unsafe { &mut REDUCE });
         let denominator = 1.0 + nonmaximum_sum;
         let mut nontarget_grad = 0.0;
         let mut local_amax = 0.0;
@@ -212,6 +209,84 @@ mod kernels {
             unsafe { block_max_leader_f32(&mut REDUCE, local_amax, lane, warp_index) }
         {
             unsafe { *row_amax.get_unchecked_mut(row) = amax };
+        }
+    }
+}
+
+#[inline(always)]
+fn byte_loss_terms(
+    logits: &[f32],
+    base: usize,
+    reduce: &mut SharedArray<f32, WARPS>,
+) -> (f32, f32) {
+    let (lane_thread, lane, warp_index) = thread_lane_warp();
+    let mut maximum = f32::NEG_INFINITY;
+    for col in (lane_thread..CLASSES).step_by(THREADS as usize) {
+        maximum = max_f32(maximum, logits[base + col as usize]);
+    }
+    let maximum = unsafe {
+        block_max_shared_f32_for_warps(
+            reduce,
+            WARPS as u32,
+            maximum,
+            lane,
+            warp_index,
+            f32::NEG_INFINITY,
+        )
+    };
+    let mut argmax = f32::NEG_INFINITY;
+    for col in (lane_thread..CLASSES).step_by(THREADS as usize) {
+        if logits[base + col as usize] == maximum {
+            argmax = max_f32(argmax, -(col as f32));
+        }
+    }
+    let maximum_col = -unsafe {
+        block_max_shared_f32_for_warps(
+            reduce,
+            WARPS as u32,
+            argmax,
+            lane,
+            warp_index,
+            f32::NEG_INFINITY,
+        )
+    } as i32;
+    let mut nonmaximum_sum = 0.0;
+    for col in (lane_thread..CLASSES).step_by(THREADS as usize) {
+        if col != maximum_col as u32 {
+            nonmaximum_sum += exp_preserve_subnormal_f32(logits[base + col as usize] - maximum);
+        }
+    }
+    let nonmaximum_sum = unsafe { block_sum_shared_f32(reduce, nonmaximum_sum, lane, warp_index) };
+    (maximum, nonmaximum_sum)
+}
+
+#[cuda_module]
+mod score_kernels {
+    use super::*;
+
+    #[kernel]
+    pub fn hnet_byte_score_kernel(logits: &[f32], targets: &[u32], mut losses: DisjointSlice<f32>) {
+        static mut REDUCE: SharedArray<f32, WARPS> = SharedArray::UNINIT;
+        let row = thread::blockIdx_x() as usize;
+        let target = targets[row];
+        if target >= CLASSES {
+            if thread::threadIdx_x() == 0 {
+                let loss = if target == BYTE_PADDING_TARGET {
+                    0.0
+                } else {
+                    f32::NAN
+                };
+                unsafe { *losses.get_unchecked_mut(row) = loss };
+            }
+            return;
+        }
+        let base = row * BYTE_LOGIT_STRIDE as usize;
+        let (maximum, nonmaximum_sum) = byte_loss_terms(logits, base, unsafe { &mut REDUCE });
+        if thread::threadIdx_x() == 0 {
+            let target_logit = logits[base + target as usize];
+            unsafe {
+                *losses.get_unchecked_mut(row) = maximum - target_logit + log1p_f32(nonmaximum_sum);
+            }
         }
     }
 }
