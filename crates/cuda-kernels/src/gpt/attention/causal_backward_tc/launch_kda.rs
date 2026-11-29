@@ -12,6 +12,9 @@ const KDA_WIDE_THREADS_PER_BLOCK: u32 = 512;
 
 use super::kernels::KDA_NORM_REDUCE_THREADS_PER_BLOCK;
 
+#[cfg(feature = "kda-backward-inspection")]
+mod inspection;
+
 impl AttentionModule {
     pub fn kda_attention_backward_tc(
         &self,
@@ -56,6 +59,8 @@ impl AttentionModule {
             "KDA path requires full 64-token chunks"
         );
         let params = args.params();
+        #[cfg(feature = "kda-backward-inspection")]
+        let inspected_block = inspection::selected_block(args.qk_norm_offset, args.head_count);
         let segmented = ranges
             .map(|ranges| ranges.dispatch(args.batch_size, args.seq_len, args.head_count))
             .transpose()?;
@@ -161,6 +166,14 @@ impl AttentionModule {
                 mm.$method($a, $b, $out, $shape)?;
             };
         }
+        macro_rules! inspect {
+            ($dtype:ident, $stage:literal, $buffer:expr, $($shape:expr),+) => {
+                #[cfg(feature = "kda-backward-inspection")]
+                if let Some(block) = inspected_block {
+                    inspection::$dtype(stream, block, $stage, $buffer, $($shape as usize),+)?;
+                }
+            };
+        }
 
         // These upper halves are dead before preparation. Native Kpos/Kneg
         // remain read-only through the fused producer-to-scalar kernel.
@@ -214,9 +227,15 @@ impl AttentionModule {
                 &*aqk_half
             }
         };
+        inspect!(f32, "output_adjoint", d_out, dims.compact_elems);
+        inspect!(f16, "saved_entry_state", chunk_states, dims.compact_elems);
+        inspect!(f16, "saved_w", w, dims.compact_elems);
+        inspect!(f16, "saved_aqk", aqk, dims.chunk_matrix_elems);
         launch!(bwd_elementwise.gather_kda_dout_kernel(linear_config(dims.compact_elems, threads); d_out, &mut *dout_half));
+        inspect!(f16, "packed_output_adjoint", &*dout_half, dims.compact_elems);
         {
             let v_new = kda_v_new.unwrap_or(&*vnew_half);
+            inspect!(f16, "saved_v_new", v_new, dims.compact_elems);
             mm!(half_causal_half_out(
                 &*dout_half,
                 v_new,
@@ -224,6 +243,7 @@ impl AttentionModule {
                 dims.cch()
             ));
         }
+        inspect!(f16, "d_aqk", &*daqk_half, dims.chunk_matrix_elems);
         // All three views occupy existing arenas only after their previous
         // values die. Exported gradients are born as native half; the two
         // recurrent carries and all scalar gradient math stay FP32.
@@ -245,6 +265,8 @@ impl AttentionModule {
             } else {
                 launch!(bwd_tc.chunkwise_kda_backward_kernel(chunkwise_cfg(dims.batch_head); qg, kg, &mut *du_half, w, g, aqk, &*dout_half, &mut *dh_half));
             }
+            inspect!(f16, "d_u", &*du_half, dims.compact_elems);
+            inspect!(f16, "d_h", &*dh_half, dims.compact_elems);
             // dG_last also receives the direct exp(G_last)*H_entry carry.
             // Preserve it before dH's arena becomes the inverse backprojection.
             let fix = self.full_state_decay_module()?;
@@ -253,7 +275,10 @@ impl AttentionModule {
             launch!(fix.capture_full_state_decay_grad_kernel(capture_cfg; chunk_states, &*dh_half, g, &mut *state_decay_grad));
             let v_new = kda_v_new.unwrap_or(&*vnew_half);
             launch!(bwd_tc.chunk_kda_dkg_from_vnew_dh_kernel(tc_chunk_cfg; v_new, &*dh_half, dkg_from_state));
+            inspect!(f32, "d_kg", &*dkg_from_state, dims.compact_elems);
             launch!(bwd_tc.chunk_kda_dw_dqg_from_state_kernel(tc_chunk_cfg; &*du_half, &*dout_half, chunk_states, &mut *dw_half, kneg_vnew_dqg_dv));
+            inspect!(f16, "d_w", &*dw_half, dims.compact_elems);
+            inspect!(f32, "state_d_qg", &*kneg_vnew_dqg_dv, dims.compact_elems);
         }
         // dAQK[token,source] multiplies Kneg[source,feature]. The generic
         // half_input_accumulate API takes B-transposed storage and silently
@@ -263,6 +288,7 @@ impl AttentionModule {
         let query_cfg =
             kda_launch::chunk_dim_config(dims.batch_head, dims.chunks, KDA_WIDE_THREADS_PER_BLOCK);
         launch!(repair.accumulate_kda_dqg_rhs_kernel(query_cfg; &*daqk_half, &*kneg_half, kneg_vnew_dqg_dv));
+        inspect!(f32, "d_qg", &*kneg_vnew_dqg_dv, dims.compact_elems);
         mm!(half_a_transposed_f32_rhs(
             &*daqk_half,
             qg,
@@ -286,12 +312,17 @@ impl AttentionModule {
         // norms use dead dedicated dK bytes. Both are disjoint from Kpos/Kneg;
         // writing them into M here would race another chunk's live M reads.
         let akk_inv = kda_akk_inv.unwrap_or(&*inverse_half);
+        inspect!(f16, "saved_inverse", akk_inv, dims.chunk_matrix_elems);
+        inspect!(f32, "d_kpos", &*dh_states_or_kneg, dims.compact_elems);
+        inspect!(f32, "d_vbeta", &*dout_daqk_dvbeta, dims.compact_elems);
         launch!(bwd_tc.chunk_intra_kda_backward_kernel(intra_chunk_cfg; qkv, qg, kg, vbeta, g, beta, kneg_vnew_dqg_dv, dkg_from_state, dka_dg, dh_states_or_kneg, dout_daqk_dvbeta, akk_inv, &*du_half, &*dw_half, &*kneg_half, &*kpos_half, daqk_storage, d_kneg_from_inverse, d_qkv, d_qkv_chunk_amax, u32::from(accumulate_value_grad), u32::from(detach_chunk_state)));
+        inspect!(qkv, "intra_d_qkv", &*d_qkv, params.row_count, params.qkv_dim, 4 * params.embedding_dim + head_count);
         if !detach_chunk_state {
             let fix = self.full_state_decay_module()?;
             let correction_cfg =
                 kda_launch::chunk_dim_config(dims.batch_head, dims.chunks, threads);
             launch!(fix.add_full_state_decay_grad_and_amax_kernel(correction_cfg; qkv, &*state_decay_grad, &mut *d_qkv, &mut *d_qkv_chunk_amax));
+            inspect!(qkv, "final_d_qkv", &*d_qkv, params.row_count, params.qkv_dim, 4 * params.embedding_dim + head_count);
         }
         // The fused intra kernel stores the final Q/K norms in its otherwise-dead
         // compact Q/K scratch buffers after producing dQKV directly.

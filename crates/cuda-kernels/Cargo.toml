@@ -3,6 +3,9 @@ name = "rust-kernels-cuda"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+kda-backward-inspection = []
+
 [dependencies]
 cuda-core = { git = "https://github.com/NVlabs/cuda-oxide.git", branch = "main" }
 cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", branch = "main" }
