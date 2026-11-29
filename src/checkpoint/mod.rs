@@ -28,3 +28,5 @@ pub(crate) use load::prepare_reload;
 pub use save::save_uploaded_model;
 #[cfg(test)]
 pub(crate) use save::write_uploaded_model_to;
+
+pub(crate) const TIMED_MODEL_FILENAME: &str = "model-timed.ckpt";

@@ -29,17 +29,19 @@ pub(in crate::training) fn run(
     let windows = input::load(documents)?;
     let checkpoint_sha = reference::sha256(checkpoint)?;
     let output = output.map(Path::to_path_buf).unwrap_or_else(|| {
-        let filename = if compare_feedback_depths {
-            "reference_validation_depths.json".to_owned()
-        } else if let Some(passes) = requested_feedback_passes {
-            format!("reference_validation_p{passes}.json")
+        let suffix = if is_timed_checkpoint(checkpoint) {
+            "_timed"
         } else {
-            "reference_validation.json".to_owned()
+            ""
         };
-        checkpoint
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join(filename)
+        let filename = if compare_feedback_depths {
+            format!("reference_validation_depths{suffix}.json")
+        } else if let Some(passes) = requested_feedback_passes {
+            format!("reference_validation_p{passes}{suffix}.json")
+        } else {
+            format!("reference_validation{suffix}.json")
+        };
+        checkpoint.parent().unwrap_or(Path::new(".")).join(filename)
     });
     let checkpoint_audit = crate::checkpoint::audit_model(checkpoint)?;
     let audit_path = output.with_extension("quantization.json");
@@ -233,11 +235,26 @@ pub(in crate::training) fn run(
     Ok(())
 }
 
+fn is_timed_checkpoint(checkpoint: &Path) -> bool {
+    checkpoint
+        .file_name()
+        .is_some_and(|name| name == crate::checkpoint::TIMED_MODEL_FILENAME)
+}
+
+fn final_run_metrics(checkpoint: &Path) -> Option<std::path::PathBuf> {
+    // Timed snapshots share a run directory with metrics collected after
+    // their save point. Those metrics describe the final checkpoint.
+    if is_timed_checkpoint(checkpoint) {
+        return None;
+    }
+    checkpoint.parent().map(|run| run.join("metrics"))
+}
+
 pub(in crate::training) fn expected_native_ce(checkpoint: &Path) -> AppResult<Option<f64>> {
-    let Some(parent) = checkpoint.parent() else {
+    let Some(metrics) = final_run_metrics(checkpoint) else {
         return Ok(None);
     };
-    let path = parent.join("metrics/valid/epoch-1/Validation_loss.log");
+    let path = metrics.join("valid/epoch-1/Validation_loss.log");
     if !path.exists() {
         return Ok(None);
     }
@@ -252,4 +269,27 @@ pub(in crate::training) fn expected_native_ce(checkpoint: &Path) -> AppResult<Op
             .ok_or("invalid native validation log")?
             .parse()?,
     ))
+}
+
+#[cfg(test)]
+mod checkpoint_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn timed_checkpoint_does_not_replay_the_final_validation_loss() -> AppResult {
+        let run =
+            std::env::temp_dir().join(format!("nvfp4-checkpoint-metrics-{}", std::process::id()));
+        let metrics = run.join("metrics/valid/epoch-1");
+        fs::create_dir_all(&metrics)?;
+        fs::write(metrics.join("Validation_loss.log"), "4.75\n3.125\n")?;
+
+        let final_loss = expected_native_ce(&run.join("model.ckpt"));
+        let timed_checkpoint = run.join(crate::checkpoint::TIMED_MODEL_FILENAME);
+        let timed_loss = expected_native_ce(&timed_checkpoint);
+        assert_eq!(final_run_metrics(&timed_checkpoint), None);
+        fs::remove_dir_all(&run)?;
+        assert_eq!(final_loss?, Some(3.125));
+        assert_eq!(timed_loss?, None);
+        Ok(())
+    }
 }
