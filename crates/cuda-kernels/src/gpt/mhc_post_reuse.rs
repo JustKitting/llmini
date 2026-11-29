@@ -59,7 +59,7 @@ impl MhcPostReuseModule {
 pub mod kernels {
     use super::*;
     #[inline(always)]
-    fn mix(c: &[f32], cb: usize, k: usize, branch: f32, x0: f32, x1: f32, x2: f32, x3: f32) -> f32 {
+    pub(crate) fn mix(c: &[f32], cb: usize, k: usize, branch: f32, x0: f32, x1: f32, x2: f32, x3: f32) -> f32 {
         let mut value = c[cb + 4 + k] * branch;
         value += c[cb + 8 + k] * x0;
         value += c[cb + 12 + k] * x1;

@@ -224,6 +224,7 @@ pub(super) mod kernels {
         crate::nvfp4_quant::kernels::four_six::module::rowwise_derived_amax_8192_cached_body::<
             false,
             true,
+            false,
         >(
             values,
             amax,

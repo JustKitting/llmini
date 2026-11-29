@@ -183,3 +183,146 @@ fn native_mhc_rms_quant_preserves_inverse_payload_scales_and_rounding() -> Resul
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "native CUDA comparison of the attention-to-MLP post-map and NVFP4 pack"]
+fn native_mhc_post_rms_quant_matches_the_unfused_boundary() -> Result<(), Box<dyn Error>> {
+    use rust_kernels_cuda::mhc_post_reuse::PostArgs;
+    use rust_kernels_cuda::mhc_rms_quant::{MhcPostRmsQuantModule, PostRmsQuantArgs};
+
+    let (context, stream, ptx) = common::cuda_test_context()?;
+    let post = legacy::from_module(ptx.clone())?;
+    let rms_quant = MhcRmsQuantModule::from_module(ptx.clone())?;
+    let fused = MhcPostRmsQuantModule::from_module(ptx)?;
+    let dim = WIDTH / 4;
+    for n in [1usize, 3, 9, 16384] {
+        let values = n * WIDTH;
+        let input = (0..values)
+            .map(|i| value(i / WIDTH, i % WIDTH))
+            .collect::<Vec<_>>();
+        let input = DeviceBuffer::from_host(&stream, &input)?;
+        let branch = (0..n * dim)
+            .map(|i| value((i / dim + 1) % 8, i % dim))
+            .collect::<Vec<_>>();
+        let branch = DeviceBuffer::from_host(&stream, &branch)?;
+        let coeff = (0..n * 24)
+            .map(|i| (((i * 17 + i / 24 * 7) % 31) as i32 - 15) as f32 / 19.)
+            .collect::<Vec<_>>();
+        let coeff = DeviceBuffer::from_host(&stream, &coeff)?;
+        let scale_count = rust_kernels_cuda::nvfp4::csf::rowwise_encoded_len(n, WIDTH);
+        let [mut stream0, mut stream1] = [
+            DeviceBuffer::zeroed(&stream, values + GUARD)?,
+            DeviceBuffer::zeroed(&stream, values + GUARD)?,
+        ];
+        let floats = || DeviceBuffer::from_host(&stream, &vec![0.375f32; n + GUARD]);
+        let [mut inverse0, mut inverse1] = [floats()?, floats()?];
+        let [mut amax0, mut amax1] = [floats()?, floats()?];
+        let [mut globals0, mut globals1] = [floats()?, floats()?];
+        let bytes = |count| DeviceBuffer::from_host(&stream, &vec![0xA5u8; count + GUARD]);
+        let [mut fp40, mut fp41] = [bytes(values / 2)?, bytes(values / 2)?];
+        let [mut scales0, mut scales1] = [bytes(scale_count)?, bytes(scale_count)?];
+
+        let mut reference = || -> Result<(), cuda_core::DriverError> {
+            post.mhc_post_kernel(
+                &stream,
+                LaunchConfig {
+                    grid_dim: ((values as u32).div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                &input,
+                &branch,
+                &coeff,
+                &mut stream0,
+                n as u32,
+                dim as u32,
+            )?;
+            rms_quant.forward(RmsQuantArgs {
+                stream: &stream,
+                input: &stream0,
+                inverse: &mut inverse0,
+                amax: &mut amax0,
+                payload: &mut fp40,
+                scales: &mut scales0,
+                global_scales: &mut globals0,
+                rows: n as u32,
+            })
+        };
+        let mut candidate = || {
+            fused.forward(PostRmsQuantArgs {
+                post: PostArgs {
+                    stream: &stream,
+                    input: &input,
+                    branch: &branch,
+                    coefficients: &coeff,
+                    out: &mut stream1,
+                    rows: n as u32,
+                    dim: dim as u32,
+                },
+                inverse: &mut inverse1,
+                amax: &mut amax1,
+                payload: &mut fp41,
+                scales: &mut scales1,
+                global_scales: &mut globals1,
+            })
+        };
+        reference()?;
+        candidate()?;
+        let mut timings = Vec::new();
+        if n == 16384 {
+            let start = context.new_event(Some(0))?;
+            let stop = context.new_event(Some(0))?;
+            let measure = |launch: &mut dyn FnMut() -> Result<(), cuda_core::DriverError>| {
+                const REPEATS: u32 = 12;
+                start.record(&stream)?;
+                for _ in 0..REPEATS {
+                    launch()?;
+                }
+                stop.record(&stream)?;
+                stop.synchronize()?;
+                Ok::<_, cuda_core::DriverError>(start.elapsed_ms(&stop)? / REPEATS as f32)
+            };
+            for round in 0..8 {
+                let (reference_ms, fused_ms) = if round % 2 == 0 {
+                    (measure(&mut reference)?, measure(&mut candidate)?)
+                } else {
+                    let fused_ms = measure(&mut candidate)?;
+                    (measure(&mut reference)?, fused_ms)
+                };
+                timings.push((reference_ms, fused_ms));
+            }
+        }
+        for (reference, candidate, label) in [
+            (&stream0, &stream1, "post-mixed stream"),
+            (&inverse0, &inverse1, "inverse"),
+            (&amax0, &amax1, "amax"),
+            (&globals0, &globals1, "row global"),
+        ] {
+            fp_equal(
+                &reference.to_host_vec(&stream)?,
+                &candidate.to_host_vec(&stream)?,
+                label,
+            );
+        }
+        for (reference, candidate, label) in [
+            (&fp40, &fp41, "FP4 payload"),
+            (&scales0, &scales1, "CSF scales"),
+        ] {
+            let a = reference.to_host_vec(&stream)?;
+            let b = candidate.to_host_vec(&stream)?;
+            if let Some(index) = a.iter().zip(&b).position(|(a, b)| a != b) {
+                panic!(
+                    "{label} rows={n} offset={index}, expected={} got={}",
+                    a[index], b[index]
+                );
+            }
+        }
+        println!("native_mhc_post_rms_quant_exact rows={n} post_values={values}");
+        for (round, (reference_ms, fused_ms)) in timings.into_iter().enumerate() {
+            println!(
+                "mhc_post_rms_quant_timing round={round} reference_ms={reference_ms:.6} fused_ms={fused_ms:.6}"
+            );
+        }
+    }
+    Ok(())
+}

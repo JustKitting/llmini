@@ -97,6 +97,7 @@ pub(in crate::training) struct Mhc {
     pub post_reuse: Option<MhcPostReuseModule>,
     pub window_post: Option<rust_kernels_cuda::mhc_window_post::MhcWindowPostModule>,
     pub rms_quant: rust_kernels_cuda::mhc_rms_quant::MhcRmsQuantModule,
+    pub post_rms_quant: Option<rust_kernels_cuda::mhc_rms_quant::MhcPostRmsQuantModule>,
     pub current: DeviceBuffer<f32>,
     pub dx: DeviceBuffer<f32>,
     pub checkpoints: Vec<Checkpoint>,
@@ -131,6 +132,9 @@ impl Mhc {
             .then(|| r.mhc_window_post_module())
             .transpose()?;
         let rms_quant = r.mhc_rms_quant_module()?;
+        let post_rms_quant = post_rms_quant_enabled()
+            .then(|| r.mhc_post_rms_quant_module())
+            .transpose()?;
         Ok(Self {
             units: w
                 .units
@@ -144,6 +148,7 @@ impl Mhc {
             post_reuse,
             window_post,
             rms_quant,
+            post_rms_quant,
             current: DeviceBuffer::zeroed(s, total)?,
             dx: DeviceBuffer::zeroed(s, total)?,
             checkpoints: (0..=BOUNDARIES)

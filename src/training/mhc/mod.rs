@@ -67,6 +67,9 @@ pub(in crate::training) fn post_reuse_enabled() -> bool {
 pub(in crate::training) fn window_post_enabled() -> bool {
     super::env::env_bool("TRAIN_MHC_WINDOW_POST").unwrap_or(false)
 }
+pub(in crate::training) fn post_rms_quant_enabled() -> bool {
+    super::env::env_bool("TRAIN_MHC_POST_RMS_QUANT").unwrap_or(false)
+}
 
 fn post_mix(
     reuse: Option<&MhcPostReuseModule>,

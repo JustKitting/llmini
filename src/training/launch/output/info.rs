@@ -503,6 +503,11 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
         );
         push_info(
             &mut info,
+            "mhc_post_rms_quant",
+            crate::training::mhc::post_rms_quant_enabled(),
+        );
+        push_info(
+            &mut info,
             "mhc_implementation",
             "four_stream_native_nvfp4_finite_sinkhorn_complete_adjoint",
         );
@@ -600,6 +605,7 @@ fn push_run_env(info: &mut String) {
         "TRAIN_REPEAT_BATCH",
         "TRAIN_SEED",
         "TRAIN_MHC",
+        "TRAIN_MHC_POST_RMS_QUANT",
         "TRAIN_ENGRAM_MHC",
         "TRAIN_ENGRAM",
         "TRAIN_LATENT_FEEDBACK",
