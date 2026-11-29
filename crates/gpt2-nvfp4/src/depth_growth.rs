@@ -2,7 +2,7 @@
 
 use crate::config::KIMI_FULL_ATTENTION_PERIOD as GROWTH;
 
-const FULL_DEPTH_TAIL_PERCENT: u128 = 15;
+const FULL_DEPTH_TAIL_PERCENT: u128 = 27;
 
 /// Active stack layout shared by training, evaluation and checkpoint replay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,8 +120,8 @@ mod tests {
     #[test]
     fn experiment_budgets_reserve_the_full_depth_tail() {
         for (attempts, transitions, expected_applications) in [
-            (15_000, [1_275, 3_825, 7_650], 189_000),
-            (20_000, [1_700, 5_100, 10_200], 252_000),
+            (15_000, [1_095, 3_285, 6_570], 196_200),
+            (20_000, [1_460, 4_380, 8_760], 261_600),
         ] {
             let plan = GrowthPlan::new(16, attempts).unwrap();
             assert_eq!(plan.depth(0), 4);

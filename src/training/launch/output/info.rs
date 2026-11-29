@@ -485,7 +485,7 @@ pub(in crate::training::launch) fn build_run_info(dataset: &str, config: &TrainC
         push_info(&mut info, "checkpoint_at_seconds", seconds);
     }
     if config.depth_growth {
-        push_info(&mut info, "depth_growth", "lidas_prop1_full_depth_tail_15pct");
+        push_info(&mut info, "depth_growth", "lidas_prop1_full_depth_tail_27pct");
         let policy = if config.depth_growth_positional_policy {
             "position"
         } else {
