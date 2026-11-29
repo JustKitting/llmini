@@ -345,6 +345,7 @@ fn native_hnet_hierarchy_reverses_masked_byte_loss() -> AppResult {
         },
         ratio,
         &mut rng,
+        true,
     )?;
     scratch.assert_byte_pack_matches_rescan(&trainer.runtime, byte_seeds)?;
     assert!(adjoints.ratio_loss.to_host_vec(stream)?[0].is_finite());
@@ -507,16 +508,38 @@ fn check_native_hnet_step(packed: bool) -> AppResult {
         }
         ByteDocuments::new(framed.as_slice())?.next_batch(2, 128)?.unwrap()
     };
+    let ratio = RatioObjective {
+        target: 4.0,
+        weight: 0.03,
+    };
+    let replay = if packed {
+        let backbone_seed = trainer.rng.state();
+        let replay = trainer.replay_hnet_gradients(
+            &mut scratch, &mut parameters, &batch, ratio, [backbone_seed, 66], 1,
+        )?;
+        assert_eq!(trainer.rng.state(), backbone_seed);
+        assert_eq!(trainer.buffers.optimizer_state.step, 0);
+        assert_eq!(replay["physical"]["global_norm_reconciles"], true);
+        assert_eq!(replay["training"]["global_norm_reconciles"], true);
+        assert_eq!(replay["physical"]["byte_ce"], replay["training"]["byte_ce"]);
+        assert_eq!(replay["physical"]["routed_chunks"], replay["training"]["routed_chunks"]);
+        Some(replay)
+    } else {
+        None
+    };
     let step = trainer.train_hnet_step(
         &mut scratch,
         &mut parameters,
         &batch,
-        RatioObjective {
-            target: 4.0,
-            weight: 0.03,
-        },
+        ratio,
         &mut Gpt2Rng::new(66),
     )?;
+    if let Some(replay) = replay {
+        let expected = replay["training"]["global_gradient_norm"].as_f64().unwrap();
+        assert!((f64::from(step.optimizer.grad_norm) - expected).abs() < 5e-5 * expected.max(1.0));
+        assert_eq!(replay["training"]["byte_ce"], serde_json::json!(step.byte_ce));
+        assert_eq!(replay["training"]["ratio_loss"], serde_json::json!(step.ratio_loss));
+    }
     assert!(!step.optimizer.update_skipped);
     assert!(step.byte_ce > 0.0);
     assert!(!step.has_nonfinite());
@@ -770,7 +793,7 @@ fn native_routed_backbone_executes_and_reverses_real_blocks() -> AppResult {
     let smoothed = stage.smooth_chunks(&plan, tape.output())?;
     let reverse = stage.backward(&smoothed, &output_gradient)?;
     drop(smoothed);
-    let (inner_adjoint, scale_adjoint) = tape.backward(&reverse.d_inner)?;
+    let (inner_adjoint, scale_adjoint) = tape.backward(&reverse.d_inner, true)?;
     let scale_adjoint = scale_adjoint.to_host_vec(&stream)?;
     assert!(scale_adjoint[..WIDTH].iter().any(|grad| *grad != 0.0));
     assert!(scale_adjoint[WIDTH..].iter().all(|grad| *grad == 0.0));

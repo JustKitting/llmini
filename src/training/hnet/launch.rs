@@ -129,6 +129,16 @@ pub(in crate::training) fn run(
     let stop_on_nonfinite = crate::training::env::env_bool("TRAIN_STOP_ON_NONFINITE").unwrap_or(false);
     let gradient_interval = crate::training::env::env_usize("TRAIN_GRADIENT_COMPONENT_INTERVAL")
         .filter(|&interval| interval > 0);
+    let mut replay_norm = crate::training::env::env_f32("TRAIN_HNET_GRADIENT_REPLAY_NORM")
+        .filter(|value| value.is_finite() && *value > 0.0);
+    let replay_attempt = crate::training::env::env_usize("TRAIN_HNET_GRADIENT_REPLAY_ATTEMPT")
+        .filter(|&attempt| attempt > 0);
+    if let Some(threshold) = replay_norm {
+        println!("hnet_gradient_replay_norm={threshold}");
+    }
+    if let Some(attempt) = replay_attempt {
+        println!("hnet_gradient_replay_attempt={attempt}");
+    }
     let mut gradient_log = gradient_interval
         .map(|_| File::create(output.join("gradient_components.jsonl")))
         .transpose()?;
@@ -269,6 +279,64 @@ pub(in crate::training) fn run(
                 Err(error) => eprintln!("hnet_nonfinite_capture_failed attempt={attempts}: {error}"),
             }
             return Err(format!("nonfinite H-Net training at attempted step {attempts}").into());
+        }
+        let selected_attempt = replay_attempt == Some(attempts);
+        let rejected_gradient =
+            !nonfinite && optimizer.skip_grad_norm_spike && optimizer.update_skipped;
+        let threshold_replay =
+            rejected_gradient && replay_norm.is_some_and(|threshold| optimizer.grad_norm >= threshold);
+        if selected_attempt && !rejected_gradient {
+            println!(
+                "hnet_gradient_replay_not_rejected attempt={attempts} grad_norm={} update_skipped={}",
+                optimizer.grad_norm, optimizer.update_skipped
+            );
+        }
+        if threshold_replay {
+            replay_norm = None;
+        }
+        if rejected_gradient && (selected_attempt || threshold_replay) {
+            let path = output.join(format!("gradient-replay-{attempts}.json"));
+            let saved = (|| -> AppResult<()> {
+                let mut report = trainer.replay_hnet_gradients(
+                    &mut scratch,
+                    &mut parameters,
+                    &batch,
+                    ratio,
+                    [backbone_rng_state, outer_rng_state],
+                    attempts,
+                )?;
+                report["original"] = json!({
+                    "gradient_norm": optimizer.grad_norm,
+                    "byte_ce": step.byte_ce,
+                    "ratio_loss": step.ratio_loss,
+                    "applied_updates": trainer.buffers.optimizer_state.step,
+                    "trained_bytes": trained_bytes,
+                    "routed_chunks": step.routed_chunks,
+                    "backbone_rows": step.backbone_rows,
+                });
+                let original_norm = f64::from(optimizer.grad_norm);
+                let replayed = &report["training"];
+                report["reproduced"] = json!(
+                    replayed["byte_ce"] == report["original"]["byte_ce"]
+                        && replayed["ratio_loss"] == report["original"]["ratio_loss"]
+                        && replayed["routed_chunks"] == report["original"]["routed_chunks"]
+                        && replayed["backbone_rows"] == report["original"]["backbone_rows"]
+                        && replayed["global_gradient_norm"].as_f64().is_some_and(|norm| {
+                            (norm - original_norm).abs() < 5e-5 * original_norm.max(1.0)
+                        })
+                );
+                report["batch"] = serde_json::to_value(&batch)?;
+                let temporary = path.with_extension("json.partial");
+                let mut file = std::io::BufWriter::new(File::create_new(&temporary)?);
+                serde_json::to_writer(&mut file, &report)?;
+                file.flush()?;
+                std::fs::rename(temporary, &path)?;
+                Ok(())
+            })();
+            match saved {
+                Ok(()) => println!("hnet_gradient_replay attempt={attempts} output={}", path.display()),
+                Err(error) => eprintln!("hnet_gradient_replay_failed attempt={attempts}: {error}"),
+            }
         }
         if config
             .eval_interval

@@ -213,6 +213,7 @@ impl RoutedBackboneTape<'_, '_, '_, '_> {
     pub(in crate::training) fn backward(
         self,
         output_gradient: &DeviceBuffer<f32>,
+        transform_weight_gradients: bool,
     ) -> AppResult<(WidthAdjoints, DeviceBuffer<f32>)> {
         let inner_width = GPT2_N_EMBD as u32;
         let (output_gradient, scale_gradient) = self.norm.backward(
@@ -225,6 +226,7 @@ impl RoutedBackboneTape<'_, '_, '_, '_> {
             self.plan.inner_stride(),
             &output_gradient,
             self.documents.as_ref(),
+            transform_weight_gradients,
         )?;
         let width = self.stage.split_input_adjoint(
             self.plan,

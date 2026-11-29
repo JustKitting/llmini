@@ -35,14 +35,9 @@ pub(super) fn prepare_weight_gradients(
     tables: &MuonPointerTables,
     grad_clip: &GradientClipBuffers,
     schedule_beta: f32,
+    transform_weight_gradients: bool,
 ) -> Result<(), DriverError> {
     let beta = beta();
-    if beta == 0.0 {
-        runtime
-            .linear
-            .set_weight_gradient_transforms(std::iter::empty());
-        return Ok(());
-    }
     let learn_scales = learn_scales();
     if learn_scales {
         runtime.optimizer.symexp_lin_zero_scale_grads(
@@ -50,6 +45,12 @@ pub(super) fn prepare_weight_gradients(
             tables.symexp_lin_slots(),
             tables.slot_count as u32,
         )?;
+    }
+    if beta == 0.0 || !transform_weight_gradients {
+        runtime
+            .linear
+            .set_weight_gradient_transforms(std::iter::empty());
+        return Ok(());
     }
     runtime.linear.set_weight_gradient_transforms(
         tables
