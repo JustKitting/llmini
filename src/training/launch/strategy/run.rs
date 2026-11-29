@@ -252,7 +252,7 @@ impl CudaTrainingStrategy {
                 let train_seconds = wall_clock.elapsed_seconds();
                 if train_seconds >= target_seconds {
                     let started = Instant::now();
-                    let path = self.run_output.path("model-timed.ckpt");
+                    let path = self.run_output.path(crate::checkpoint::TIMED_MODEL_FILENAME);
                     let temporary = path.with_extension("ckpt.partial");
                     trainer.materialize_evaluation_weights()?;
                     trainer.save_model(&temporary)?;
