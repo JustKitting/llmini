@@ -10,7 +10,7 @@ use super::{
     artifacts::finish_training_artifacts,
     budget::WallClockBudget,
     events::process_train_step,
-    validation::{process_validation, validation_input},
+    validation::{evaluate_validation, process_validation, validation_input},
 };
 use crate::AppResult;
 use crate::training::launch::{
@@ -111,9 +111,44 @@ impl CudaTrainingStrategy {
             let step = completed_steps;
             if let Some(plan) = growth {
                 let depth = plan.depth(step);
-                if depth != trainer.active_depth() {
+                let previous_depth = trainer.active_depth();
+                if depth != previous_depth {
+                    let updates_before = trainer.buffers.optimizer_state.step;
+                    let started = Instant::now();
+                    let before = evaluate_validation(
+                        &mut trainer,
+                        &validation,
+                        step,
+                        self.config.eval_repeats,
+                    )?;
+                    wall_clock.exclude(started.elapsed());
                     trainer.select_training_depth(depth)?;
                     println!("depth_growth active_depth={depth} completed_attempts={step}");
+                    let started = Instant::now();
+                    let after = evaluate_validation(
+                        &mut trainer,
+                        &validation,
+                        step,
+                        self.config.eval_repeats,
+                    )?;
+                    wall_clock.exclude(started.elapsed());
+                    let record = serde_json::json!({
+                        "completed_attempts": step,
+                        "depth_before": previous_depth,
+                        "depth_after": depth,
+                        "applied_updates_before": updates_before,
+                        "applied_updates_after": trainer.buffers.optimizer_state.step,
+                        "target_tokens": before.target_token_count,
+                        "target_bytes": before.target_byte_count,
+                        "ce_before": before.val_loss,
+                        "ce_after": after.val_loss,
+                        "ce_change": f64::from(after.val_loss) - f64::from(before.val_loss),
+                        "bpb_before": before.val_bits_per_byte,
+                        "bpb_after": after.val_bits_per_byte,
+                        "eval_elapsed_s": before.eval_elapsed_s + after.eval_elapsed_s,
+                        "train_elapsed_s": wall_clock.elapsed_seconds(),
+                    });
+                    println!("depth_growth_transition={record}");
                 }
             }
             let log_step = should_log_step(step, self.config.step_cap, self.config.log_interval);
