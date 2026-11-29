@@ -10,10 +10,10 @@ pub(super) fn score(
     trainer: &mut Trainer,
     checkpoint: &Path,
 ) -> AppResult<Option<serde_json::Value>> {
-    let Some(parent) = checkpoint.parent() else {
+    let Some(metrics) = super::final_run_metrics(checkpoint) else {
         return Ok(None);
     };
-    let metrics = parent.join("metrics/train/epoch-1");
+    let metrics = metrics.join("train/epoch-1");
     let sources_path = metrics.join("Source.log");
     let offsets_path = metrics.join("Window_offset.log");
     if !sources_path.exists() && !offsets_path.exists() {

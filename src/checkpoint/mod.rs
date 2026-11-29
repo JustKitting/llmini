@@ -26,3 +26,5 @@ pub(crate) use format::CheckpointReader;
 pub use load::load_uploaded_model;
 pub(crate) use load::prepare_reload;
 pub use save::save_uploaded_model;
+
+pub(crate) const TIMED_MODEL_FILENAME: &str = "model-timed.ckpt";
